@@ -40,7 +40,10 @@ defmodule UniversalProxy.LedStream.Store do
     * `silence_ms` (2 500, 500..60 000): the stream ends after this long
       without a frame;
     * `window_ms` (`nil`, or 20..3 000): overrides the scheduler's frame
-      window.
+      window;
+    * `allowed_sources` (`[]`): the receivers' source allowlist, IPv4
+      addresses and CIDR prefixes as strings (`"192.168.1.0/24"`, at most
+      32, see `UniversalProxy.LedStream.SourceFilter`); empty = any host.
 
   `put_settings/2` validates and merges a partial map, writes it and
   broadcasts `{:led_stream_store, :settings_changed}` on `topic/0`.
@@ -76,7 +79,7 @@ defmodule UniversalProxy.LedStream.Store do
 
   require Logger
 
-  alias UniversalProxy.LedStream.{PixelMap, Playout}
+  alias UniversalProxy.LedStream.{PixelMap, Playout, SourceFilter}
 
   @topic "led_stream:store"
   @settings_key :settings
@@ -91,7 +94,8 @@ defmodule UniversalProxy.LedStream.Store do
     pixel_map: %{mode: :mirror, pixels: []},
     delay_ms: 0,
     silence_ms: 2_500,
-    window_ms: nil
+    window_ms: nil,
+    allowed_sources: []
   }
 
   @type settings :: %{
@@ -100,7 +104,8 @@ defmodule UniversalProxy.LedStream.Store do
           pixel_map: PixelMap.config(),
           delay_ms: non_neg_integer(),
           silence_ms: pos_integer(),
-          window_ms: 20..3000 | nil
+          window_ms: 20..3000 | nil,
+          allowed_sources: [String.t()]
         }
 
   @typedoc "What `recovery/1` (or a `:recovery` request) answers on success."
@@ -215,6 +220,15 @@ defmodule UniversalProxy.LedStream.Store do
     do: GenServer.cast(server, {:note_restore, at})
 
   @doc """
+  The settings, telling a failed read from the defaults:
+  `{:error, :unavailable}` while the store is down or degraded,
+  `{:error, :timeout}` when it doesn't answer in time.
+  """
+  @spec fetch_settings(GenServer.server()) ::
+          {:ok, settings()} | {:error, :unavailable | :timeout}
+  def fetch_settings(server \\ __MODULE__), do: call(server, :fetch_settings)
+
+  @doc """
   Validates `changes` against the settings keys; `{:ok, merged}` over
   `base` or `{:error, {:bad_setting, key}}`.
   """
@@ -236,6 +250,7 @@ defmodule UniversalProxy.LedStream.Store do
   defp valid?(:delay_ms, v), do: is_integer(v) and v in 0..Playout.max_delay_ms()
   defp valid?(:silence_ms, v), do: is_integer(v) and v in 500..60_000
   defp valid?(:window_ms, v), do: is_nil(v) or (is_integer(v) and v in 20..3000)
+  defp valid?(:allowed_sources, v), do: match?({:ok, _}, SourceFilter.new(v))
   defp valid?(_key, _v), do: false
 
   # A timed-out write may still land (the CLAUDE.md wedged-vs-off split).
@@ -298,6 +313,9 @@ defmodule UniversalProxy.LedStream.Store do
   def handle_call(_request, _from, %{table: nil} = state), do: {:reply, degraded(), state}
 
   def handle_call(:settings, _from, state), do: {:reply, read_settings(state.table), state}
+
+  def handle_call(:fetch_settings, _from, state),
+    do: {:reply, {:ok, read_settings(state.table)}, state}
 
   def handle_call({:put_settings, changes}, _from, state) do
     with {:ok, merged} <- validate(changes, read_settings(state.table)),

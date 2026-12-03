@@ -24,6 +24,34 @@ defmodule UniversalProxy.LedStream.StoreTest do
 
   defp start(opts), do: start_supervised!({Store, opts})
 
+  test "allowed_sources holds a validated allowlist", %{opts: opts} do
+    store = start(opts)
+    assert %{allowed_sources: []} = Store.settings(store)
+
+    assert {:error, {:bad_setting, :allowed_sources}} =
+             Store.put_settings(%{allowed_sources: ["10.0.0.0/33"]}, store)
+
+    assert :ok = Store.put_settings(%{allowed_sources: ["10.0.0.0/8", "192.168.1.5"]}, store)
+    assert %{allowed_sources: ["10.0.0.0/8", "192.168.1.5"]} = Store.settings(store)
+  end
+
+  describe "fetch_settings/1" do
+    test "answers the settings, or tells why it can't", %{opts: opts} do
+      store = start(opts)
+      assert Store.fetch_settings(store) == {:ok, Store.defaults()}
+      :ok = Store.put_settings(%{enabled?: true}, store)
+      assert {:ok, %{enabled?: true}} = Store.fetch_settings(store)
+    end
+
+    test "a degraded store is unavailable, not the defaults", %{opts: opts, tmp_dir: tmp_dir} do
+      blocker = Path.join(tmp_dir, "not_a_dir")
+      File.write!(blocker, "")
+      store = start(Keyword.put(opts, :dets_path, Path.join(blocker, "led.dets")))
+      assert Store.settings(store) == Store.defaults()
+      assert Store.fetch_settings(store) == {:error, :unavailable}
+    end
+  end
+
   test "defaults until something is written", %{opts: opts} do
     store = start(opts)
     assert Store.settings(store) == Store.defaults()
@@ -106,6 +134,7 @@ defmodule UniversalProxy.LedStream.StoreTest do
     assert_receive {:DOWN, ^ref, _, _, _}, 1_000
 
     assert Store.settings(pid) == Store.defaults()
+    assert Store.fetch_settings(pid) == {:error, :unavailable}
     assert Store.snapshot(pid) == {:error, :unavailable}
     assert Store.recovery(pid) == {:error, :unavailable}
     assert {:error, :unavailable} = Store.put_snapshot(%{}, pid)
