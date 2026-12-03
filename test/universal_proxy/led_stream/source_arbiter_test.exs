@@ -1,0 +1,288 @@
+defmodule UniversalProxy.LedStream.SourceArbiterTest do
+  use ExUnit.Case, async: true
+  use ExUnitProperties
+
+  alias UniversalProxy.LedStream.SourceArbiter
+
+  @ip_a {192, 168, 1, 10}
+  @ip_b {192, 168, 1, 11}
+  @cid_a :binary.copy(<<0xA>>, 16)
+  @cid_b :binary.copy(<<0xB>>, 16)
+
+  defp arb(opts \\ []) do
+    {:ok, arb} = SourceArbiter.new(opts)
+    arb
+  end
+
+  defp pkt(opts) do
+    Map.merge(
+      %{cid: @cid_b, priority: 100, seq: 0, universe: 1, terminated?: false},
+      Map.new(opts)
+    )
+  end
+
+  defp e131(arb, ip, opts, now), do: SourceArbiter.admit_e131(arb, ip, pkt(opts), now)
+
+  # Sends `n` packets from `ip`, numbering them from `seq`.
+  defp e131_n(arb, ip, opts, n, now) do
+    seq0 = Keyword.get(opts, :seq, 0)
+
+    Enum.map_reduce(0..(n - 1), arb, fn i, arb ->
+      e131(arb, ip, Keyword.put(opts, :seq, seq0 + i), now + i)
+    end)
+  end
+
+  describe "arbitration" do
+    test "the first sender becomes active; others are refused while it talks" do
+      assert {:took_over, a} = SourceArbiter.admit_ddp(arb(), @ip_a, 0)
+      assert SourceArbiter.active(a) == {@ip_a, :ddp}
+      assert {:accept, a} = SourceArbiter.admit_ddp(a, @ip_a, 100)
+      assert {{:reject, :not_active}, a} = SourceArbiter.admit_ddp(a, @ip_b, 200)
+      # Same IP, other protocol: a different source.
+      assert {{:reject, :not_active}, a} = e131(a, @ip_a, [], 200)
+      assert SourceArbiter.active(a) == {@ip_a, :ddp}
+    end
+
+    test "takeover once the active source has been silent for takeover_ms" do
+      {:took_over, a} = SourceArbiter.admit_ddp(arb(takeover_ms: 1_000), @ip_a, 0)
+      assert {{:reject, :not_active}, a} = e131(a, @ip_b, [priority: 0], 999)
+      assert {:took_over, a} = e131(a, @ip_b, [priority: 0, seq: 1], 1_000)
+      assert SourceArbiter.active(a) == {@ip_b, :e131}
+    end
+
+    test "last_at is refreshed by every accepted active packet, not by refusals" do
+      {:took_over, a} = SourceArbiter.admit_ddp(arb(takeover_ms: 1_000), @ip_a, 0)
+      {:accept, a} = SourceArbiter.admit_ddp(a, @ip_a, 900)
+      {{:reject, :not_active}, a} = SourceArbiter.admit_ddp(a, @ip_b, 1_500)
+      assert {{:reject, :not_active}, a} = SourceArbiter.admit_ddp(a, @ip_b, 1_899)
+      assert {:took_over, _} = SourceArbiter.admit_ddp(a, @ip_b, 1_900)
+    end
+
+    test "a rate-limited packet from the active source doesn't keep it alive" do
+      a = arb(takeover_ms: 1_000, rate: 1, burst: 1)
+      {:took_over, a} = SourceArbiter.admit_ddp(a, @ip_a, 0)
+      {{:reject, :rate_limited}, a} = SourceArbiter.admit_ddp(a, @ip_a, 900)
+      assert {:took_over, _} = SourceArbiter.admit_ddp(a, @ip_b, 1_000)
+    end
+
+    test "a takeover by silence adopts the newcomer's priority" do
+      {:took_over, a} = e131(arb(takeover_ms: 1_000), @ip_a, [cid: @cid_a, priority: 200], 0)
+      {:took_over, a} = e131(a, @ip_b, [priority: 10], 1_000)
+      # A returning higher-priority source wins back after takeover_packets.
+      {results, a} = e131_n(a, @ip_a, [cid: @cid_a, priority: 200, seq: 1], 5, 1_100)
+      assert List.last(results) == :took_over
+      assert SourceArbiter.active(a) == {@ip_a, :e131}
+    end
+
+    test "an out-of-range priority is refused, not crashed on" do
+      a = arb()
+      assert {{:reject, :bad_priority}, ^a} = e131(a, @ip_b, [priority: 201], 0)
+    end
+
+    test "DDP is never pre-empted by E1.31 priority, and doesn't pre-empt E1.31" do
+      {:took_over, a} = SourceArbiter.admit_ddp(arb(), @ip_a, 0)
+      {results, a} = e131_n(a, @ip_b, [priority: 200], 20, 10)
+      assert Enum.all?(results, &(&1 == {:reject, :not_active}))
+      assert SourceArbiter.active(a) == {@ip_a, :ddp}
+
+      {:took_over, a} = e131(arb(), @ip_b, [priority: 0], 0)
+      {results, _} = Enum.map_reduce(1..20, a, &SourceArbiter.admit_ddp(&2, @ip_a, &1))
+      assert Enum.all?(results, &(&1 == {:reject, :not_active}))
+    end
+
+    test "a higher E1.31 priority takes over only after takeover_packets in a row" do
+      {:took_over, a} = e131(arb(), @ip_a, [cid: @cid_a, priority: 100], 0)
+      {results, a} = e131_n(a, @ip_b, [priority: 101], 5, 10)
+      assert results == List.duplicate({:reject, :not_active}, 4) ++ [:took_over]
+      assert SourceArbiter.active(a) == {@ip_b, :e131}
+      # The new active source carries its own priority: A can't win back with 100.
+      {results, _} = e131_n(a, @ip_a, [cid: @cid_a, priority: 100, seq: 50], 10, 20)
+      assert Enum.all?(results, &(&1 == {:reject, :not_active}))
+    end
+
+    test "a different challenger restarts the count" do
+      ip_c = {192, 168, 1, 12}
+      {:took_over, a} = e131(arb(), @ip_a, [cid: @cid_a], 0)
+      {_, a} = e131_n(a, @ip_b, [priority: 150], 4, 10)
+      {{:reject, :not_active}, a} = e131(a, ip_c, [priority: 150], 20)
+      assert {{:reject, :not_active}, a} = e131(a, @ip_b, [priority: 150, seq: 4], 21)
+      {results, a} = e131_n(a, @ip_b, [priority: 150, seq: 5], 4, 22)
+      assert List.last(results) == :took_over
+      assert SourceArbiter.active(a) == {@ip_b, :e131}
+    end
+
+    test "equal priority never takes over" do
+      {:took_over, a} = e131(arb(), @ip_a, [cid: @cid_a, priority: 120], 0)
+      {results, a} = e131_n(a, @ip_b, [priority: 120], 20, 10)
+      assert Enum.all?(results, &(&1 == {:reject, :not_active}))
+      assert SourceArbiter.active(a) == {@ip_a, :e131}
+    end
+
+    test "the active source's own priority follows its packets" do
+      {:took_over, a} = e131(arb(takeover_packets: 1), @ip_a, [cid: @cid_a, priority: 150], 0)
+      {:accept, a} = e131(a, @ip_a, [cid: @cid_a, priority: 50, seq: 1], 10)
+      assert {:took_over, _} = e131(a, @ip_b, [priority: 60], 20)
+    end
+
+    test "another CID from the active IP is another source" do
+      {:took_over, a} = e131(arb(), @ip_a, [cid: @cid_a], 0)
+      assert {{:reject, :not_active}, a} = e131(a, @ip_a, [cid: @cid_b], 10)
+      assert SourceArbiter.active(a) == {@ip_a, :e131}
+    end
+
+    test "release/2 frees the active source at once" do
+      {:took_over, a} = SourceArbiter.admit_ddp(arb(), @ip_a, 0)
+      assert SourceArbiter.release(a, {@ip_b, :ddp}) == a
+      a = SourceArbiter.release(a, {@ip_a, :ddp})
+      assert SourceArbiter.active(a) == nil
+      assert {:took_over, _} = SourceArbiter.admit_ddp(a, @ip_b, 1)
+    end
+  end
+
+  describe "E1.31 termination" do
+    test "the stream ends only once every universe it sent has terminated" do
+      {:took_over, a} = e131(arb(), @ip_b, [universe: 1], 0)
+      {:accept, a} = e131(a, @ip_b, [universe: 2], 1)
+
+      assert {{:reject, :partial_terminate}, a} =
+               e131(a, @ip_b, [universe: 1, seq: 1, terminated?: true], 2)
+
+      assert SourceArbiter.active(a) == {@ip_b, :e131}
+      assert {:accept, a} = e131(a, @ip_b, [universe: 2, seq: 1], 3)
+      assert {:terminated, a} = e131(a, @ip_b, [universe: 2, seq: 2, terminated?: true], 4)
+      assert SourceArbiter.active(a) == nil
+    end
+
+    test "terminated packets from anyone but the active source are refused" do
+      {:took_over, a} = e131(arb(), @ip_a, [cid: @cid_a], 0)
+      assert {{:reject, :not_active}, ^a} = e131(a, @ip_b, [terminated?: true], 10)
+      assert {{:reject, :not_active}, ^a} = e131(a, @ip_a, [cid: @cid_b, terminated?: true], 10)
+      # ...and never take over, even with no active source or after silence.
+      assert {{:reject, :not_active}, _} = e131(arb(), @ip_b, [terminated?: true], 0)
+      assert {{:reject, :not_active}, _} = e131(a, @ip_b, [terminated?: true], 60_000)
+      assert {{:reject, :not_active}, _} = e131(a, @ip_b, [terminated?: true, priority: 200], 1)
+    end
+  end
+
+  describe "sequence check" do
+    test "an out-of-order packet from the active source is refused" do
+      {:took_over, a} = e131(arb(), @ip_b, [seq: 10], 0)
+      assert {{:reject, :out_of_order}, a} = e131(a, @ip_b, [seq: 9], 1)
+      assert {:accept, _} = e131(a, @ip_b, [seq: 11], 2)
+    end
+
+    test "an out-of-order packet doesn't keep the active source alive" do
+      {:took_over, a} = e131(arb(takeover_ms: 1_000), @ip_b, [seq: 10], 0)
+      {{:reject, :out_of_order}, a} = e131(a, @ip_b, [seq: 9], 900)
+      assert {:took_over, _} = SourceArbiter.admit_ddp(a, @ip_a, 1_000)
+    end
+
+    test "runs only after admission: a refused spoof can't push the sequence" do
+      {:took_over, a} = e131(arb(), @ip_a, [cid: @cid_a, seq: 10], 0)
+      # Another CID claiming seq 100 is refused before the sequence check...
+      {{:reject, :not_active}, a} = e131(a, @ip_a, [cid: @cid_b, seq: 100], 1)
+      # ...so the real source's next packet is still in order.
+      assert {:accept, _} = e131(a, @ip_a, [cid: @cid_a, seq: 11], 2)
+    end
+  end
+
+  describe "rate limits" do
+    test "per-IP limit applies before arbitration and across protocols" do
+      a = arb(rate: 1, burst: 2)
+      {:took_over, a} = SourceArbiter.admit_ddp(a, @ip_a, 0)
+      {:accept, a} = SourceArbiter.admit_ddp(a, @ip_a, 0)
+      assert {{:reject, :rate_limited}, a} = SourceArbiter.admit_ddp(a, @ip_a, 0)
+      assert {{:reject, :rate_limited}, _} = e131(a, @ip_a, [], 0)
+    end
+
+    test "a rate-limited newcomer can't take over, even after silence" do
+      a = arb(rate: 1, burst: 1, takeover_ms: 100, takeover_packets: 1)
+      {:took_over, a} = SourceArbiter.admit_ddp(a, @ip_a, 0)
+      # B spends its only token being refused while A talks...
+      {{:reject, :not_active}, a} = e131(a, @ip_b, [], 0)
+      # ...so after A's silence its next packet is rate limited, not a takeover.
+      assert {{:reject, :rate_limited}, a} = e131(a, @ip_b, [seq: 1], 100)
+      assert SourceArbiter.active(a) == {@ip_a, :ddp}
+    end
+
+    test "the global limit bounds spoofed source addresses" do
+      a = arb(global_rate: 1, global_burst: 10)
+
+      {results, _} =
+        Enum.map_reduce(1..50, a, fn i, a -> SourceArbiter.admit_ddp(a, {10, 0, 0, i}, 0) end)
+
+      assert Enum.count(results, &(&1 != {:reject, :rate_limited})) == 10
+    end
+  end
+
+  test "validates options" do
+    assert {:error, {:bad_option, :takeover_ms}} = SourceArbiter.new(takeover_ms: 0)
+    assert {:error, {:bad_option, :takeover_packets}} = SourceArbiter.new(takeover_packets: 0)
+    assert {:error, {:bad_option, :rate}} = SourceArbiter.new(rate: 0)
+    assert {:error, {:bad_option, :max_ips}} = SourceArbiter.new(max_ips: 0)
+    assert {:error, {:bad_option, :global_rate}} = SourceArbiter.new(global_rate: 0)
+    assert {:error, {:bad_option, :global_burst}} = SourceArbiter.new(global_burst: -1)
+    assert {:ok, %{limiter: %{max_keys: 8}}} = SourceArbiter.new(max_ips: 8)
+    assert {:ok, %{global: %{rate: 5, burst: 200}}} = SourceArbiter.new(global_rate: 5)
+  end
+
+  property "active is nil or the source of the last :took_over, until released/terminated" do
+    ips = [@ip_a, @ip_b]
+
+    packet =
+      one_of([
+        tuple({constant(:ddp), member_of(ips)}),
+        tuple(
+          {constant(:e131), member_of(ips),
+           fixed_map(%{
+             cid: member_of([@cid_a, @cid_b]),
+             priority: integer(0..200),
+             seq: integer(0..255),
+             universe: integer(1..3),
+             terminated?: frequency([{5, constant(false)}, {1, constant(true)}])
+           })}
+        ),
+        tuple({constant(:release), member_of(ips)})
+      ])
+
+    check all(
+            steps <- list_of(tuple({integer(0..1_500), packet}), max_length: 80),
+            packets <- integer(1..5)
+          ) do
+      a = arb(takeover_packets: packets, rate: 1_000, burst: 1_000)
+
+      Enum.reduce(steps, {a, 0, nil}, fn {gap, step}, {a, now, expected} ->
+        now = now + gap
+
+        {result, a2, source} =
+          case step do
+            {:ddp, ip} ->
+              {r, a2} = SourceArbiter.admit_ddp(a, ip, now)
+              {r, a2, {ip, :ddp}}
+
+            {:e131, ip, p} ->
+              {r, a2} = SourceArbiter.admit_e131(a, ip, p, now)
+              {r, a2, {ip, :e131}}
+
+            {:release, ip} ->
+              {:released, SourceArbiter.release(a, {ip, :ddp}), {ip, :ddp}}
+          end
+
+        expected =
+          case result do
+            :took_over -> source
+            :terminated -> nil
+            :released -> if expected == source, do: nil, else: expected
+            _ -> expected
+          end
+
+        assert SourceArbiter.active(a2) == expected
+
+        if match?({:reject, _}, result),
+          do: assert(SourceArbiter.active(a2) == SourceArbiter.active(a))
+
+        {a2, now, expected}
+      end)
+    end
+  end
+end
