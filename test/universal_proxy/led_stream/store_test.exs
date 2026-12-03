@@ -1,0 +1,243 @@
+defmodule UniversalProxy.LedStream.StoreTest do
+  use ExUnit.Case, async: true
+
+  @moduletag :capture_log
+  @moduletag :tmp_dir
+
+  alias UniversalProxy.LedStream.Store
+
+  @snapshot %{bulbs: %{"AA" => %{1 => true}}, dests: %{{:node, "AA"} => ["AA"]}}
+
+  setup %{tmp_dir: tmp_dir} do
+    pubsub = :"led_store_pubsub_#{System.unique_integer([:positive])}"
+    start_supervised!({Phoenix.PubSub, name: pubsub})
+
+    opts = [
+      name: nil,
+      table: :"led_store_#{System.unique_integer([:positive])}",
+      dets_path: Path.join(tmp_dir, "led.dets"),
+      pubsub: pubsub
+    ]
+
+    %{opts: opts, pubsub: pubsub, tmp_dir: tmp_dir}
+  end
+
+  defp start(opts), do: start_supervised!({Store, opts})
+
+  test "defaults until something is written", %{opts: opts} do
+    store = start(opts)
+    assert Store.settings(store) == Store.defaults()
+    assert Store.snapshot(store) == {:ok, nil}
+
+    assert {:ok, %{settings: settings, snapshot: nil, last_restore_at: nil}} =
+             Store.recovery(store)
+
+    assert settings == Store.defaults()
+  end
+
+  test "settings are validated, merged and broadcast", %{opts: opts, pubsub: pubsub} do
+    store = start(opts)
+    Phoenix.PubSub.subscribe(pubsub, Store.topic())
+    map = %{mode: :map, pixels: [{:group, 1}, {:node, "AA"}]}
+
+    assert :ok = Store.put_settings(%{pixel_map: map, delay_ms: 120}, store)
+    assert_receive {:led_stream_store, :settings_changed}, 1_000
+    assert %{pixel_map: ^map, delay_ms: 120, silence_ms: 2_500} = Store.settings(store)
+
+    assert {:error, {:bad_setting, :delay_ms}} = Store.put_settings(%{delay_ms: 501}, store)
+
+    assert {:error, {:bad_setting, :pixel_map}} =
+             Store.put_settings(%{pixel_map: %{mode: :map, pixels: []}}, store)
+
+    assert {:error, {:bad_setting, :window_ms}} = Store.put_settings(%{window_ms: 10}, store)
+
+    assert {:error, {:bad_setting, :protocols}} =
+             Store.put_settings(%{protocols: [:artnet]}, store)
+
+    assert {:error, {:bad_setting, :nope}} = Store.put_settings(%{nope: 1}, store)
+    assert %{delay_ms: 120} = Store.settings(store)
+    # A rejected change is not broadcast.
+    refute_received {:led_stream_store, :settings_changed}
+  end
+
+  test "stored settings from another build fall back key by key", %{opts: opts} do
+    store = start(opts)
+    table = opts[:table]
+    :ok = :dets.insert(table, {:settings, %{delay_ms: 120, silence_ms: 1, nope: 3}})
+    assert %{delay_ms: 120, silence_ms: 2_500} = settings = Store.settings(store)
+    refute Map.has_key?(settings, :nope)
+
+    :ok = :dets.insert(table, {:settings, [:not, :a, :map]})
+    assert Store.settings(store) == Store.defaults()
+  end
+
+  test "the snapshot survives a restart and is cleared", %{opts: opts} do
+    store = start(opts)
+    assert :ok = Store.put_snapshot(@snapshot, store)
+    :ok = Store.put_settings(%{enabled?: true}, store)
+
+    stop_supervised!(Store)
+    store = start(opts)
+    assert Store.snapshot(store) == {:ok, @snapshot}
+    assert %{enabled?: true} = Store.settings(store)
+
+    assert :ok = Store.clear_snapshot(store)
+    assert Store.snapshot(store) == {:ok, nil}
+  end
+
+  test "requests answer by message, in order", %{opts: opts} do
+    store = start(opts)
+    put = Store.request({:put_snapshot, @snapshot}, store)
+    clear = Store.request(:clear_snapshot, store)
+    read = Store.request(:recovery, store)
+    Store.note_restore(-42, store)
+    last = Store.request(:recovery, store)
+
+    assert {:reply, :ok} = await(put)
+    assert {:reply, :ok} = await(clear)
+    assert {:reply, {:ok, %{snapshot: nil, last_restore_at: nil}}} = await(read)
+    assert {:reply, {:ok, %{last_restore_at: -42}}} = await(last)
+    assert :no_reply = Store.response(:something_else, last)
+  end
+
+  test "a missing store: defaults, unreadable snapshot, refused writes" do
+    pid = spawn(fn -> :ok end)
+    ref = Process.monitor(pid)
+    assert_receive {:DOWN, ^ref, _, _, _}, 1_000
+
+    assert Store.settings(pid) == Store.defaults()
+    assert Store.snapshot(pid) == {:error, :unavailable}
+    assert Store.recovery(pid) == {:error, :unavailable}
+    assert {:error, :unavailable} = Store.put_snapshot(%{}, pid)
+    assert {:error, :unavailable} = Store.clear_snapshot(pid)
+    assert {:reply, {:error, :unavailable}} = await(Store.request(:clear_snapshot, pid))
+
+    name = :"led_store_unregistered_#{System.unique_integer([:positive])}"
+    assert {:reply, {:error, :unavailable}} = await(Store.request(:snapshot, name))
+  end
+
+  test "a wedged store times out (the write may still land)", %{opts: opts} do
+    store = start(opts)
+    :ok = :sys.suspend(store)
+    assert {:error, :timeout} = Store.put_snapshot(@snapshot, store)
+    :ok = :sys.resume(store)
+    assert Store.snapshot(store) == {:ok, @snapshot}
+  end
+
+  test "an unopenable path leaves it degraded, retrying until it opens", %{
+    opts: opts,
+    tmp_dir: tmp_dir
+  } do
+    # A regular file where the directory should be: ENOTDIR.
+    blocker = Path.join(tmp_dir, "blocker")
+    File.write!(blocker, "")
+    opts = Keyword.merge(opts, dets_path: Path.join(blocker, "led.dets"), reopen_ms: 20)
+    store = start(opts)
+
+    assert Process.alive?(store)
+    assert Store.settings(store) == Store.defaults()
+    assert Store.snapshot(store) == {:error, :unavailable}
+    assert Store.recovery(store) == {:error, :unavailable}
+    assert {:error, :unavailable} = Store.put_snapshot(@snapshot, store)
+    assert {:error, :unavailable} = Store.clear_snapshot(store)
+    assert {:error, :unavailable} = Store.put_settings(%{delay_ms: 10}, store)
+
+    File.rm!(blocker)
+    assert eventually(fn -> Store.snapshot(store) == {:ok, nil} end)
+    assert :ok = Store.put_snapshot(@snapshot, store)
+  end
+
+  test "a corrupt settings file is moved aside (one copy kept) and a fresh one opened", %{
+    opts: opts,
+    tmp_dir: tmp_dir
+  } do
+    File.write!(opts[:dets_path], "not a dets file at all, just junk bytes")
+    store = start(opts)
+    assert Store.settings(store) == Store.defaults()
+    stop_supervised!(Store)
+
+    File.write!(opts[:dets_path], "junk again")
+    store = start(opts)
+    assert Store.snapshot(store) == {:ok, nil}
+    assert tmp_dir |> File.ls!() |> Enum.filter(&String.contains?(&1, ".bad")) == ["led.dets.bad"]
+    assert File.read!(Path.join(tmp_dir, "led.dets.bad")) =~ "junk again"
+  end
+
+  test "the snapshot survives a corrupt settings file", %{opts: opts} do
+    store = start(opts)
+    assert :ok = Store.put_snapshot(@snapshot, store)
+    stop_supervised!(Store)
+
+    File.write!(opts[:dets_path], "not a dets file at all, just junk bytes")
+    store = start(opts)
+    assert Store.snapshot(store) == {:ok, @snapshot}
+  end
+
+  test "a torn snapshot write leaves the previous snapshot", %{opts: opts, tmp_dir: tmp_dir} do
+    store = start(opts)
+    newer = %{@snapshot | bulbs: %{"AA" => %{1 => false}}}
+    assert :ok = Store.put_snapshot(@snapshot, store)
+    assert :ok = Store.put_snapshot(newer, store)
+    assert Store.snapshot(store) == {:ok, newer}
+
+    # A power cut in the middle of a write tears its slot: the other one
+    # still holds the snapshot written before it. Writes alternate
+    # slots, the second write going to slot 0.
+    latest = Path.join(tmp_dir, "led.snapshot.0")
+    torn = File.read!(latest)
+    File.write!(latest, binary_part(torn, 0, div(byte_size(torn), 2)))
+    stop_supervised!(Store)
+    store = start(opts)
+    assert Store.snapshot(store) == {:ok, @snapshot}
+  end
+
+  test "a cleared snapshot stays cleared across a restart", %{opts: opts} do
+    store = start(opts)
+    assert :ok = Store.put_snapshot(@snapshot, store)
+    assert :ok = Store.clear_snapshot(store)
+    stop_supervised!(Store)
+    store = start(opts)
+    assert Store.snapshot(store) == {:ok, nil}
+  end
+
+  test "unreadable snapshot slots are reported as lost and read as none", %{
+    opts: opts,
+    tmp_dir: tmp_dir
+  } do
+    store = start(opts)
+    assert :ok = Store.put_snapshot(@snapshot, store)
+    stop_supervised!(Store)
+
+    for slot <- Path.wildcard(Path.join(tmp_dir, "led.snapshot.*")),
+        do: File.write!(slot, "LEDSNAP1 garbage")
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        store = start(opts)
+        assert Store.snapshot(store) == {:ok, nil}
+      end)
+
+    assert log =~ "[error]"
+    assert log =~ "snapshot"
+  end
+
+  defp await(request) do
+    receive do
+      message ->
+        case Store.response(message, request) do
+          :no_reply -> await(request)
+          reply -> reply
+        end
+    after
+      1_000 -> flunk("no answer")
+    end
+  end
+
+  defp eventually(fun, tries \\ 100) do
+    cond do
+      fun.() -> true
+      tries == 0 -> false
+      true -> Process.sleep(10) && eventually(fun, tries - 1)
+    end
+  end
+end
