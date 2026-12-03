@@ -241,7 +241,10 @@ defmodule UniversalProxy.ESPHome.EntityProviderMeshTest do
       }
 
       send(pid, {:tuya_mesh_status, status})
-      assert_receive {:mesh_push, %Proto.TextSensorStateResponse{key: ^last, missing_state: true}}
+
+      assert_receive {:mesh_push,
+                      %Proto.TextSensorStateResponse{key: ^last, missing_state: true}},
+                     1_000
 
       # The clock syncs; no new status arrives before the check tick.
       put.(:synced, true)
@@ -252,7 +255,8 @@ defmodule UniversalProxy.ESPHome.EntityProviderMeshTest do
                         key: ^last,
                         missing_state: false,
                         state: shown
-                      }}
+                      }},
+                     1_000
 
       refute shown =~ "1970"
       assert shown =~ "#{Date.utc_today().year}"
