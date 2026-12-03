@@ -90,6 +90,7 @@
   "shoehorn": {:hex, :shoehorn, "0.9.3", "88b79efa6c3cf42395d0635b2b6a41d1774275abb4a4889c0288874446d33d88", [:mix], [], "hexpm", "376ccf28e1d57a7f9d73ea93130e711886e88f4464a2cb9355787fd23897bbba"},
   "sobelow": {:hex, :sobelow, "0.19.0", "4cb8f53e56c59db25bc0453e97b8efb174bd14d4cbf0e0a324f3d4a5a8125df7", [:mix], [{:jason, "~> 1.0", [hex: :jason, repo: "hexpm", optional: false]}], "hexpm", "8d99af19f261075b790a356c41ac95a3c9bf6b0daf8f31babdb2114cb72275e5"},
   "ssh_subsystem_fwup": {:hex, :ssh_subsystem_fwup, "0.6.10", "2c8a33fa6b4dac99a9c14d55dac47a88c6a5e53923d1df49d1abc0d1f02be015", [:mix], [{:interactive_cmd, "~> 0.1.2", [hex: :interactive_cmd, repo: "hexpm", optional: false]}], "hexpm", "e7d59f3b749dfc38a4e48b88484d08b0ad66044f9940d3eb96aacff6f5472376"},
+  "stream_data": {:hex, :stream_data, "1.4.0", "026f929db613aabea6208012ae9b8970d3fd5f88b3bdf26831bc536f98c42036", [:mix], [], "hexpm", "2b0ee3a340dcce1c8cf6302a763ee757d1e01c54d6e16d9069062509d68b1dc9"},
   "table_rex": {:hex, :table_rex, "4.1.0", "fbaa8b1ce154c9772012bf445bfb86b587430fb96f3b12022d3f35ee4a68c918", [:mix], [], "hexpm", "95932701df195d43bc2d1c6531178fc8338aa8f38c80f098504d529c43bc2601"},
   "tablet": {:hex, :tablet, "0.3.3", "cf2975d34da2e26a42e0a09e3ac67e63171a3ad1a8da41be9c23ffda484eb84d", [:mix], [], "hexpm", "2701b7a6f8bca941ef036a982d7789a6aebd9e8802b2e26665391295935f4925"},
   "tailwind": {:hex, :tailwind, "0.5.2", "d8bc230361fd3e14b495043c364aefddfac2ad4bf2eada380f458e9a15cb2e20", [:mix], [], "hexpm", "e0e5fd9799fb9231b97e52ce074d9ff509043d1946713a71fbc608e81eff7e66"},
