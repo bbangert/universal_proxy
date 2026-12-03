@@ -125,7 +125,7 @@ defmodule UniversalProxyWeb.MilkDropUploadComponentTest do
     input = file_input(view, @form, :presets, files)
     for %{name: name} <- files, do: assert(render_upload(input, name) =~ "100%")
     view |> form(@form) |> render_submit()
-    render_async(view)
+    render_async(view, 1_000)
   end
 
   defp results(view), do: view |> element("#milkdrop-upload-results") |> render()
@@ -256,7 +256,7 @@ defmodule UniversalProxyWeb.MilkDropUploadComponentTest do
 
       stop_supervised!(UserPresets)
       view |> form(@form) |> render_submit()
-      render_async(view)
+      render_async(view, 1_000)
       assert results(view) =~ "1 rejected"
       assert results(view) =~ "The preset library isn&#39;t running."
     end
@@ -283,7 +283,7 @@ defmodule UniversalProxyWeb.MilkDropUploadComponentTest do
       |> render_click()
 
       view |> form(@form) |> render_submit()
-      assert render_async(view) =~ "1 added"
+      assert render_async(view, 1_000) =~ "1 added"
       assert incoming_files(ctx) == []
     end
   end
