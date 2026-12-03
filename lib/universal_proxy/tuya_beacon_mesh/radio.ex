@@ -122,6 +122,26 @@ defmodule UniversalProxy.TuyaBeaconMesh.Radio do
   the back, keeping the send order). A frame dropped from the queue never
   went on air.
 
+  ## TX notifications
+
+  A send with `notify: {pid, ref}` gets exactly one
+  `{:radio_tx, ref, outcome}` message sent to `pid` (a plain `send/2`,
+  never waited on) for a frame `send_frame/3` accepted (`:ok`); a refused
+  `send_frame/3` reports its error in the reply and sends nothing.
+  `outcome` is:
+
+    * `:aired` — the frame went on air (the adapter accepted the
+      advertise) and has since come off it, for whatever reason: its
+      `duration_ms` ran out, `stop_tx/1` / `clear_tx/1`, the radio losing
+      readiness or stopping;
+    * `:dropped` — it left the queue without ever going on air: replaced
+      by a coalescing send or dropped by a `:control` one, emptied by
+      `stop_tx/1` / `clear_tx/1`, or the radio losing readiness or
+      stopping (best effort: a radio that is killed sends nothing);
+    * `{:error, reason}` — its turn came and the advertise was refused
+      (`{:advertise, reason}`, not transmitted) or had an uncertain
+      outcome (`{:uncertain, reason}`, see `send_frame/3`).
+
   ## RX
 
   `subscribe/3` registers a pid for `{:tuya_report, report}` messages,
@@ -214,7 +234,11 @@ defmodule UniversalProxy.TuyaBeaconMesh.Radio do
   Options: `:class` — `:normal` (default) or `:control`; a `:control`
   send drops queued `:normal` frames. `:coalesce` — a key; a `:normal`
   send replaces a queued frame with the same key (see the moduledoc).
-  `:timeout` — call timeout (default 5000). `:server`.
+  `:notify` — `{pid, ref}` (a pid and a reference): `pid` is sent one
+  `{:radio_tx, ref, :aired | :dropped | {:error, reason}}` once the
+  accepted frame's fate is known (see "TX notifications" in the
+  moduledoc); default none. `:timeout` — call timeout (default 5000).
+  `:server`.
 
   `:ok` means accepted for transmission: on air, or queued. A queued frame
   can still be dropped later (a `:control` send, a coalescing send, the
@@ -227,7 +251,8 @@ defmodule UniversalProxy.TuyaBeaconMesh.Radio do
   refused it (a controller fault — Bluez: `:failed` or `:timeout` —
   counts towards declaring the controller wedged, see the moduledoc),
   `{:error, :not_running}` when no radio process exists,
-  `{:error, :bad_frame}` / `{:error, :bad_class}`. Not known either way:
+  `{:error, :bad_frame}` / `{:error, :bad_class}` / `{:error,
+  :bad_notify}`. Not known either way:
   `{:error, :timeout}`, `{:error, :radio_exited}` (the radio died during
   the call), and `{:error, {:uncertain, reason}}` when the path to the
   controller went away during the advertise (Bluez: `Bluez.Mgmt` or the
@@ -245,32 +270,45 @@ defmodule UniversalProxy.TuyaBeaconMesh.Radio do
              | {:uncertain, term()}
              | :bad_frame
              | :bad_class
+             | :bad_notify
              | :timeout
              | :radio_exited}
   def send_frame(frame, duration_ms, opts \\ [])
 
   def send_frame(<<_::binary-size(26)>> = frame, duration_ms, opts)
       when is_integer(duration_ms) and duration_ms >= 0 do
-    case Keyword.get(opts, :class, :normal) do
-      class when class in [:normal, :control] ->
-        request = {:send_frame, frame, duration_ms, class, Keyword.get(opts, :coalesce)}
+    with {:ok, class} <- class_opt(opts),
+         {:ok, notify} <- notify_opt(opts) do
+      request = {:send_frame, frame, duration_ms, class, Keyword.get(opts, :coalesce), notify}
 
-        try do
-          GenServer.call(server(opts), request, Keyword.get(opts, :timeout, 5_000))
-        catch
-          :exit, {:timeout, _} -> {:error, :timeout}
-          # The call never reached a process: nothing was sent.
-          :exit, {:noproc, _} -> {:error, :not_running}
-          :exit, _reason -> {:error, :radio_exited}
-        end
-
-      _other ->
-        {:error, :bad_class}
+      try do
+        GenServer.call(server(opts), request, Keyword.get(opts, :timeout, 5_000))
+      catch
+        :exit, {:timeout, _} -> {:error, :timeout}
+        # The call never reached a process: nothing was sent.
+        :exit, {:noproc, _} -> {:error, :not_running}
+        :exit, _reason -> {:error, :radio_exited}
+      end
     end
   end
 
   def send_frame(frame, _duration_ms, _opts) when is_binary(frame),
     do: {:error, :bad_frame}
+
+  defp class_opt(opts) do
+    case Keyword.get(opts, :class, :normal) do
+      class when class in [:normal, :control] -> {:ok, class}
+      _other -> {:error, :bad_class}
+    end
+  end
+
+  defp notify_opt(opts) do
+    case Keyword.get(opts, :notify) do
+      nil -> {:ok, nil}
+      {pid, ref} = notify when is_pid(pid) and is_reference(ref) -> {:ok, notify}
+      _other -> {:error, :bad_notify}
+    end
+  end
 
   @doc "Takes the current advert off air and empties the TX queue."
   @spec stop_tx(keyword()) :: :ok | {:error, :not_running}
@@ -707,7 +745,7 @@ defmodule UniversalProxy.TuyaBeaconMesh.Radio do
   defp teardown(state) do
     state = cancel_health(state)
     {_result, state} = stop_current(state)
-    state = %{state | tx_queue: :queue.new(), ready: false}
+    state = %{drop_queue(state) | ready: false}
     %{state | tstate: state.transport.teardown(state.tstate)}
   end
 
@@ -717,16 +755,21 @@ defmodule UniversalProxy.TuyaBeaconMesh.Radio do
   # ── TX ───────────────────────────────────────────────────────────────
 
   @impl GenServer
-  def handle_call({:send_frame, _frame, _ms, _class, _key}, _from, %{ready: false} = state),
-    do: {:reply, {:error, :not_ready}, state}
+  def handle_call(
+        {:send_frame, _frame, _ms, _class, _key, _notify},
+        _from,
+        %{ready: false} = state
+      ),
+      do: {:reply, {:error, :not_ready}, state}
 
-  def handle_call({:send_frame, frame, duration_ms, class, key}, _from, state) do
+  def handle_call({:send_frame, frame, duration_ms, class, key, notify}, _from, state) do
     job = %{
       frame: frame,
       duration_ms: duration_ms,
       class: class,
       key: if(class == :normal, do: key),
-      norm: P2.normalize(frame)
+      norm: P2.normalize(frame),
+      notify: notify
     }
 
     queue = drop_superseded(state.tx_queue, job)
@@ -750,11 +793,11 @@ defmodule UniversalProxy.TuyaBeaconMesh.Radio do
   end
 
   def handle_call(:stop_tx, _from, state) do
-    {:reply, :ok, stop_and_continue(%{state | tx_queue: :queue.new()})}
+    {:reply, :ok, stop_and_continue(drop_queue(state))}
   end
 
   def handle_call(:clear_tx, _from, state) do
-    {:reply, :ok, stop_and_continue(%{state | tx_queue: :queue.new(), last_tx_sn: nil})}
+    {:reply, :ok, stop_and_continue(%{drop_queue(state) | last_tx_sn: nil})}
   end
 
   def handle_call({:subscribe, pid, filter}, _from, state) do
@@ -849,6 +892,7 @@ defmodule UniversalProxy.TuyaBeaconMesh.Radio do
   def terminate(reason, state) do
     state = cancel_health(state)
     {_result, state} = stop_current(state)
+    state = drop_queue(state)
     state.transport.terminate(reason, state.tstate)
   end
 
@@ -880,20 +924,43 @@ defmodule UniversalProxy.TuyaBeaconMesh.Radio do
   defp transport_event({:controller_reset, _how} = event, state), do: setup_event(event, state)
 
   # A :control job drops every queued :normal one; a :normal job with a
-  # coalesce key drops the queued job with the same key.
+  # coalesce key drops the queued job with the same key. Dropped jobs never
+  # went on air.
   defp drop_superseded(queue, %{class: :control}),
-    do: :queue.filter(&(&1.class != :normal), queue)
+    do: drop_where(queue, &(&1.class == :normal))
 
   defp drop_superseded(queue, %{key: nil}), do: queue
-  defp drop_superseded(queue, %{key: key}), do: :queue.filter(&(&1.key != key), queue)
+  defp drop_superseded(queue, %{key: key}), do: drop_where(queue, &(&1.key == key))
+
+  defp drop_where(queue, drop?) do
+    {dropped, kept} = queue |> :queue.to_list() |> Enum.split_with(drop?)
+    Enum.each(dropped, &notify(&1, :dropped))
+    :queue.from_list(kept)
+  end
+
+  # Empties the queue; nothing in it went on air.
+  defp drop_queue(state) do
+    state.tx_queue |> :queue.to_list() |> Enum.each(&notify(&1, :dropped))
+    %{state | tx_queue: :queue.new()}
+  end
+
+  defp notify(%{notify: {pid, ref}}, outcome), do: send(pid, {:radio_tx, ref, outcome})
+  defp notify(_job, _outcome), do: :ok
 
   defp maybe_start_next(%{tx_current: nil, ready: true} = state) do
     case :queue.out(state.tx_queue) do
       {{:value, job}, queue} ->
         case start_job(%{state | tx_queue: queue}, job) do
-          {:ok, state} -> state
-          {:error, {:uncertain, _reason}, state} -> state
-          {:error, _refused, state} -> maybe_start_next(state)
+          {:ok, state} ->
+            state
+
+          {:error, {:uncertain, _reason} = reason, state} ->
+            notify(job, {:error, reason})
+            state
+
+          {:error, refused, state} ->
+            notify(job, {:error, refused})
+            maybe_start_next(state)
         end
 
       {:empty, _queue} ->
@@ -1040,8 +1107,11 @@ defmodule UniversalProxy.TuyaBeaconMesh.Radio do
 
   defp stop_current(%{tx_current: nil} = state), do: {:ok, state}
 
+  # The advert was on air, so it counts as aired however taking it off
+  # goes.
   defp stop_current(%{tx_current: current} = state) do
     Process.cancel_timer(current.timer)
+    notify(current, :aired)
     state = %{state | tx_current: nil}
 
     case state.transport.stop_transmit(state.tstate, current.instance) do

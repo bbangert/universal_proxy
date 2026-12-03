@@ -152,6 +152,28 @@ defmodule UniversalProxy.TuyaBeaconMesh.Lights do
   `Bluez.Mgmt` or its lease during the advertise, so the frame may have
   gone out (the Radio re-runs setup).
 
+  ## Streaming
+
+  `stream/4` sends one music-mode style DP set (no ack) to a bulb, a group
+  or every bulb, advertised for a short window (20..3000 ms, not raised
+  to `Control.min_send_ms/0`), and returns the sequence number it used.
+  Each call takes exactly one number, from the same counter, lease,
+  admission and give-back rules as every other command, so the pace of
+  the caller sets the rate numbers are used at. All stream frames share
+  one Radio coalesce key (`:stream`): at most one waits in the Radio's
+  queue, a newer one replaces it (its number is skipped, harmlessly), and
+  stream frames never fill the queue light commands need. `notify:` is
+  passed to `Radio.send_frame/3`, so the caller learns when its frame
+  aired or was dropped without polling.
+
+  Lights must stay the **only** source of sequence numbers for a mesh,
+  presence pings and streams included. On hardware the bulbs compared
+  numbers as plain unsigned values with a special case for the 65 535 → 0
+  wrap, not by serial distance: a second counter running behind ours was
+  ignored until a wrap, and then its (numerically larger) frames were
+  accepted and pushed every bulb's tracker back past ours, so our frames
+  were dropped (2026-12-03, 10 bulbs).
+
   ## Groups
 
   `create_group/3`, `add_member/3`, `remove_member/3`, `delete_group/2`
@@ -431,6 +453,39 @@ defmodule UniversalProxy.TuyaBeaconMesh.Lights do
   def group_set(name_or_id, dps, opts \\ []) do
     with {:ok, server, opts} <- split_server(opts),
          do: call_server(server, {:group_set, name_or_id, dps, opts})
+  end
+
+  @typedoc "Where `stream/4` sends: one bulb (MAC or label), a group (name or local id), or every bulb."
+  @type stream_dest :: {:node, String.t()} | {:group, String.t() | byte()} | :broadcast
+
+  @doc """
+  Sends one streaming DP set (no ack) to `dest` (see "Streaming"),
+  advertised for `window_ms` clamped to 20..3000, and returns the
+  sequence number it took.
+
+  `dest`: `{:node, mac_or_label}` (`localKey`, masked with the bulb's own
+  `beaconKey`), `{:group, name_or_id}` (`FF gg`) or `:broadcast`
+  (`FF FF`), both keyed with the mesh key. `dps` as in `set/3`, at most
+  16 bytes encoded (`{:error, :too_long}`). `opts`: `notify:` `{pid,
+  ref}` (see `Radio.send_frame/3`; `{:error, :bad_notify}` otherwise),
+  `:server`.
+
+  Returns as soon as the Radio accepted (or refused) the frame; it never
+  waits for it to air. `{:error, :mesh_down}` when the Radio (or Lights)
+  is not running or not ready, `{:error, :unknown_dest}` for a bulb or
+  group not in the inventory (or a malformed `dest`), and otherwise the
+  errors of `set/3`. A frame the Radio provably never put on air gives
+  its number back, as for every command.
+  """
+  @spec stream(stream_dest(), keyword() | map() | [Dp.dp()], integer(), keyword()) ::
+          {:ok, 0..0xFFFF} | {:error, term()}
+  def stream(dest, dps, window_ms, opts \\ []) do
+    with {:ok, server, opts} <- split_server(opts) do
+      case call_server(server, {:stream, dest, dps, window_ms, Keyword.get(opts, :notify)}) do
+        {:error, :not_running} -> {:error, :mesh_down}
+        reply -> reply
+      end
+    end
   end
 
   @spec status(String.t(), keyword()) :: {:ok, map()} | {:error, term()}
@@ -784,6 +839,29 @@ defmodule UniversalProxy.TuyaBeaconMesh.Lights do
     end
   end
 
+  defp do_call({:stream, dest, dps, window_ms, notify}, state) do
+    with {:ok, to_dest} <- stream_dest(state, dest),
+         :ok <- check_notify(notify),
+         :ok <- check_window(window_ms) do
+      # send_built/3 takes exactly this number (or none).
+      sn = Seq.next(state.seq)
+      build = fn sn -> to_dest.(&Control.stream_set(&1, sn, dps, &2, &3, window_ms)) end
+
+      case send_built(state, build, coalesce: :stream, notify: notify) do
+        {:ok, state} ->
+          {:reply, {:ok, sn}, state}
+
+        {{:error, reason}, state} when reason in [:not_ready, :not_running] ->
+          {:reply, {:error, :mesh_down}, state}
+
+        {error, state} ->
+          {:reply, error, state}
+      end
+    else
+      {:error, reason} -> {:reply, {:error, reason}, state}
+    end
+  end
+
   defp do_call({:status, who}, state) do
     case resolve(state, who) do
       {:ok, mac, bulb} -> {:reply, {:ok, public(mac, bulb)}, state}
@@ -882,6 +960,46 @@ defmodule UniversalProxy.TuyaBeaconMesh.Lights do
   defp do_call(:groups, state), do: {:reply, {:ok, groups_view(state)}, state}
 
   defp do_call(_unknown, state), do: {:reply, {:error, :unknown_request}, state}
+
+  # How a stream frame to `dest` is built: `fn build -> build.(dst, key,
+  # mask)`, with the keys opened only inside.
+  defp stream_dest(state, {:node, who}) do
+    case resolve(state, who) do
+      {:ok, _mac, bulb} ->
+        {:ok,
+         fn build ->
+           {local_key, mask} = Redact.unseal(bulb.keys)
+           build.(bulb.node_id, local_key, mask)
+         end}
+
+      {:error, _unknown} ->
+        {:error, :unknown_dest}
+    end
+  end
+
+  defp stream_dest(state, {:group, who}) do
+    case resolve_group_id(state, who) do
+      {:ok, gid} -> {:ok, mesh_dest(state, <<0xFF, gid>>)}
+      {:error, _unknown} -> {:error, :unknown_dest}
+    end
+  end
+
+  defp stream_dest(state, :broadcast), do: {:ok, mesh_dest(state, <<0xFF, 0xFF>>)}
+  defp stream_dest(_state, _dest), do: {:error, :unknown_dest}
+
+  defp mesh_dest(state, dst) do
+    fn build ->
+      key = mesh_key(state)
+      build.(dst, key, key)
+    end
+  end
+
+  defp check_notify(nil), do: :ok
+  defp check_notify({pid, ref}) when is_pid(pid) and is_reference(ref), do: :ok
+  defp check_notify(_notify), do: {:error, :bad_notify}
+
+  defp check_window(ms) when is_integer(ms), do: :ok
+  defp check_window(_ms), do: {:error, {:bad_option, :window_ms}}
 
   # A builder for transmit/3 that opens the bulb's keys only to build.
   defp unicast(bulb, build) do

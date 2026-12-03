@@ -866,6 +866,175 @@ defmodule UniversalProxy.TuyaBeaconMesh.LightsTest do
     end
   end
 
+  describe "stream" do
+    @music [{1, :bool, true}, {2, :enum, 3}, {13, :raw, <<0, 120::16, 100, 100>>}]
+
+    test "takes one number per call from the counter set/3 and group_set/3 share" do
+      assert set_sn("path light 2", on: true) == 100
+      assert stream_sn({:node, "path light 2"}, @music) == 101
+      assert stream_sn({:group, 1}, @music) == 102
+      assert set_sn("post spot 1", on: true) == 103
+      assert sent_sn(fn -> Lights.group_set(1, on: false) end) == 104
+      assert stream_sn(:broadcast, @music) == 105
+      assert stream_sn({:node, "DC:23:53:3F:CD:62"}, @music) == 106
+
+      assert Enum.map(advertises(), &frame_sn/1) == Enum.to_list(100..106)
+    end
+
+    test "keys and destination per dest type; a no-ack DP set carrying the DPs" do
+      inv = fixture(%{}) |> put_in(["bulbs", Access.at(1), "beaconKey"], @other_key)
+      assert :ok = Lights.reload(inv)
+      local3 = "ponmlkjihgfedcba"
+
+      stream_sn({:node, "post spot 1"}, @music)
+      stream_sn({:node, "path light 2"}, @music)
+      stream_sn({:group, "path and post"}, @music)
+      stream_sn(:broadcast, @music)
+
+      [node3, node2, group, all] = Enum.map(advertises(), &hd(Carrier.frames(&1)))
+
+      assert <<_, 0x80, 0x01, 0x00, 0x03, _::binary-2, 0x05, _::binary>> = node3
+      assert masked_with?(node3, @other_key, local3)
+      refute masked_with?(node3, @beacon_key, local3)
+
+      assert <<_, 0x80, 0x01, 0x00, 0x02, _::binary-2, 0x05, _::binary>> = node2
+      assert masked_with?(node2, @beacon_key, "abcdefghijklmnop")
+      assert frame_dps(Carrier.ad_bytes(node2)) == @music
+
+      for {frame, dst} <- [{group, <<0xFF, 0x01>>}, {all, <<0xFF, 0xFF>>}] do
+        assert <<_, 0x80, 0x01, ^dst::binary-2, _::binary-2, 0x05, _::binary>> = frame
+        assert masked_with?(frame, @beacon_key, @beacon_key)
+        refute masked_with?(frame, @other_key, @beacon_key)
+        assert decrypt_dps(frame, @beacon_key, @beacon_key) == @music
+      end
+    end
+
+    test "the window is clamped to 20..3000 ms, never raised to 3 s" do
+      # A frame on air, so each stream frame waits in the queue.
+      assert :ok = Lights.set("path light 2", on: true)
+
+      for {asked, used} <- [{5, 20}, {20, 20}, {100, 100}, {3_000, 3_000}, {10_000, 3_000}] do
+        assert {:ok, _sn} = Lights.stream({:group, 1}, @music, asked)
+        assert [%{key: :stream, class: :normal, duration_ms: ^used}] = queued_jobs()
+      end
+    end
+
+    test "a bad dest, DP list, window or notify takes no number" do
+      for dest <- [{:node, "nobody"}, {:group, 9}, {:group, "nope"}, {:bulb, "path light 2"}, nil] do
+        assert {:error, :unknown_dest} = Lights.stream(dest, @music, 100)
+      end
+
+      assert {:error, :too_long} = Lights.stream(:broadcast, too_long_dps(), 100)
+      assert {:error, {:bad_dp, :mode}} = Lights.stream(:broadcast, [mode: :disco], 100)
+      assert {:error, :no_dps} = Lights.stream(:broadcast, [], 100)
+      assert {:error, {:bad_option, :window_ms}} = Lights.stream(:broadcast, @music, 1.5)
+      assert {:error, :bad_notify} = Lights.stream(:broadcast, @music, 100, notify: self())
+      assert {:error, :bad_opts} = Lights.stream(:broadcast, @music, 100, :nope)
+      assert advertises() == []
+
+      assert stream_sn(:broadcast, @music) == 100
+    end
+
+    @tag :capture_log
+    test "mesh down is {:error, :mesh_down} and burns nothing", %{persisted: persisted} do
+      assert {:error, :mesh_down} = Lights.stream(:broadcast, @music, 100, server: :no_lights)
+
+      stop_supervised!({Radio, 1})
+      assert {:error, :mesh_down} = Lights.stream({:group, 1}, @music, 100)
+
+      start_supervised!(radio_spec())
+      wait_until(&radio_ready?/0)
+      holder = start_supervised!({Task, fn -> Process.sleep(:infinity) end})
+      FakeBluez.fail(:acquire, {:held_by, holder})
+      :ok = FakeBluez.end_lease()
+      wait_until(fn -> not radio_ready?() end)
+      assert {:error, :mesh_down} = Lights.stream({:group, 1}, @music, 100)
+
+      FakeBluez.succeed(:acquire)
+      wait_until(&radio_ready?/0)
+      assert stream_sn({:group, 1}, @music) == 100
+      assert writes(persisted) == 1
+    end
+
+    @tag :capture_log
+    test "a refused advertise gives the number back; an uncertain one keeps it used" do
+      FakeBluez.fail(:advertise, :busy)
+      assert {:error, {:advertise, :busy}} = Lights.stream({:group, 1}, @music, 100)
+      FakeBluez.succeed(:advertise)
+      assert stream_sn({:group, 1}, @music) == 100
+
+      FakeBluez.fail(:advertise, :lease_expired)
+      assert {:error, {:uncertain, :lease_expired}} = Lights.stream({:group, 1}, @music, 100)
+      FakeBluez.succeed(:advertise)
+      wait_until(&radio_ready?/0)
+      assert stream_sn({:group, 1}, @music) == 102
+    end
+
+    test "notify: reaches the Radio; stream frames to any dest coalesce with each other" do
+      assert :ok = Lights.set("path light 2", on: true)
+      [a, b, c] = for _ <- 1..3, do: make_ref()
+
+      assert {:ok, 101} = Lights.stream({:node, "path light 2"}, @music, 100, notify: {self(), a})
+      assert {:ok, 102} = Lights.stream({:group, 1}, @music, 100, notify: {self(), b})
+      assert_received {:radio_tx, ^a, :dropped}
+      assert [%{key: :stream}] = queued_jobs()
+
+      finish_tx()
+      refute_received {:radio_tx, ^b, _}
+      :ok = Radio.stop_tx()
+      assert_received {:radio_tx, ^b, :aired}
+
+      # On air at once: aired when its window ends.
+      assert {:ok, 103} = Lights.stream(:broadcast, @music, 20, notify: {self(), c})
+      assert_receive {:radio_tx, ^c, :aired}, 1_000
+
+      assert Enum.map(advertises(), &frame_sn/1) == [100, 102, 103]
+    end
+  end
+
+  describe "stream lease rates" do
+    # One frame per tick, each put on air and taken off before the next (a
+    # paced stream): returns the clock times at which a lease was persisted,
+    # checking on every frame that the persisted end stays within max_jump
+    # of the frame just aired.
+    defp stream_for(persisted, frames, per_second) do
+      Enum.reduce(0..(frames - 1), {writes(persisted), []}, fn i, {seen, at} ->
+        now = div(i * 1_000, per_second)
+        :ets.insert(persisted, {:now, now})
+        assert {:ok, sn} = Lights.stream({:group, 1}, [{13, :raw, <<0, i::16, 100, 100>>}], 100)
+        :ok = Radio.stop_tx()
+
+        assert distance(sn, persisted_seq(persisted)) in 1..Seq.max_jump()
+
+        case writes(persisted) do
+          ^seen -> {seen, at}
+          more -> {more, [now | at]}
+        end
+      end)
+      |> elem(1)
+      |> Enum.reverse()
+    end
+
+    test "10 numbers/s settle at one persist per minute", %{persisted: persisted} do
+      restart_lights(persisted, [])
+
+      # min_lease (32) first, used up in 3.2 s, so max_lease (600) at once;
+      # each 600 then lasts the full minute and the next is max_lease again.
+      assert stream_for(persisted, 3_000, 10) == [0, 3_200, 63_200, 123_200, 183_200, 243_200]
+    end
+
+    test "16 numbers/s persist early, each lease within max_jump", %{persisted: persisted} do
+      restart_lights(persisted, [])
+
+      # max_lease lasts 37.5 s at 16/s: under the interval, so persists come
+      # early (about 1.6 a minute), each a max_lease, never past max_jump.
+      times = stream_for(persisted, 3_000, 16)
+      assert times == [0, 2_000, 39_500, 77_000, 114_500, 152_000]
+      gaps = times |> Enum.drop(1) |> Enum.chunk_every(2, 1, :discard)
+      assert Enum.all?(gaps, fn [a, b] -> b - a < 60_000 end)
+    end
+  end
+
   describe "radio restarts" do
     @tag :capture_log
     test "resubscribes after the Radio restarts and applies reports again" do
@@ -1826,6 +1995,22 @@ defmodule UniversalProxy.TuyaBeaconMesh.LightsTest do
   end
 
   defp set_sn(who, dps), do: sent_sn(fn -> Lights.set(who, dps) end)
+
+  # A stream frame put on air and cleared; its reply SN is the one on air.
+  defp stream_sn(dest, dps) do
+    before = length(advertises())
+    assert {:ok, sn} = Lights.stream(dest, dps, 100)
+    wait_until(fn -> length(advertises()) > before end)
+    :ok = Radio.stop_tx()
+    assert advertises() |> List.last() |> frame_sn() == sn
+    sn
+  end
+
+  defp decrypt_dps(frame, mask, key) do
+    <<_hdr, _head::binary-7, _payload_crc, masked::binary-16, _crc>> = frame
+    cipher = :crypto.exor(masked, Crypto.key_bytes(mask))
+    cipher |> Crypto.xxtea_decrypt(Crypto.key_bytes(key)) |> Dp.decode()
+  end
 
   # Ends the advert on air as its timer would, and waits for the next one.
   defp finish_tx do

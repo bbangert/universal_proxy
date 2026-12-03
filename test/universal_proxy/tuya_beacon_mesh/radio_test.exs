@@ -349,6 +349,110 @@ defmodule UniversalProxy.TuyaBeaconMesh.RadioTest do
     end
   end
 
+  describe "TX notifications" do
+    setup :start_radio
+
+    defp notify_send(sn, duration_ms, opts \\ []) do
+      ref = make_ref()
+      :ok = Radio.send_frame(device_frame(sn), duration_ms, [notify: {self(), ref}] ++ opts)
+      ref
+    end
+
+    test "a frame reports :aired once its time on air is up" do
+      a = notify_send(1, 30)
+      assert_receive {:radio_tx, ^a, :aired}, 1_000
+
+      b = notify_send(2, 60_000)
+      refute_received {:radio_tx, ^b, _}
+      finish_tx()
+      assert_received {:radio_tx, ^b, :aired}
+      refute_received {:radio_tx, _, _}
+    end
+
+    test "a coalesced-away frame is :dropped; its replacement airs" do
+      a = notify_send(1, 60_000)
+      b = notify_send(2, 60_000, coalesce: :stream)
+      c = notify_send(3, 60_000, coalesce: :stream)
+      assert_received {:radio_tx, ^b, :dropped}
+      assert {:ok, %{queued: 1}} = Radio.status()
+
+      finish_tx()
+      assert_received {:radio_tx, ^a, :aired}
+      finish_tx()
+      assert_received {:radio_tx, ^c, :aired}
+      refute_received {:radio_tx, _, _}
+    end
+
+    test "a :control send drops queued :normal frames as :dropped" do
+      a = notify_send(1, 60_000)
+      b = notify_send(2, 60_000)
+      c = notify_send(3, 60_000, class: :control)
+      assert_received {:radio_tx, ^b, :dropped}
+
+      finish_tx()
+      assert_received {:radio_tx, ^a, :aired}
+      finish_tx()
+      assert_received {:radio_tx, ^c, :aired}
+    end
+
+    test "stop_tx and clear_tx: the frame on air :aired, the queued ones :dropped" do
+      for stop <- [&Radio.stop_tx/0, &Radio.clear_tx/0] do
+        a = notify_send(1, 60_000)
+        b = notify_send(2, 60_000)
+        c = notify_send(3, 60_000)
+
+        :ok = stop.()
+        assert_received {:radio_tx, ^a, :aired}
+        assert_received {:radio_tx, ^b, :dropped}
+        assert_received {:radio_tx, ^c, :dropped}
+        refute_received {:radio_tx, _, _}
+      end
+    end
+
+    @tag :capture_log
+    test "a queued frame refused at its turn reports the error; a refused send only replies" do
+      a = notify_send(1, 60_000)
+      b = notify_send(2, 60_000)
+      c = notify_send(3, 60_000)
+
+      FakeBluez.fail(:advertise, :rejected)
+      finish_tx()
+      FakeBluez.succeed(:advertise)
+
+      assert_received {:radio_tx, ^a, :aired}
+      assert_received {:radio_tx, ^b, {:error, {:advertise, :rejected}}}
+      assert_received {:radio_tx, ^c, {:error, {:advertise, :rejected}}}
+
+      # Nothing on air: the refusal reaches the caller, and no message.
+      FakeBluez.fail(:advertise, :busy)
+      ref = make_ref()
+
+      assert {:error, {:advertise, :busy}} =
+               Radio.send_frame(device_frame(4), 60_000, notify: {self(), ref})
+
+      refute_received {:radio_tx, ^ref, _}
+    end
+
+    test "the radio stopping: the frame on air :aired, the queued one :dropped" do
+      a = notify_send(1, 60_000)
+      b = notify_send(2, 60_000)
+      stop_supervised!({Radio, 0})
+      assert_received {:radio_tx, ^a, :aired}
+      assert_received {:radio_tx, ^b, :dropped}
+    end
+
+    test "a bad notify target is refused before anything is sent" do
+      ref = make_ref()
+
+      for notify <- [self(), {self(), :tag}, {:me, ref}, {self(), ref, 1}] do
+        assert {:error, :bad_notify} = Radio.send_frame(device_frame(), 10, notify: notify)
+      end
+
+      assert advertises() == []
+      assert {:ok, %{tx: nil, queued: 0}} = Radio.status()
+    end
+  end
+
   describe "runtime loss" do
     setup :start_radio
 
