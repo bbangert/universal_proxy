@@ -305,6 +305,118 @@ defmodule UniversalProxy.TuyaBeaconMesh.RadioUserChannelTest do
     end
   end
 
+  describe "TX notification after a stop the controller refuses" do
+    @refused {:error, {:status, 0x0C}}
+
+    # The test process's mailbox holds the fake channel's calls and the
+    # Radio's notifications in arrival order.
+    defp mailbox_order(server) do
+      {:messages, messages} = Process.info(self(), :messages)
+
+      Enum.flat_map(messages, fn
+        {:hci, ^server, call} -> [call]
+        {:radio_tx, _ref, outcome} -> [{:radio_tx, outcome}]
+        _other -> []
+      end)
+    end
+
+    defp send_refused_stop(ctx) do
+      ref = make_ref()
+      set(ctx, {:le_set_advertising_enable, false}, @refused)
+      :ok = Radio.send_frame(frame(1), 20, server: ctx.radio, notify: {self(), ref})
+      wait_until(fn -> not status!(ctx).ready end)
+      ref
+    end
+
+    @tag :capture_log
+    test "disable refused twice: :aired only after the teardown's HCI Reset, once" do
+      ctx = ready!(start_radio(retry_ms: 60_000))
+      ref = send_refused_stop(ctx)
+
+      # Stop refused, teardown's retry refused, then the Reset that clears
+      # the advert (and the scan, so no scan disable follows).
+      assert [
+               {:le_set_advertising_data, _ad, 2_000},
+               {:le_set_advertising_enable, true, 2_000},
+               {:le_set_advertising_enable, false, 2_000},
+               {:le_set_advertising_enable, false, 1_000},
+               {:reset, 1_000},
+               {:radio_tx, :aired}
+             ] = mailbox_order(ctx.server)
+
+      assert_received {:radio_tx, ^ref, :aired}
+      refute_received {:radio_tx, _, _}
+      # The channel is kept for the next setup.
+      assert %{lease_held: true, advertise_failures: 1} = status!(ctx)
+    end
+
+    @tag :capture_log
+    test "disable and Reset refused: the channel is closed before :aired" do
+      ctx = ready!(start_radio(retry_ms: 60_000))
+      set(ctx, :reset, @refused)
+      ref = send_refused_stop(ctx)
+
+      assert [
+               {:le_set_advertising_data, _ad, 2_000},
+               {:le_set_advertising_enable, true, 2_000},
+               {:le_set_advertising_enable, false, 2_000},
+               {:le_set_advertising_enable, false, 1_000},
+               {:reset, 1_000},
+               :closed,
+               {:radio_tx, :aired}
+             ] = mailbox_order(ctx.server)
+
+      assert_received {:radio_tx, ^ref, :aired}
+      refute_received {:radio_tx, _, _}
+      assert %{lease_held: false} = status!(ctx)
+    end
+
+    @tag :capture_log
+    test "a refused stop that wedges the controller still reports :aired once, after the Reset" do
+      ctx = ready!(start_radio(wedge_failures: 1, wedge_retry_ms: 60_000))
+      a = make_ref()
+      :ok = Radio.send_frame(frame(2), 60_000, server: ctx.radio, notify: {self(), a})
+      b = send_refused_stop_queued(ctx)
+
+      assert %{last_error: {:controller_wedged, {:status, 0x0C}}, wedges: 1} = status!(ctx)
+      order = mailbox_order(ctx.server)
+
+      assert Enum.find_index(order, &(&1 == {:reset, 1_000})) <
+               Enum.find_index(order, &(&1 == {:radio_tx, :aired}))
+
+      # The frame on air aired; the queued one never did.
+      assert_received {:radio_tx, ^a, :aired}
+      assert_received {:radio_tx, ^b, :dropped}
+      refute_received {:radio_tx, _, _}
+    end
+
+    # Queues a frame behind the one on air, then ends that one with a
+    # refused disable.
+    defp send_refused_stop_queued(ctx) do
+      ref = make_ref()
+      :ok = Radio.send_frame(frame(3), 60_000, server: ctx.radio, notify: {self(), ref})
+      set(ctx, {:le_set_advertising_enable, false}, @refused)
+      :ok = Radio.stop_tx(server: ctx.radio)
+      wait_until(fn -> not status!(ctx).ready end)
+      ref
+    end
+
+    @tag :capture_log
+    test "a refused stop while the Radio stops: :aired after the channel is closed" do
+      ctx = ready!(start_radio())
+      ref = make_ref()
+      :ok = Radio.send_frame(frame(1), 60_000, server: ctx.radio, notify: {self(), ref})
+      set(ctx, {:le_set_advertising_enable, false}, @refused)
+
+      stop_supervised!({Radio, 0})
+      order = mailbox_order(ctx.server)
+      assert List.last(order) == {:radio_tx, :aired}
+      assert :closed in order
+      assert_received {:radio_tx, ^ref, :aired}
+      refute_received {:radio_tx, _, _}
+    end
+  end
+
   describe "reports" do
     test "advertising reports become frames through the Carrier, other AD ignored" do
       ctx = ready!(start_radio())

@@ -29,7 +29,9 @@ defmodule UniversalProxy.TuyaBeaconMesh.Radio.Transport do
       attempt got, so `c:teardown/1` can undo exactly that.
     * `c:teardown/1` — undoes a (partial) setup before the Radio retries
       it; may keep what the next setup can reuse. The Radio has already
-      taken any advert off air with `c:stop_transmit/2`.
+      asked for any advert to come off air with `c:stop_transmit/2`, but
+      that may have failed: nothing may be left advertising afterwards
+      (see the callback), or `c:advertising_down?/1` must say otherwise.
     * `c:terminate/2` — releases everything when the Radio stops.
 
   ## Events
@@ -81,12 +83,43 @@ defmodule UniversalProxy.TuyaBeaconMesh.Radio.Transport do
   @typedoc "What `c:setup/2` may report besides its result."
   @type setup_event :: {:controller_reset, atom()}
 
+  @doc """
+  Brings the controller up. It must not succeed while an advert of an
+  earlier setup may still be on air (see `c:advertising_down?/1`): the
+  Radio takes a successful setup as proof that none is.
+  """
   @callback setup(t(), reset? :: boolean()) ::
               {:ok, t(), [setup_event()]} | {:error, reason(), t(), [setup_event()]}
 
-  @doc "Undoes setup (also a partial one) so that it can be retried."
+  @doc """
+  Undoes setup (also a partial one) so that it can be retried.
+
+  When it returns, nothing this transport put on air may still be
+  advertising, also after a `c:stop_transmit/2` that failed: the advert
+  is confirmed down (the controller confirmed its removal or disable, or
+  a controller reset cleared it), or the transport has closed its own
+  channel to the controller. A transport that can't always get there
+  (the controller keeps refusing the removal) implements
+  `c:advertising_down?/1` and says so. The Radio reports a frame whose
+  `c:stop_transmit/2` failed as aired (`{:radio_tx, ref, :aired}`, see
+  `Radio`) right after this callback unless `c:advertising_down?/1` is
+  false, and a consumer may start its next frame on that.
+  """
   @callback teardown(t()) :: t()
 
+  @doc """
+  Whether everything this transport put on air is confirmed down. Asked
+  after `c:teardown/1`; without it the answer is yes. While it is false
+  the Radio holds back the `:aired` of frames whose `c:stop_transmit/2`
+  failed, until a later `c:teardown/1` leaves it true, `c:setup/2`
+  succeeds, or the Radio stops.
+  """
+  @callback advertising_down?(t()) :: boolean()
+
+  @doc """
+  Releases the controller for good, taking down what it can: the Radio
+  reports every held frame as aired after it, confirmed or not.
+  """
   @callback terminate(reason :: term(), t()) :: :ok
 
   @doc """
@@ -140,5 +173,5 @@ defmodule UniversalProxy.TuyaBeaconMesh.Radio.Transport do
   """
   @callback fallback?(reason()) :: boolean() | :transient
 
-  @optional_callbacks fallback?: 1
+  @optional_callbacks fallback?: 1, advertising_down?: 1
 end

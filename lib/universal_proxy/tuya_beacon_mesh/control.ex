@@ -14,7 +14,9 @@ defmodule UniversalProxy.TuyaBeaconMesh.Control do
     * group frames to `FFgg` use `(beaconKey, beaconKey)` — bulbs never
       learn a distinct groupKey;
     * advertise for at least 3_000 ms (builders' nominal times are shorter;
-      the scan duty cycle needs the longer window).
+      the scan duty cycle needs the longer window). `stream_set/6` is the
+      exception: music-mode frames paced one after another, which the bulbs
+      followed losslessly at about 100 ms each (2026-12-03).
 
   `ping_all/2` builds the app's broadcast ping (`FF FF`, keyed
   `(beaconKey, beaconKey)`). It works on these bulbs, but on one
@@ -31,6 +33,8 @@ defmodule UniversalProxy.TuyaBeaconMesh.Control do
 
   @phone_addr 0x8001
   @min_send_ms 3_000
+  @min_stream_ms 20
+  @max_stream_ms 3_000
 
   @modes %{white: 0, colour: 1, scene: 2, music: 3}
 
@@ -221,6 +225,31 @@ defmodule UniversalProxy.TuyaBeaconMesh.Control do
   end
 
   def group_set(gg, _sn, _dps, _beacon_key, _opts), do: {:error, {:bad_group, gg}}
+
+  @doc """
+  Streaming DP set (no ack) to `dst`: a node id, `<<0xFF, gg>>` for a
+  group or `<<0xFF, 0xFF>>` for every bulb, with the key/mask pair for
+  that destination (unicast `(localKey, beaconKey)`, group and broadcast
+  `(beaconKey, beaconKey)`). `dps` as in `friendly_dps/1`.
+
+  Unlike the other builders the send time is **not** raised to
+  `min_send_ms/0`: it is `send_ms` clamped to
+  #{@min_stream_ms}..#{@max_stream_ms} (`stream_send_ms/1`), for frames
+  paced one after another (music mode).
+  """
+  @spec stream_set(P2.addr(), 0..0xFFFF, term(), key(), key(), integer()) ::
+          {:ok, request()} | {:error, term()}
+  def stream_set(dst, sn, dps, key, mask, send_ms) when is_integer(send_ms) do
+    with {:ok, dp_list} <- friendly_dps(dps),
+         {:ok, tlv} <- Dp.encode(dp_list) do
+      {frame, _send_ms, window, expect} = P2.dp_set(@phone_addr, dst, sn, tlv, key, mask)
+      {:ok, {frame, stream_send_ms(send_ms), window, expect}}
+    end
+  end
+
+  @doc "A streaming send time: `ms` clamped to #{@min_stream_ms}..#{@max_stream_ms}."
+  @spec stream_send_ms(integer()) :: pos_integer()
+  def stream_send_ms(ms) when is_integer(ms), do: ms |> max(@min_stream_ms) |> min(@max_stream_ms)
 
   defp ack_opt(opts) do
     with true <- Keyword.keyword?(opts),

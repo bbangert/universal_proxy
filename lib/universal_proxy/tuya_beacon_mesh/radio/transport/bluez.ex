@@ -57,6 +57,28 @@ defmodule UniversalProxy.TuyaBeaconMesh.Radio.Transport.Bluez do
   errors the kernel has no specific status for, and HCI command timeouts),
   `:refused` for anything else.
 
+  ## Taking an advert off air
+
+  An advert counts as down only once `Bluez.Mgmt.stop_advertising/3` has
+  answered for it (`:ok`: the kernel confirmed the removal; `{:error,
+  :unknown_instance}`: Mgmt no longer tracks it, which it does only for
+  an instance the kernel confirmed or reported removed). The call is made
+  with the lease the advert was sent under, also after that lease ended:
+  `Bluez.Radio.release/1` and a lease ending only *tell* Mgmt, which
+  removes the lease's instances afterwards and keeps one whose removal
+  the kernel refused, so the call is both the wait for that removal and
+  its retry.
+
+  An advert whose removal failed is remembered and retried in
+  `teardown/1`, after the lease is released, and at the start of every
+  `setup/2`. While one is left, `advertising_down?/1` is false and setup
+  power-cycles the adapter, tries once more, and otherwise fails with
+  `{:advert_stuck, instances}`: the Radio stays not ready (and retries)
+  rather than send new frames next to an old one. What this can't see: a
+  `Bluez.Mgmt` that restarted has forgotten its instances (its own
+  shutdown removes them without waiting for the kernel), so it answers
+  `:unknown_instance` for an advert that may still be up.
+
   The `Bluez.*` modules are injectable (`:bluez_radio`, `:mgmt`,
   `:rebus`, `:dbus`, `:receiver` options) so the Radio is testable
   off-board; `:receiver_stop_ms` (default #{2_000}) is how long a stopping
@@ -92,6 +114,10 @@ defmodule UniversalProxy.TuyaBeaconMesh.Radio.Transport.Bluez do
        receiver_stop_ms: Keyword.get(opts, :receiver_stop_ms, @receiver_stop_ms),
        adapters_fun: Keyword.get(opts, :adapters_fun, &Bluez.Client.adapters_info/0),
        radio_mon: nil,
+       # The advert on air with the lease it was sent under, and those
+       # whose removal failed (see "Taking an advert off air").
+       on_air: nil,
+       unstopped: [],
        lease: nil,
        conn: nil,
        conn_mon: nil,
@@ -106,17 +132,29 @@ defmodule UniversalProxy.TuyaBeaconMesh.Radio.Transport.Bluez do
   # reported even when a later step fails, so it isn't repeated.
   @impl true
   def setup(state, reset?) do
+    state = retry_unstopped(state)
+
     with {:ok, state} <- resolve_index(state),
          {:ok, state} <- connect(state),
          {:ok, state} <- check_adapter(state),
-         {:ok, state, events} <- reset_controller(state, reset?) do
-      case bring_up(state) do
-        {:ok, state} -> {:ok, state, events}
+         {:ok, state, events} <- reset_controller(state, reset? or state.unstopped != []) do
+      with {:ok, state} <- unstopped_gone(retry_unstopped(state)),
+           {:ok, state} <- bring_up(state) do
+        {:ok, state, events}
+      else
         {:error, reason, state} -> {:error, reason, state, events}
       end
     else
       {:error, reason, state} -> {:error, reason, state, []}
     end
+  end
+
+  # No new frame goes out next to an old one still advertising.
+  defp unstopped_gone(%{unstopped: []} = state), do: {:ok, state}
+
+  defp unstopped_gone(state) do
+    instances = state.unstopped |> Enum.map(&elem(&1, 1)) |> Enum.sort()
+    {:error, {:advert_stuck, instances}, state}
   end
 
   defp bring_up(state) do
@@ -131,12 +169,37 @@ defmodule UniversalProxy.TuyaBeaconMesh.Radio.Transport.Bluez do
 
   # Takes everything setup got back down, except the D-Bus connection and
   # the Bluez.Radio subscription, which are reused by the next attempt.
-  # Releasing the lease removes every instance sent under it.
+  # Releasing the lease makes Mgmt remove every instance sent under it,
+  # but only afterwards and without a retry, so an advert a failed
+  # stop_transmit left behind is removed (or waited for) explicitly.
   @impl true
   def teardown(state) do
     state = state |> stop_receiver() |> stop_discovery()
     if state.lease != nil, do: state.bluez_radio.release(state.lease)
-    %{state | lease: nil}
+    retry_unstopped(%{state | lease: nil})
+  end
+
+  @impl true
+  def advertising_down?(state), do: state.unstopped == []
+
+  defp retry_unstopped(%{unstopped: []} = state), do: state
+
+  defp retry_unstopped(state) do
+    left =
+      Enum.reject(state.unstopped, fn {lease, instance} ->
+        remove(state, lease, instance) == :ok
+      end)
+
+    %{state | unstopped: left}
+  end
+
+  # :ok once Mgmt answered that the instance is gone.
+  defp remove(state, lease, instance) do
+    case state.mgmt.stop_advertising(lease, instance) do
+      :ok -> :ok
+      {:error, :unknown_instance} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
   end
 
   # The D-Bus connection closes, and the Bluez.Radio monitor goes, with the
@@ -151,7 +214,7 @@ defmodule UniversalProxy.TuyaBeaconMesh.Radio.Transport.Bluez do
   def transmit(state, ad_bytes) do
     case state.mgmt.advertise(state.lease, ad_bytes, flags: [:connectable]) do
       {:ok, instance} ->
-        {:ok, instance, state}
+        {:ok, instance, %{state | on_air: {state.lease, instance}}}
 
       {:error, reason} when reason in @uncertain_advertise_errors ->
         {:error, {:uncertain, reason}, state}
@@ -164,18 +227,25 @@ defmodule UniversalProxy.TuyaBeaconMesh.Radio.Transport.Bluez do
     end
   end
 
-  # Without a lease (it ended) Mgmt has already removed the instance.
+  # Asked of Mgmt under the lease the advert was sent with, also when
+  # that lease has ended since: Mgmt removes an ended lease's instances
+  # only after the fact, and this call waits for that removal.
   @impl true
-  def stop_transmit(%{lease: nil} = state, _instance), do: {:ok, state}
+  def stop_transmit(%{on_air: {lease, instance}} = state, instance) do
+    state = %{state | on_air: nil}
 
-  def stop_transmit(state, instance) do
-    case state.mgmt.stop_advertising(state.lease, instance) do
-      :ok -> {:ok, state}
-      {:error, :unknown_instance} -> {:ok, state}
+    case remove(state, lease, instance) do
+      :ok ->
+        {:ok, state}
+
       # Never counted towards a wedge: only refused advertises are.
-      {:error, reason} -> {:error, {:uncertain, reason}, state}
+      {:error, reason} ->
+        unstopped = [{lease, instance} | state.unstopped]
+        {:error, {:uncertain, reason}, %{state | unstopped: unstopped}}
     end
   end
+
+  def stop_transmit(state, _instance), do: {:ok, state}
 
   @impl true
   def health_check(state) do
@@ -202,7 +272,7 @@ defmodule UniversalProxy.TuyaBeaconMesh.Radio.Transport.Bluez do
     do: {:ok, [{:report, address, frame, rssi}], state}
 
   # Bluez.Radio notifies every subscriber of every lease end; only ours
-  # matters. Mgmt has already taken its adverts off air.
+  # matters. Mgmt takes its adverts off air on the same notice.
   def handle_info({:radio_lease_ended, ref}, %{lease: %{ref: ref}} = state),
     do: {:ok, [{:lost, :lease_ended}], %{state | lease: nil}}
 

@@ -33,7 +33,11 @@ defmodule UniversalProxy.TuyaBeaconMesh.Radio.Transport.UserChannel do
   recovery, reported as `{:controller_reset, :hci_reset}`, or
   `{:controller_reset, :rebind}` when the channel had to be bound again
   first. `teardown/1` stops scanning and advertising but keeps the
-  channel, so the next setup resets the controller in place.
+  channel, so the next setup resets the controller in place. It never
+  returns with an advert possibly on air on a channel it still holds: a
+  refused Enable false is followed by an HCI Reset, and when that fails
+  too the channel is closed (the kernel shuts the controller down as it
+  hands it back).
 
   A frame is LE Set Advertising Data then LE Set Advertising Enable;
   stopping it is Enable false. A non-zero HCI status or a timeout (also
@@ -149,15 +153,13 @@ defmodule UniversalProxy.TuyaBeaconMesh.Radio.Transport.UserChannel do
   def fallback?({:bind, :ebusy}), do: :transient
   def fallback?(_reason), do: true
 
-  # Keeps the channel: the next setup resets the controller on it.
+  # Keeps the channel when it can: the next setup resets the controller
+  # on it.
   @impl true
   def teardown(%{server: nil} = t), do: %{t | scanning: false, advertising: false}
 
   def teardown(t) do
-    t =
-      if t.advertising,
-        do: quietly(t, &t.hci_user.le_set_advertising_enable(&1, false, @quick_ms)),
-        else: t
+    t = if t.advertising, do: advertising_off(t), else: t
 
     t =
       if t.scanning and t.server != nil,
@@ -165,6 +167,25 @@ defmodule UniversalProxy.TuyaBeaconMesh.Radio.Transport.UserChannel do
         else: t
 
     %{t | scanning: false, advertising: false}
+  end
+
+  # The Radio reports a frame as off air once teardown returns, so an
+  # advert the controller won't disable must not survive it: a Reset
+  # clears it (and the scan), and a controller that refuses that too is
+  # given up, which closes it.
+  defp advertising_off(t) do
+    case t.hci_user.le_set_advertising_enable(t.server, false, @quick_ms) do
+      {:error, reason} when reason in [:closed, :timeout] -> forget(t)
+      {:error, _status} -> reset_or_forget(t)
+      _ok -> t
+    end
+  end
+
+  defp reset_or_forget(t) do
+    case t.hci_user.reset(t.server, @quick_ms) do
+      :ok -> %{t | scanning: false}
+      {:error, _reason} -> forget(t)
+    end
   end
 
   # A reset before closing leaves nothing on air for the moment until

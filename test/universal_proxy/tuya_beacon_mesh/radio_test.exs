@@ -96,6 +96,45 @@ defmodule UniversalProxy.TuyaBeaconMesh.RadioTest do
     {:ok, _} = Radio.status()
   end
 
+  # Sends frame `sn` with this process as its notify target.
+  defp notify_send(sn, duration_ms, opts \\ []) do
+    ref = make_ref()
+    :ok = Radio.send_frame(device_frame(sn), duration_ms, [notify: {self(), ref}] ++ opts)
+    ref
+  end
+
+  # A notify target that forwards each message with the fake transport's
+  # calls as they stood then: they show what the radio had done before
+  # notifying.
+  defp calls_at_notify do
+    test = self()
+    {make_ref(), spawn_link(fn -> watch_notifications(test) end)}
+  end
+
+  defp watch_notifications(test) do
+    receive do
+      {:sync, ref} -> send(test, {:synced, ref})
+      msg -> send(test, {:notified, msg, FakeBluez.calls()})
+    end
+
+    watch_notifications(test)
+  end
+
+  # The fake transport's advert removals and lease releases, in order.
+  defp tx_calls(calls) do
+    Enum.filter(calls, &(match?({:stop, _}, &1) or match?({:release, _}, &1)))
+  end
+
+  # Nothing more reached the watcher: it has handled everything sent to
+  # it before this call (call it once the Radio has answered a call, so
+  # whatever the Radio sent is ahead of the sync).
+  defp refute_notified(watcher) do
+    ref = make_ref()
+    send(watcher, {:sync, ref})
+    assert_receive {:synced, ^ref}
+    refute_received {:notified, _, _}
+  end
+
   setup do
     FakeBluez.ensure_started()
     FakeBluez.reset()
@@ -346,6 +385,319 @@ defmodule UniversalProxy.TuyaBeaconMesh.RadioTest do
         assert {:error, :not_running} = fun.(server: :no_such_radio)
         assert fun.(server: Radio) != {:error, :not_running}
       end
+    end
+  end
+
+  describe "TX notifications" do
+    setup :start_radio
+
+    test "a frame reports :aired once its time on air is up" do
+      a = notify_send(1, 30)
+      assert_receive {:radio_tx, ^a, :aired}, 1_000
+
+      b = notify_send(2, 60_000)
+      refute_received {:radio_tx, ^b, _}
+      finish_tx()
+      assert_received {:radio_tx, ^b, :aired}
+      refute_received {:radio_tx, _, _}
+    end
+
+    test "a coalesced-away frame is :dropped by the time its replacement is accepted, and never airs" do
+      a = notify_send(1, 60_000)
+      b = notify_send(2, 60_000, coalesce: :stream)
+      c = notify_send(3, 60_000, coalesce: :stream)
+      # Sent before send_frame replied for c.
+      assert_received {:radio_tx, ^b, :dropped}
+      assert {:ok, %{queued: 1}} = Radio.status()
+
+      finish_tx()
+      assert_received {:radio_tx, ^a, :aired}
+      finish_tx()
+      assert_received {:radio_tx, ^c, :aired}
+      refute_received {:radio_tx, _, _}
+
+      assert {:ok, %{tx: nil, queued: 0}} = Radio.status()
+
+      assert advertises() == [
+               Carrier.ad_bytes(device_frame(1)),
+               Carrier.ad_bytes(device_frame(3))
+             ]
+    end
+
+    test "a :control send drops queued :normal frames as :dropped" do
+      a = notify_send(1, 60_000)
+      b = notify_send(2, 60_000)
+      c = notify_send(3, 60_000, class: :control)
+      assert_received {:radio_tx, ^b, :dropped}
+
+      finish_tx()
+      assert_received {:radio_tx, ^a, :aired}
+      finish_tx()
+      assert_received {:radio_tx, ^c, :aired}
+      refute_received {:radio_tx, _, _}
+
+      assert {:ok, %{tx: nil, queued: 0}} = Radio.status()
+
+      assert advertises() == [
+               Carrier.ad_bytes(device_frame(1)),
+               Carrier.ad_bytes(device_frame(3))
+             ]
+    end
+
+    test "stop_tx and clear_tx: the frame on air :aired, the queued ones :dropped for good" do
+      for {stop, n} <- Enum.with_index([&Radio.stop_tx/0, &Radio.clear_tx/0], 1) do
+        a = notify_send(1, 60_000)
+        b = notify_send(2, 60_000)
+        c = notify_send(3, 60_000)
+
+        :ok = stop.()
+        assert_received {:radio_tx, ^a, :aired}
+        assert_received {:radio_tx, ^b, :dropped}
+        assert_received {:radio_tx, ^c, :dropped}
+        refute_received {:radio_tx, _, _}
+
+        # Nothing left to air later: only each round's first frame went out.
+        assert {:ok, %{tx: nil, queued: 0}} = Radio.status()
+        assert length(advertises()) == n
+      end
+    end
+
+    test "one notify target for two frames gets one message per frame" do
+      ref = make_ref()
+      :ok = Radio.send_frame(device_frame(1), 60_000, notify: {self(), ref})
+      :ok = Radio.send_frame(device_frame(2), 60_000, notify: {self(), ref})
+
+      :ok = Radio.stop_tx()
+      assert_received {:radio_tx, ^ref, :aired}
+      assert_received {:radio_tx, ^ref, :dropped}
+      refute_received {:radio_tx, _, _}
+    end
+
+    @tag :capture_log
+    test "a queued frame refused at its turn reports the error; a refused send only replies" do
+      a = notify_send(1, 60_000)
+      b = notify_send(2, 60_000)
+      c = notify_send(3, 60_000)
+
+      FakeBluez.fail(:advertise, :rejected)
+      finish_tx()
+
+      assert_received {:radio_tx, ^a, :aired}
+      assert_received {:radio_tx, ^b, {:error, {:advertise, :rejected}}}
+      assert_received {:radio_tx, ^c, {:error, {:advertise, :rejected}}}
+
+      # Per-frame refusals: none of them counts towards a wedge.
+      assert {:ok, %{ready: true, advertise_failures: 0, tx: nil, queued: 0}} = Radio.status()
+
+      # Nothing on air: the refusal reaches the caller, and no message.
+      FakeBluez.fail(:advertise, :busy)
+      ref = make_ref()
+
+      assert {:error, {:advertise, :busy}} =
+               Radio.send_frame(device_frame(4), 60_000, notify: {self(), ref})
+
+      assert {:ok, %{ready: true, advertise_failures: 0}} = Radio.status()
+      refute_received {:radio_tx, _, _}
+    end
+
+    @tag :capture_log
+    test "an uncertain advertise: the reply alone for a direct send, a message at a queued frame's turn" do
+      FakeBluez.fail(:advertise, :lease_expired)
+      ref = make_ref()
+
+      assert {:error, {:uncertain, :lease_expired}} =
+               Radio.send_frame(device_frame(1), 60_000, notify: {self(), ref})
+
+      FakeBluez.succeed(:advertise)
+      wait_until(&ready?/0)
+      refute_received {:radio_tx, _, _}
+
+      a = notify_send(2, 60_000)
+      b = notify_send(3, 60_000)
+      c = notify_send(4, 60_000)
+      FakeBluez.fail(:advertise, :lease_expired)
+      finish_tx()
+      FakeBluez.succeed(:advertise)
+
+      # b's outcome is unknown; the radio went not ready, dropping c.
+      assert_received {:radio_tx, ^a, :aired}
+      assert_received {:radio_tx, ^b, {:error, {:uncertain, :lease_expired}}}
+      assert_received {:radio_tx, ^c, :dropped}
+
+      wait_until(&ready?/0)
+      refute_received {:radio_tx, _, _}
+    end
+
+    @tag :capture_log
+    test "losing readiness: on air :aired, queued :dropped; a send while not ready only replies" do
+      a = notify_send(1, 60_000)
+      b = notify_send(2, 60_000)
+
+      holder = start_supervised!({Task, fn -> Process.sleep(:infinity) end})
+      FakeBluez.fail(:acquire, {:held_by, holder})
+      :ok = FakeBluez.end_lease()
+      wait_until(fn -> not ready?() end)
+
+      assert_received {:radio_tx, ^a, :aired}
+      assert_received {:radio_tx, ^b, :dropped}
+
+      ref = make_ref()
+
+      assert {:error, :not_ready} =
+               Radio.send_frame(device_frame(3), 60_000, notify: {self(), ref})
+
+      FakeBluez.succeed(:acquire)
+      wait_until(&ready?/0)
+      refute_received {:radio_tx, _, _}
+      assert length(advertises()) == 1
+    end
+
+    test "a notify target that died is harmless" do
+      {dead, mon} = spawn_monitor(fn -> :ok end)
+      assert_receive {:DOWN, ^mon, :process, ^dead, _}
+      radio = Process.whereis(Radio)
+
+      :ok = Radio.send_frame(device_frame(1), 60_000, notify: {dead, make_ref()})
+      :ok = Radio.send_frame(device_frame(2), 60_000, notify: {dead, make_ref()})
+      b = notify_send(3, 60_000)
+      :ok = Radio.stop_tx()
+      assert_received {:radio_tx, ^b, :dropped}
+
+      c = notify_send(4, 60_000)
+      finish_tx()
+      assert_received {:radio_tx, ^c, :aired}
+      assert Process.whereis(Radio) == radio
+    end
+
+    test "the radio stopping: the frame on air :aired, the queued one :dropped" do
+      a = notify_send(1, 60_000)
+      b = notify_send(2, 60_000)
+      stop_supervised!({Radio, 0})
+      assert_received {:radio_tx, ^a, :aired}
+      assert_received {:radio_tx, ^b, :dropped}
+      refute_received {:radio_tx, _, _}
+    end
+
+    test ":aired comes after the transport took the advert off air" do
+      {ref, watcher} = calls_at_notify()
+      :ok = Radio.send_frame(device_frame(1), 60_000, notify: {watcher, ref})
+      {:ok, %{tx: %{instance: instance}}} = Radio.status()
+
+      :ok = Radio.stop_tx()
+      assert_receive {:notified, {:radio_tx, ^ref, :aired}, calls}
+      assert {:stop, instance} in calls
+
+      {:ok, _} = Radio.status()
+      refute_notified(watcher)
+    end
+
+    @tag :capture_log
+    test "a failed stop holds :aired until the removal is confirmed after the release, sent once" do
+      {ref, watcher} = calls_at_notify()
+      :ok = Radio.send_frame(device_frame(1), 60_000, notify: {watcher, ref})
+      {:ok, %{tx: %{instance: instance}}} = Radio.status()
+
+      # The stop fails once, and the lease's end leaves the instance to a
+      # removal still queued in Mgmt: only the teardown's own stop, after
+      # the release, confirms it gone.
+      FakeBluez.fail(:lease_cleanup, :pending)
+      FakeBluez.fail(:stop_advertising, {:once, :busy})
+
+      :ok = Radio.stop_tx()
+      assert_receive {:notified, {:radio_tx, ^ref, :aired}, calls}
+
+      assert [{:stop, ^instance}, {:release, _}, {:stop, ^instance}] =
+               Enum.take(tx_calls(calls), -3)
+
+      assert FakeBluez.instances() == %{}
+
+      wait_until(&ready?/0)
+      refute_notified(watcher)
+    end
+
+    @tag :capture_log
+    test "a removal that keeps failing holds :aired, and readiness, until it goes through" do
+      {ref, watcher} = calls_at_notify()
+      :ok = Radio.send_frame(device_frame(1), 60_000, notify: {watcher, ref})
+      {:ok, %{tx: %{instance: instance}}} = Radio.status()
+      FakeBluez.fail(:lease_cleanup, :pending)
+      FakeBluez.fail(:stop_advertising, :busy)
+
+      :ok = Radio.stop_tx()
+
+      # Still up after the teardown and after setup attempts (each retries
+      # the removal, and power-cycles the adapter): not ready, no message.
+      wait_until(fn ->
+        match?({:ok, %{ready: false, last_error: {:advert_stuck, [^instance]}}}, Radio.status())
+      end)
+
+      wait_until(fn -> Enum.any?(power_sets(FakeBluez.calls()), &match?({_path, false}, &1)) end)
+      assert %{^instance => _} = FakeBluez.instances()
+      assert {:error, :not_ready} = Radio.send_frame(device_frame(2), 10)
+      refute_notified(watcher)
+
+      FakeBluez.succeed(:stop_advertising)
+      wait_until(&ready?/0)
+      assert_receive {:notified, {:radio_tx, ^ref, :aired}, _calls}
+      assert FakeBluez.instances() == %{}
+
+      {:ok, _} = Radio.status()
+      refute_notified(watcher)
+    end
+
+    @tag :capture_log
+    test "a lease that ended under the advert: :aired once Mgmt confirms the removal" do
+      {ref, watcher} = calls_at_notify()
+      :ok = Radio.send_frame(device_frame(1), 60_000, notify: {watcher, ref})
+      {:ok, %{tx: %{instance: instance}}} = Radio.status()
+      FakeBluez.fail(:lease_cleanup, :pending)
+
+      :ok = FakeBluez.end_lease()
+      assert_receive {:notified, {:radio_tx, ^ref, :aired}, calls}
+      assert {:stop, instance} in calls
+      assert FakeBluez.instances() == %{}
+
+      wait_until(&ready?/0)
+      refute_notified(watcher)
+    end
+
+    @tag :capture_log
+    test "a removal still failing when the radio stops: :aired all the same, once" do
+      {ref, watcher} = calls_at_notify()
+      :ok = Radio.send_frame(device_frame(1), 60_000, notify: {watcher, ref})
+      FakeBluez.fail(:lease_cleanup, :pending)
+      FakeBluez.fail(:stop_advertising, :busy)
+
+      stop_supervised!({Radio, 0})
+      assert_receive {:notified, {:radio_tx, ^ref, :aired}, calls}
+      assert [{:stop, _}, {:release, _}, {:stop, _}] = Enum.take(tx_calls(calls), -3)
+      refute_notified(watcher)
+    end
+
+    @tag :capture_log
+    test "a failed stop while the radio stops: :aired after the transport is released" do
+      {ref, watcher} = calls_at_notify()
+      :ok = Radio.send_frame(device_frame(1), 60_000, notify: {watcher, ref})
+      FakeBluez.fail(:stop_advertising, :busy)
+
+      stop_supervised!({Radio, 0})
+      assert_receive {:notified, {:radio_tx, ^ref, :aired}, calls}
+      assert Enum.any?(calls, &match?({:release, _}, &1))
+      refute_notified(watcher)
+    end
+
+    test "a bad notify target is refused before anything is sent" do
+      ref = make_ref()
+
+      for notify <- [self(), {self(), :tag}, {:me, ref}, {self(), ref, 1}] do
+        refute Radio.valid_notify?(notify)
+        assert {:error, :bad_notify} = Radio.send_frame(device_frame(), 10, notify: notify)
+      end
+
+      assert Radio.valid_notify?(nil)
+      assert Radio.valid_notify?({self(), ref})
+      assert advertises() == []
+      assert {:ok, %{tx: nil, queued: 0}} = Radio.status()
     end
   end
 
