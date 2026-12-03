@@ -170,7 +170,9 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   {:ok, [mac]} | :error`, read at admission for a group no status has
   reported yet, default from `UniversalProxy.TuyaMesh.status/1`; see
   "Membership changes"),
-  `:device_ids` (`-> map`, default `Store.device_ids/1`), `:pubsub` and
+  `:device_ids` (`-> map`, default `Store.device_ids/1`), `:inventory`
+  (`-> {:ok, [mac]} | {:error, term}`, the bulbs in the stored inventory,
+  default from `Store.inventory_summary/1`; see "LED stream"), `:pubsub` and
   `:subscribe` (default `true`) for the Store broadcasts, `:push` (`struct
   -> any`, default `Espex.push_state/2` on `:server`), `:server`,
   `:presence` (server, default `Presence`), `:radio_status` (`-> {:ok,
@@ -220,9 +222,16 @@ defmodule UniversalProxy.TuyaMesh.Commander do
       is retried after `:owed_retry_ms`, doubling up to a minute; one
       sent while the Hub may still stream (no answer in time) is sent
       again once it stops, and the release is asked again meanwhile. A
-      newer command replaces it, and a bulb that leaves the mesh owes
-      nothing. A bulb the Hub stopped holding with nothing accepted since
-      (a Hub that died, or dropped it) gets its pre-stream state here.
+      newer command replaces it, and a bulb that leaves the inventory
+      (`:inventory`; its sub-device id stays) owes nothing; while the
+      Store can't say which bulbs there are, a send counts as failed.
+      A command still waiting for the Hub's answer keeps the light it
+      was for: it is dropped when that light's sub-device id changes,
+      or (a group's) for a bulb that left the group or when the group
+      is deleted, as a pending group command is; the bulb still gets
+      its pre-stream state. A bulb the Hub stopped holding with nothing
+      accepted since (a Hub that died, or dropped it) gets its
+      pre-stream state here.
     * **Restore.** `restore/3` sends each bulb its state as a bulb job and
       answers `{tag, :ok}` once every bulb's frames were accepted (or a
       newer command took the bulb over), else `{tag, {:error, {:failed,
@@ -351,6 +360,7 @@ defmodule UniversalProxy.TuyaMesh.Commander do
       radio_poll_ms: Keyword.get(opts, :radio_poll_ms, 500),
       members: Keyword.get(opts, :members, &default_members/1),
       device_ids: Keyword.get(opts, :device_ids, &default_device_ids/0),
+      inventory: Keyword.get(opts, :inventory, &default_inventory/0),
       pubsub: Keyword.get(opts, :pubsub, UniversalProxy.PubSub),
       push: Keyword.get(opts, :push, &default_push(server, &1)),
       presence: Keyword.get(opts, :presence, Presence),
@@ -436,11 +446,12 @@ defmodule UniversalProxy.TuyaMesh.Commander do
       )
     end
 
-    # A bulb no longer in the mesh has nothing to restore (it counts as done).
-    ids = read_ids(state)
+    # A bulb no longer in the inventory has nothing to restore (it counts
+    # as done).
+    present = in_mesh(state)
 
     states =
-      for {mac, dps} <- valid, is_integer(Map.get(ids, {:bulb, mac})), into: %{}, do: {mac, dps}
+      for {mac, dps} <- valid, present.(mac) != :gone, into: %{}, do: {mac, dps}
 
     state = state |> signal_activity(true) |> monitor(pid) |> led({:restore, reply_to, states})
     {:noreply, reschedule(state)}
@@ -1246,6 +1257,7 @@ defmodule UniversalProxy.TuyaMesh.Commander do
       |> forget_pushed(removed)
       |> mark_dirty(changed)
       |> regroup(old_groups, groups)
+      |> led_regrouped(old_groups, groups)
 
     # A bulb the LED stream holds, or is letting go, reports music mode:
     # its view keeps the pre-stream state (see "LED stream").
@@ -1585,20 +1597,23 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   end
 
   # A bulb job carrying the whole state: it leaves music mode whatever
-  # the state sets.
-  defp led_effect(state, {:send, mac, attempt, _seq, dps}, _command) do
+  # the state sets. It replaces the bulb's job, even when it can't start.
+  defp led_effect(state, {:send, mac, attempt, _seq, dps, batches}, _command) do
     target = {:bulb, mac}
 
-    case Map.get(read_ids(state), target) do
-      id when is_integer(id) ->
+    case in_mesh(state).(mac) do
+      {:present, id} ->
         command = %{target: target, device_id: id, settings: state.settings.()}
         components = Map.take(dps, [:brightness, :color_brightness, :peak])
-        batches = Commands.restore_batches(dps)
         start_job(state, command, dps, components, batches, {mac, attempt})
 
-      _gone ->
+      :gone ->
         Logger.info("TuyaMesh.Commander: #{describe(target)} left the mesh; nothing owed to it")
-        led(state, {:left_mesh, mac})
+        led(%{state | jobs: Map.delete(state.jobs, target)}, {:left_mesh, mac})
+
+      # The Store can't say (down, restarting): tried again later.
+      :unknown ->
+        led(%{state | jobs: Map.delete(state.jobs, target)}, {:job, mac, attempt, :failed})
     end
   end
 
@@ -1624,7 +1639,8 @@ defmodule UniversalProxy.TuyaMesh.Commander do
         do: Map.new(macs, &{&1, kept_state(state, &1)}),
         else: %{}
 
-    led(state, {:command, macs, request, settings, views}, command)
+    origin = {target, command.device_id}
+    led(state, {:command, origin, macs, request, settings, views}, command)
   end
 
   defp kept_state(state, mac) do
@@ -1639,16 +1655,66 @@ defmodule UniversalProxy.TuyaMesh.Commander do
 
   defp led_outcome(state, _job), do: state
 
-  # After a Store change: dropped LED jobs failed, and bulbs that left the
-  # mesh are owed nothing.
+  # After a Store change: dropped LED jobs failed, queued commands for a
+  # light that lost its sub-device id are revoked (as its own job would
+  # be), and bulbs that left the inventory are owed nothing.
   defp led_reconciled(state, stale_jobs, ids) do
     state =
       Enum.reduce(stale_jobs, state, &led_outcome(&2, %{&1 | pending: [:stale]}))
 
+    state =
+      state.led
+      |> LedOverride.origins()
+      |> Enum.reject(fn {target, device_id} -> Map.get(ids, target) == device_id end)
+      |> Enum.reduce(state, &led(&2, {:revoke, &1, :all}))
+
+    present = in_mesh(state)
+
     state.led
     |> LedOverride.macs()
-    |> Enum.reject(&is_integer(Map.get(ids, {:bulb, &1})))
+    |> Enum.filter(&(present.(&1) == :gone))
     |> Enum.reduce(state, &led(&2, {:left_mesh, &1}))
+  end
+
+  # Queued commands follow their group's membership as its own job would:
+  # nothing for a bulb that left it, nothing at all once it is deleted.
+  defp led_regrouped(state, old_groups, groups) do
+    state.led
+    |> LedOverride.origins()
+    |> Enum.reduce(state, fn
+      {{:group, gid}, _id} = origin, state ->
+        case {Map.fetch(old_groups, gid), Map.fetch(groups, gid)} do
+          {_old, :error} -> led(state, {:revoke, origin, :all})
+          {{:ok, old}, {:ok, new}} when old != new -> led(state, {:revoke, origin, old -- new})
+          _unchanged -> state
+        end
+
+      _bulb, state ->
+        state
+    end)
+  end
+
+  # Whether a bulb is in the stored inventory (`{:present, id}`), not
+  # (`:gone`), or can't be told now (`:unknown`). Sub-device ids alone
+  # can't say: a bulb keeps its id after it leaves.
+  defp in_mesh(state) do
+    ids = read_ids(state)
+
+    macs =
+      case state.inventory.() do
+        {:ok, macs} when is_list(macs) -> MapSet.new(macs)
+        _unknown -> nil
+      end
+
+    fn mac ->
+      id = Map.get(ids, {:bulb, mac})
+
+      cond do
+        macs != nil and not MapSet.member?(macs, mac) -> :gone
+        is_integer(id) -> {:present, id}
+        true -> :unknown
+      end
+    end
   end
 
   # Bulbs whose Streaming effect changed, and their groups, are pushed.
@@ -1793,6 +1859,13 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   end
 
   defp default_device_ids, do: Store.device_ids()
+
+  defp default_inventory do
+    case Store.inventory_summary() do
+      {:ok, %{bulbs: bulbs}} -> {:ok, Enum.map(bulbs, & &1.mac)}
+      error -> error
+    end
+  end
 
   defp default_saved_states, do: Store.light_states()
 

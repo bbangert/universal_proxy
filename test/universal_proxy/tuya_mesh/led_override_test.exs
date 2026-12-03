@@ -22,14 +22,22 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
   defp overlay(t, held, streaming \\ [], views \\ %{}, owner \\ :hub),
     do: ev(t, {:overlay, %{held: held, streaming: streaming, owner: owner}, views})
 
-  defp cmd(t, macs, req, now \\ @t0, views \\ %{}),
-    do: ev(t, {:command, macs, req, @settings, views}, now)
+  defp cmd(t, macs, req, now \\ @t0, views \\ %{}, origin \\ :ha),
+    do: ev(t, {:command, origin, macs, req, @settings, views}, now)
 
   defp bri(v), do: %Req{has_state: true, state: true, has_brightness: true, brightness: v}
   defp off, do: %Req{has_state: true, state: false}
   defp cb(v), do: %Req{has_color_brightness: true, color_brightness: v}
 
-  defp sends(fx), do: for({:send, mac, a, seq, dps} <- fx, do: {mac, a, seq, dps})
+  defp sends(fx), do: for({:send, mac, a, seq, dps, _batches} <- fx, do: {mac, a, seq, dps})
+
+  defp frames_to(fx, mac),
+    do:
+      Enum.find_value(fx, fn
+        {:send, ^mac, _, _, _, b} -> b
+        _ -> nil
+      end)
+
   defp send_to(fx, mac), do: Enum.find(sends(fx), &(elem(&1, 0) == mac))
 
   defp release_id(fx),
@@ -270,6 +278,73 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
     end
   end
 
+  # Copilot's second review.
+  describe "regressions (second review)" do
+    test "1. what HA asked for goes out even when the full state can't carry it" do
+      dim = %Req{has_brightness: true, brightness: 0.5}
+
+      # Nothing known of A, and the owner's answer knows nothing either.
+      {t, _} = overlay(new(), [@a], [@a])
+      {t, fx} = cmd(t, [@a], dim)
+      {_t, fx} = ev(t, {:released, release_id(fx), %{}})
+      assert frames_to(fx, @a) == [[mode: :white, brightness: 500]]
+
+      # A colour one in colour mode with the on/off unknown.
+      {t, _} = overlay(new(), [@a], [@a], %{@a => %{2 => 1, 11 => <<120::16, 100, 100>>}})
+      {t, fx} = cmd(t, [@a], cb(0.5))
+      {_t, fx} = ev(t, {:released, release_id(fx), %{}})
+      assert frames_to(fx, @a) == [[mode: :colour, colour: {120, 100, 50}]]
+
+      # An off since drops what came before it; a state known in full
+      # carries everything itself.
+      {t, _} = overlay(new(), [@a], [@a], %{@a => @white})
+      {t, fx} = cmd(t, [@a], dim)
+      {t, []} = cmd(t, [@a], off())
+      {_t, fx} = ev(t, {:released, release_id(fx), %{}})
+      assert frames_to(fx, @a) == [[mode: :white, on: false]]
+    end
+
+    test "2. a queued command revoked with its light is never sent; the bulb is restored" do
+      group = {{:group, 1}, 7}
+      {t, _} = overlay(new(), [@a, @b], [@a, @b], %{@a => @white, @b => @white})
+      {t, fx} = cmd(t, [@a, @b], off(), @t0, %{}, group)
+      id = release_id(fx)
+      {t, []} = cmd(t, [@b], bri(0.2))
+      assert LedOverride.origins(t) == [group, :ha]
+
+      # A left the group; then the group is deleted.
+      {t, []} = ev(t, {:revoke, group, [@a]})
+      assert LedOverride.origins(t) == [group, :ha]
+      {t, []} = ev(t, {:revoke, group, :all})
+      assert LedOverride.origins(t) == [:ha]
+
+      {_t, fx} = ev(t, {:released, id, %{}})
+      # A: its pre-stream state; B: only the command left.
+      assert {@a, _, _, @white} = send_to(fx, @a)
+      assert {@b, _, _, %{1 => true, 3 => 200}} = send_to(fx, @b)
+    end
+
+    test "4. asked again and again under one id: the outstanding releases stay bounded" do
+      {t, _} = overlay(new(), [@a, @b], [@a, @b])
+      {t, fx} = cmd(t, [@a, @b], off())
+      id = release_id(fx)
+
+      t =
+        Enum.reduce(1..50, t, fn i, t ->
+          {t, fx} = ev(t, :tick, @t0 + i * 1_000)
+          for {:release, again, _macs} <- fx, do: assert(again == id)
+          t
+        end)
+
+      assert map_size(t.releases) == 1
+      # The late answer to it still counts.
+      {t, fx} = ev(t, {:released, id, %{}}, @t0 + 60_000)
+      refute LedOverride.owner_holds?(t, @a)
+      assert send_to(fx, @a) && send_to(fx, @b)
+      assert t.releases == %{}
+    end
+  end
+
   # ── Model-based property ─────────────────────────────────────────────
   #
   # A simulated Hub (its messages to the Commander in one FIFO, delivered
@@ -286,13 +361,26 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
   #      state sends the same DPs;
   #   I4 with every send succeeding and only time passing, everything
   #      completes and the state empties;
-  #   I5 every frame of every send encodes within 16 bytes.
+  #   I5 every frame of every send encodes within 16 bytes;
+  #   I6 a command's job carries what it explicitly set, whatever the
+  #      base state knows (bases start unknown, partial or full);
+  #   I7 nothing grows with the events or time: every map in the state
+  #      is bounded by the bulbs (queued commands only wait out the
+  #      first release timeout).
+  #
+  # The bulbs' physical DPs (`phys`) are what the frames that landed set;
+  # what this module is told of them (`view`) may know less. Lifecycle
+  # events: group 1 deleted (and re-created under a new id), a member
+  # leaving or joining it, a bulb leaving the inventory for good, the
+  # Store down (sends fail: nothing is dropped) and back.
 
   @macs [@a, @b, @c]
   @group [@a, @b]
   @default %{1 => true, 2 => 0, 3 => 300, 4 => 500}
 
-  def run_model(events, impl \\ LedOverride) do
+  def run_model(events, impl \\ LedOverride, bases \\ %{}) do
+    view = Map.new(@macs, &{&1, Map.get(bases, &1, @default)})
+
     world = %{
       impl: impl,
       t: impl.new(release_timeout_ms: 100, retry_ms: 50, max_retry_ms: 400),
@@ -312,7 +400,14 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
       },
       queue: [],
       jobs: %{},
-      view: Map.new(@macs, &{&1, @default}),
+      view: view,
+      # What the bulbs show: consistent with what is known of them.
+      phys: Map.new(@macs, &{&1, Map.merge(@default, view[&1] || %{})}),
+      group: @group,
+      group_id: 1,
+      revoked: MapSet.new(),
+      removed: MapSet.new(),
+      store_up: true,
       display: Map.new(@macs, &{&1, {:state, @default}}),
       touched: Map.new(@macs, &{&1, false}),
       cmds: Map.new(@macs, &{&1, []}),
@@ -321,23 +416,75 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
       sent: %{}
     }
 
-    world = Enum.reduce(events, world, &(&2 |> step(&1) |> check_responsibility(&1)))
+    world =
+      Enum.reduce(events, world, &(&2 |> step(&1) |> check_responsibility(&1) |> check_bounded()))
+
     world = settle(world, 400)
     check_final(world)
   end
 
   defp step(w, {:cmd, target, op}) do
-    macs = if target == :group, do: @group, else: [target]
+    macs = if target == :group, do: w.group, else: [target]
+    macs = Enum.reject(macs, &MapSet.member?(w.removed, &1))
+    if macs == [], do: w, else: command(w, target, macs, op)
+  end
+
+  defp step(w, :group_gone), do: revoke(%{w | group_id: w.group_id + 1}, w.group, :all)
+
+  defp step(w, {:group_leave, mac}) do
+    if mac in w.group, do: revoke(%{w | group: w.group -- [mac]}, [mac], [mac]), else: w
+  end
+
+  defp step(w, {:group_join, mac}),
+    do: if(mac in w.group, do: w, else: %{w | group: w.group ++ [mac]})
+
+  defp step(w, {:remove, mac}) do
+    w = %{w | removed: MapSet.put(w.removed, mac), jobs: Map.delete(w.jobs, mac)}
+    w |> feed({:left_mesh, mac}) |> elem(0)
+  end
+
+  defp step(w, {:store, up?}), do: %{w | store_up: up?}
+
+  defp step(w, step), do: hub_step(w, step)
+
+  defp origin(w, :group), do: {{:group, 1}, w.group_id}
+  defp origin(_w, mac), do: {{:bulb, mac}, 0}
+
+  # The queued commands from group 1 for `macs` are revoked (what the
+  # model checks: none of them is ever sent, and none counts as the
+  # bulb's latest command).
+  defp revoke(w, macs, which) do
+    origin = {{:group, 1}, w.group_id - if(which == :all, do: 1, else: 0)}
+
+    revoked =
+      for mac <- macs,
+          %{queued: queued} <- [w.t.bulbs[mac]],
+          {seq, _req, _settings, ^origin} <- queued,
+          into: w.revoked,
+          do: {mac, seq}
+
+    %{w | revoked: revoked} |> feed({:revoke, origin, which}) |> elem(0)
+  end
+
+  defp command(w, target, macs, op) do
     seq = w.t.seq + 1
     views = Map.take(w.view, macs)
-    {w, fx} = feed(w, {:command, macs, request(op), @settings, views})
+    {w, fx} = feed(w, {:command, origin(w, target), macs, request(op), @settings, views})
     w = %{w | cmds: Enum.reduce(macs, w.cmds, &Map.update!(&2, &1, fn l -> l ++ [{seq, op}] end))}
 
     # Nobody's: an ordinary command, applied straight away.
     if :pass in fx do
       Enum.reduce(macs, w, fn mac, w ->
-        dps = apply_op(w.view[mac], op)
-        %{w | view: Map.put(w.view, mac, dps), display: Map.put(w.display, mac, {:state, dps})}
+        current = w.view[mac] || %{}
+        dps = apply_op(current, op)
+        sent = expected(Commands.entries(request(op), @settings, current))
+
+        %{
+          w
+          | view: Map.put(w.view, mac, dps),
+            display: Map.put(w.display, mac, {:state, dps}),
+            phys: Map.update!(w.phys, mac, &Map.merge(&1, sent))
+        }
       end)
     else
       w
@@ -347,7 +494,7 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
   # A session starts (or takes more bulbs) only while it isn't restoring.
   # Its snapshot call (`led_snapshot/3`) comes after every message the
   # Hub sent before it (one node: they are in the mailbox already).
-  defp step(%{hub: %{alive: true, restoring: false}} = w, {:hub_start, macs}) do
+  defp hub_step(%{hub: %{alive: true, restoring: false}} = w, {:hub_start, macs}) do
     w =
       Enum.reduce(w.queue, %{w | queue: []}, &(deliver(&2, &1) |> check_responsibility(:deliver)))
 
@@ -376,9 +523,9 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
     end
   end
 
-  defp step(%{hub: %{alive: true}} = w, :hub_report), do: enqueue(w, overlay_msg(w, []))
+  defp hub_step(%{hub: %{alive: true}} = w, :hub_report), do: enqueue(w, overlay_msg(w, []))
 
-  defp step(%{hub: %{alive: true, restoring: false} = hub} = w, :hub_end) do
+  defp hub_step(%{hub: %{alive: true, restoring: false} = hub} = w, :hub_end) do
     if MapSet.size(hub.held) == 0 do
       w
     else
@@ -398,7 +545,7 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
 
   # The Hub stops streaming the bulbs, forgets them (the persisted
   # snapshot may still hold them: a lost write) and answers.
-  defp step(%{hub: %{alive: true, asks: [{id, macs} | rest]} = hub} = w, :hub_answer) do
+  defp hub_step(%{hub: %{alive: true, asks: [{id, macs} | rest]} = hub} = w, :hub_answer) do
     gone = MapSet.new(macs)
 
     hub = %{
@@ -414,7 +561,7 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
     enqueue(w, overlay_msg(w, []))
   end
 
-  defp step(%{hub: %{alive: true} = hub} = w, :hub_die) do
+  defp hub_step(%{hub: %{alive: true} = hub} = w, :hub_die) do
     hub = %{
       hub
       | alive: false,
@@ -428,7 +575,7 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
   end
 
   # A restarted Hub recovers its persisted snapshot and restores it.
-  defp step(%{hub: %{alive: false} = hub} = w, :hub_restart) do
+  defp hub_step(%{hub: %{alive: false} = hub} = w, :hub_restart) do
     {snap, takes} = hub.persisted
 
     hub = %{
@@ -446,9 +593,9 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
     if snap == %{}, do: w, else: restore_msg(w, {hub.id, hub.gen}, snap)
   end
 
-  defp step(%{queue: [msg | rest]} = w, :deliver), do: deliver(%{w | queue: rest}, msg)
+  defp hub_step(%{queue: [msg | rest]} = w, :deliver), do: deliver(%{w | queue: rest}, msg)
 
-  defp step(w, {:job, mac, ok?}) do
+  defp hub_step(w, {:job, mac, ok?}) do
     case Map.pop(w.jobs, mac) do
       {nil, _jobs} ->
         w
@@ -465,9 +612,9 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
     end
   end
 
-  defp step(w, {:advance, ms}), do: %{w | now: w.now + ms} |> feed(:tick) |> elem(0)
+  defp hub_step(w, {:advance, ms}), do: %{w | now: w.now + ms} |> feed(:tick) |> elem(0)
 
-  defp step(w, _inapplicable), do: w
+  defp hub_step(w, _inapplicable), do: w
 
   defp overlay_msg(w, starting) do
     hub = w.hub
@@ -505,6 +652,7 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
 
   # Its sends carry the next seq.
   defp deliver(w, {:restore, reply_to, states, takes}) do
+    states = Map.reject(states, fn {mac, _} -> MapSet.member?(w.removed, mac) end)
     w = %{w | restore_of: Map.put(w.restore_of, w.t.seq + 1, takes)}
     w |> feed({:restore, reply_to, states}) |> elem(0)
   end
@@ -520,12 +668,16 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
       _other -> :ok
     end
 
+    sent = expected(List.flatten(job.batches))
+    assert_carries(w, mac, job.seq, sent)
+
     if MapSet.member?(w.hub.streams, mac) do
-      %{w | display: Map.put(w.display, mac, :music), touched: Map.put(w.touched, mac, true)}
+      music(w, mac)
     else
       %{
         w
         | display: Map.put(w.display, mac, {:state, job.dps}),
+          phys: Map.update!(w.phys, mac, &Map.merge(&1, sent)),
           view: Map.put(w.view, mac, Commands.snapshot_dps(job.dps) || %{}),
           touched: Map.put(w.touched, mac, false)
       }
@@ -546,17 +698,51 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
     w = %{w | t: t}
     w = Enum.reduce(fx, w, &effect(&2, &1))
     # Music frames keep landing on what the Hub streams.
-    w =
-      Enum.reduce(w.hub.streams, w, fn mac, w ->
-        %{w | display: Map.put(w.display, mac, :music), touched: Map.put(w.touched, mac, true)}
-      end)
-
-    {w, fx}
+    {Enum.reduce(w.hub.streams, w, &music(&2, &1)), fx}
   end
 
-  defp effect(w, {:send, mac, attempt, seq, dps}) do
+  defp music(w, mac) do
+    %{
+      w
+      | display: Map.put(w.display, mac, :music),
+        phys: Map.update!(w.phys, mac, &Map.put(&1, 2, 3)),
+        touched: Map.put(w.touched, mac, true)
+    }
+  end
+
+  # I6: a job sent for a command carries what that command set (the
+  # latest command folded into it has its seq).
+  defp assert_carries(w, mac, seq, sent) do
+    # A colour is never sent into white mode.
+    if Map.has_key?(sent, 11) and Map.has_key?(sent, 2),
+      do: assert(sent[2] == 1, "I6: #{mac}'s colour sent with mode #{sent[2]}")
+
+    case List.keyfind(w.cmds[mac], seq, 0) do
+      {^seq, op} ->
+        for {dp, v} <- carried(op) do
+          assert Map.get(sent, dp) == v or colour_brightness?(op, sent),
+                 "I6: #{mac}'s job for #{inspect(op)} doesn't set DP#{dp} (#{inspect(sent)})"
+        end
+
+      nil ->
+        :ok
+    end
+  end
+
+  defp carried(:off), do: %{1 => false}
+  defp carried({:bri, n}), do: %{1 => true, 3 => Commands.brightness_dp(n / 100)}
+  defp carried({:dim, n}), do: %{3 => Commands.brightness_dp(n / 100)}
+  defp carried({:cb, _n}), do: %{}
+
+  # In colour mode a brightness is the colour's v.
+  defp colour_brightness?(op, sent), do: op != :off and Map.has_key?(sent, 11)
+
+  defp expected([]), do: %{}
+  defp expected(entries), do: Commands.expected(entries)
+
+  defp effect(w, {:send, mac, attempt, seq, dps, batches}) do
     # I5
-    for batch <- Commands.restore_batches(dps), do: assert(encoded_size(batch) <= 16)
+    for batch <- batches, do: assert(encoded_size(batch) <= 16)
 
     # I3
     case w.sent[mac] do
@@ -568,8 +754,25 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
         :ok
     end
 
+    refute MapSet.member?(w.revoked, {mac, seq}), "I2: #{mac} sent revoked command #{seq}"
     w = %{w | sent: Map.put(w.sent, mac, {seq, dps})}
-    %{w | jobs: Map.put(w.jobs, mac, %{attempt: attempt, seq: seq, dps: dps})}
+
+    # The Commander tells a bulb that left the inventory it's owed nothing,
+    # and fails a send while the Store can't say which bulbs there are;
+    # either way the send replaces the bulb's job.
+    cond do
+      MapSet.member?(w.removed, mac) ->
+        %{w | jobs: Map.delete(w.jobs, mac)} |> feed({:left_mesh, mac}) |> elem(0)
+
+      not w.store_up ->
+        %{w | jobs: Map.delete(w.jobs, mac)} |> feed({:job, mac, attempt, :failed}) |> elem(0)
+
+      true ->
+        %{
+          w
+          | jobs: Map.put(w.jobs, mac, %{attempt: attempt, seq: seq, dps: dps, batches: batches})
+        }
+    end
   end
 
   defp effect(w, {:cancel, mac, attempt}) do
@@ -606,9 +809,37 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
 
   # I1
   defp check_responsibility(w, event) do
-    for {mac, true} <- w.touched do
+    for {mac, true} <- w.touched, not MapSet.member?(w.removed, mac) do
       assert w.impl.owner_holds?(w.t, mac) or w.impl.obligation?(w.t, mac),
              "I1: nobody is responsible for #{mac} (music) after #{inspect(event)}: #{inspect(w.t.bulbs[mac])}"
+    end
+
+    w
+  end
+
+  # I7
+  defp check_bounded(w) do
+    t = w.t
+    bulbs = Map.values(t.bulbs)
+    asked = for {mac, %{phase: :asked, release: id}} <- t.bulbs, do: {mac, id}
+    restoring = Enum.count(bulbs, &match?(%{desired: %{reply_to: r}} when r != nil, &1))
+
+    assert map_size(t.bulbs) <= length(@macs) and map_size(t.taken) <= length(@macs) and
+             map_size(t.quiet) <= length(@macs),
+           "I7: per-bulb maps outgrew the bulbs: #{inspect(t, limit: :infinity)}"
+
+    assert map_size(t.releases) <= length(asked) and
+             Enum.all?(t.releases, fn {id, macs} -> Enum.all?(macs, &({&1, id} in asked)) end),
+           "I7: releases #{inspect(t.releases)} for asked #{inspect(asked)}"
+
+    assert map_size(t.restores) <= restoring,
+           "I7: #{map_size(t.restores)} restores, #{restoring} bulbs restoring"
+
+    for {mac, rec} <- t.bulbs do
+      assert rec.queued == [] or (rec.phase == :asked and not rec.waited),
+             "I7: #{mac} queues commands past the first release timeout: #{inspect(rec)}"
+
+      assert rec.ask_every <= t.max_retry_ms and rec.backoff <= t.max_retry_ms
     end
 
     w
@@ -629,43 +860,62 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
           &(deliver(&2, &1) |> check_responsibility(:deliver))
         )
 
+      w = %{w | store_up: true}
       w = Enum.reduce(w.hub.asks, w, fn _ask, w -> step(w, :hub_answer) end)
       w = if w.hub.alive and w.queue == [], do: step(w, :hub_end), else: w
       w = Enum.reduce(Map.keys(w.jobs), w, &step(&2, {:job, &1, true}))
       w = step(w, {:advance, 500})
-      settle(check_responsibility(w, :settle), n - 1)
+      settle(w |> check_responsibility(:settle) |> check_bounded(), n - 1)
     end
   end
 
   # I2: the latest command since the stream last took a bulb is what it
   # shows (and a bulb with none shows some non-music state).
   defp check_final(w) do
-    for mac <- @macs do
+    for mac <- @macs, not MapSet.member?(w.removed, mac) do
       assert {:state, dps} = w.display[mac], "I4: #{mac} left in music mode"
+      phys = w.phys[mac]
+      assert phys[2] != 3, "I4: #{mac} left in music mode: #{inspect(phys)}"
 
-      case for({seq, op} <- w.cmds[mac], seq > Map.get(w.take, mac, @t0 - 1), do: op) do
-        [] -> :ok
-        ops -> assert_shows(mac, dps, List.last(ops))
-      end
+      ops =
+        for {seq, op} <- w.cmds[mac],
+            seq > Map.get(w.take, mac, @t0 - 1),
+            not MapSet.member?(w.revoked, {mac, seq}),
+            do: op
+
+      if ops != [], do: assert_shows(mac, dps, phys, List.last(ops))
     end
 
     w
   end
 
-  defp assert_shows(mac, dps, :off),
-    do: assert(dps[1] == false, "I2: #{mac} #{inspect(dps)} isn't off")
+  defp assert_shows(mac, _dps, phys, :off),
+    do: assert(phys[1] == false, "I2: #{mac} #{inspect(phys)} isn't off")
 
-  defp assert_shows(mac, dps, {:bri, n}) do
-    assert dps[1] == true and dps[:brightness] == n / 100,
-           "I2: #{mac} #{inspect(dps)} isn't at brightness #{n}"
+  defp assert_shows(mac, dps, phys, {:bri, n}) do
+    assert phys[1] == true and dps[:brightness] == n / 100,
+           "I2: #{mac} #{inspect(dps)} / #{inspect(phys)} isn't at brightness #{n}"
+
+    assert_level(mac, phys, n)
   end
 
-  defp assert_shows(mac, dps, {:cb, n}) do
+  defp assert_shows(mac, dps, phys, {:dim, n}) do
+    assert dps[:brightness] == n / 100, "I2: #{mac} #{inspect(dps)} isn't at brightness #{n}"
+    assert_level(mac, phys, n)
+  end
+
+  defp assert_shows(mac, dps, _phys, {:cb, n}) do
     assert dps[:color_brightness] == n / 100,
            "I2: #{mac} #{inspect(dps)} isn't at colour brightness #{n}"
   end
 
+  defp assert_level(mac, phys, n) do
+    assert phys[2] == 1 or phys[3] == Commands.brightness_dp(n / 100),
+           "I2: #{mac} #{inspect(phys)} isn't lit at brightness #{n}"
+  end
+
   defp request(:off), do: off()
+  defp request({:dim, n}), do: %Req{has_brightness: true, brightness: n / 100}
   defp request({:bri, n}), do: bri(n / 100)
   defp request({:cb, n}), do: cb(n / 100)
 
@@ -694,6 +944,7 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
       one_of([
         constant(:off),
         map(integer(1..100), &{:bri, &1}),
+        map(integer(1..100), &{:dim, &1}),
         map(integer(1..100), &{:cb, &1})
       ])
 
@@ -707,15 +958,40 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
       {1, constant(:hub_restart)},
       {9, constant(:deliver)},
       {7, tuple({constant(:job), mac, frequency([{3, constant(true)}, {2, constant(false)}])})},
-      {4, tuple({constant(:advance), integer(5..300)})}
+      {4, tuple({constant(:advance), integer(5..300)})},
+      {1, constant(:group_gone)},
+      {1, tuple({constant(:group_leave), mac})},
+      {1, tuple({constant(:group_join), mac})},
+      {1, tuple({constant(:remove), mac})},
+      {1, tuple({constant(:store), boolean()})}
     ])
+  end
+
+  # What this module is told of each bulb before anything happens:
+  # nothing, part of its state, or all of it (white or colour).
+  defp bases_gen do
+    base =
+      one_of([
+        constant(@default),
+        constant(nil),
+        constant(%{}),
+        constant(%{2 => 0}),
+        constant(%{2 => 1, 11 => <<200::16, 80, 60>>}),
+        constant(%{1 => true, 2 => 1, 11 => <<200::16, 80, 60>>})
+      ])
+
+    fixed_map(Map.new(@macs, &{&1, base}))
   end
 
   @runs String.to_integer(System.get_env("LED_OVERRIDE_RUNS", "300"))
 
   property "every touched bulb has someone responsible, in receipt order, and it all settles" do
-    check all(events <- list_of(event_gen(), max_length: 80), max_runs: @runs) do
-      run_model(events)
+    check all(
+            bases <- bases_gen(),
+            events <- list_of(event_gen(), max_length: 80),
+            max_runs: @runs
+          ) do
+      run_model(events, LedOverride, bases)
     end
   end
 end

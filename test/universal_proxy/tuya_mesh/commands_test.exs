@@ -577,6 +577,11 @@ defmodule UniversalProxy.TuyaMesh.CommandsTest do
     test "an unknown state only leaves music mode" do
       assert Commands.restore_batches(nil) == [[mode: :white]]
       assert Commands.restore_batches(%{2 => 0}) == [[mode: :white]]
+      # A known mode is kept (the bulb's own colour comes back with it).
+      assert Commands.restore_batches(%{2 => 1, 11 => <<240::16, 90, 55>>, 3 => 10}) ==
+               [[mode: :colour]]
+
+      assert Commands.restore_batches(%{2 => 2}) == [[mode: :scene]]
     end
 
     # Any state a snapshot can hold (stored by another build, or odd

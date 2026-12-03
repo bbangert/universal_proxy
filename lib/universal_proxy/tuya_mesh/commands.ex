@@ -159,7 +159,8 @@ defmodule UniversalProxy.TuyaMesh.Commands do
       mode and goes dark in one frame (a value DP could light it).
     * Mode from DP2: 0 white, 1 colour (with DP11 when it decodes), 2
       scene; anything else (music, unknown) restores white.
-    * `nil` or an unknown on/off: `[mode: :white]` only.
+    * An unknown on/off: the mode only (a value DP could light it);
+      `nil`: `[mode: :white]`.
   """
   @spec restore_entries(dps() | nil) :: [entry()]
   def restore_entries(nil), do: [mode: :white]
@@ -170,7 +171,7 @@ defmodule UniversalProxy.TuyaMesh.Commands do
     case Map.get(dps, 1) do
       false -> [mode: mode, on: false]
       true -> [on: true, mode: mode] ++ restore_values(mode, dps)
-      _unknown -> [mode: :white]
+      _unknown -> [mode: mode]
     end
   end
 

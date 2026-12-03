@@ -158,6 +158,7 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
       end,
       push: &send(test, {:push, &1}),
       device_ids: fn -> Agent.get(agent, & &1.ids) end,
+      inventory: fn -> Agent.get(agent, &inventory/1) end,
       radio_status: fn -> Agent.get(agent, &radio_status/1) end,
       radio_poll_ms: 10,
       # Status-driven pushes only where a test asks for them.
@@ -176,6 +177,9 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
     on_exit(fn -> if Process.alive?(pid), do: GenServer.stop(pid) end)
     {pid, agent}
   end
+
+  defp inventory(%{inventory: inventory}), do: inventory
+  defp inventory(s), do: {:ok, for({{:bulb, mac}, _id} <- s.ids, do: mac)}
 
   defp cmd(target, request, key \\ 77, device_id \\ nil) do
     %{
@@ -2263,6 +2267,168 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
       Commander.command(cmd({:group, 1}, on(), 78), pid)
       assert_receive {:release, macs, _}, 2_000
       assert @b in macs
+    end
+
+    # Copilot's second review.
+    test "a brightness-only command for a held bulb of unknown state still sets it" do
+      {pid, _agent} = start(release: releasing(%{}))
+      hold(pid, [@d], [@d])
+
+      Commander.command(cmd({:bulb, @d}, %Req{has_brightness: true, brightness: 0.5}), pid)
+      assert_receive {:release, [@d], _}, 2_000
+      idle(pid)
+
+      # Its on/off unknown: the mode, and what HA asked for.
+      assert sets() == [{@d, [mode: :white, brightness: 500]}]
+    end
+
+    test "a queued group command is dropped when its group is deleted; its bulb is restored" do
+      test = self()
+      release = fn macs, reply_to -> send(test, {:release, macs, reply_to}) end
+      {pid, _agent} = start(release: release, release_timeout_ms: 60_000)
+      hold(pid, [@a], [@a])
+
+      Commander.command(cmd({:group, 1}, %Req{has_state: true, state: false}), pid)
+      assert_receive {:release, [@a], {^pid, tag}}, 2_000
+      idle(pid)
+      sets()
+
+      send(pid, {:tuya_mesh_status, status([], [%{local_id: 3, members: [@b, @c]}])})
+      send(pid, {tag, {:ok, %{@a => @state_a}}})
+      idle(pid)
+
+      # Its pre-stream state, not the deleted group's off.
+      assert sets() == [{@a, [on: true, mode: :white, temp: 200]}, {@a, [brightness: 500]}]
+      assert LedOverride.idle?(idle(pid).led)
+    end
+
+    test "a queued group command is dropped for a bulb that left the group, or a renumbered group" do
+      test = self()
+      release = fn macs, reply_to -> send(test, {:release, macs, reply_to}) end
+      {pid, agent} = start(release: release, release_timeout_ms: 60_000)
+      send(pid, {:tuya_mesh_status, status([])})
+      hold(pid, [@a, @b], [@a, @b])
+
+      Commander.command(cmd({:group, 1}, %Req{has_state: true, state: false}), pid)
+      assert_receive {:release, macs, {^pid, tag}}, 2_000
+      assert Enum.sort(macs) == Enum.sort([@a, @b])
+      idle(pid)
+      sets()
+
+      # A leaves group 1; B stays in it.
+      groups = [%{local_id: 1, members: [@b, @c]}, %{local_id: 3, members: [@b, @c]}]
+      send(pid, {:tuya_mesh_status, status([], groups)})
+      send(pid, {tag, {:ok, %{@a => @state_a, @b => @state_a}}})
+      idle(pid)
+
+      assert Enum.sort(sets()) ==
+               Enum.sort([
+                 {@a, [on: true, mode: :white, temp: 200]},
+                 {@a, [brightness: 500]},
+                 {@b, [mode: :white, on: false]}
+               ])
+
+      # A new mesh gives group 1 another sub-device id: its queued command
+      # is no longer the group's.
+      hold(pid, [@a], [@a])
+      Commander.command(cmd({:group, 1}, %Req{has_state: true, state: false}, 78), pid)
+      assert_receive {:release, [@a], {^pid, tag}}, 2_000
+      idle(pid)
+      sets()
+      new_mesh(agent, %{{:group, 1} => 42})
+      send(pid, {:tuya_mesh_store, :inventory_changed})
+      send(pid, {tag, {:ok, %{@a => @state_a}}})
+      hold(pid, [])
+      idle(pid)
+      assert sets() == [{@a, [on: true, mode: :white, temp: 200]}, {@a, [brightness: 500]}]
+    end
+
+    test "a bulb that left the inventory (its sub-device id kept) is owed nothing" do
+      {pid, agent} =
+        start(
+          release: releasing(%{@a => @state_a}),
+          owed_retry_ms: 20,
+          script: %{set: %{@a => List.duplicate({:error, :boom}, 1_000)}}
+        )
+
+      hold(pid, [@a], [@a])
+      Commander.command(cmd({:bulb, @a}, %Req{has_state: true, state: false}), pid)
+      assert_receive {:lights, {:set, @a, _, _}}, 2_000
+
+      Agent.update(agent, &Map.put(&1, :inventory, {:ok, [@b, @c, @d]}))
+      assert Map.has_key?(Agent.get(agent, & &1.ids), {:bulb, @a})
+      send(pid, {:tuya_mesh_store, :inventory_changed})
+      assert LedOverride.idle?(idle(pid).led)
+      sets()
+      Process.sleep(60)
+      refute_received {:lights, {:set, @a, _, _}}
+
+      # Nothing to restore to it either: done, not failed.
+      Commander.restore(%{@a => @state_a, @c => @state_c}, {self(), :restored}, pid)
+      assert_receive {:restored, :ok}, 2_000
+      assert sets() == [{@c, [mode: :white, on: false]}]
+    end
+
+    test "a Store that can't be read drops nothing owed; it goes out once it can" do
+      {pid, agent} =
+        start(
+          release: releasing(%{@a => @state_a}),
+          owed_retry_ms: 200,
+          script: %{set: %{@a => [{:error, :boom}]}}
+        )
+
+      hold(pid, [@a], [@a])
+      Commander.command(cmd({:bulb, @a}, %Req{has_state: true, state: false}), pid)
+      assert_receive {:lights, {:set, @a, [mode: :white, on: false], _}}, 2_000
+
+      # Down: no ids, no inventory.
+      Agent.update(agent, &Map.merge(&1, %{ids: %{}, inventory: {:error, :unavailable}}))
+      send(pid, {:tuya_mesh_store, :inventory_changed})
+      Process.sleep(300)
+      assert LedOverride.obligation?(:sys.get_state(pid).led, @a)
+      refute_received {:lights, {:set, @a, _, _}}
+
+      Agent.update(agent, &(&1 |> Map.put(:ids, @ids) |> Map.delete(:inventory)))
+      assert_receive {:lights, {:set, @a, [mode: :white, on: false], _}}, 2_000
+      Process.sleep(50)
+      assert LedOverride.idle?(idle(pid).led)
+    end
+
+    test "a bulb's job is dropped even when what replaces it can't go out" do
+      {pid, agent} = start(release: releasing(%{@a => @state_a}))
+      hold(pid, [@a])
+
+      # The off waits out a capacity refusal...
+      Agent.update(agent, &Map.put(&1, :refuse_until, now() + 300))
+      Commander.command(cmd({:bulb, @a}, %Req{has_state: true, state: false}), pid)
+      assert_receive {:lights, :refused}, 2_000
+
+      # ...when the Hub holds the bulb again and its state goes out anew,
+      # to a bulb that just left the inventory.
+      Agent.update(agent, &Map.put(&1, :inventory, {:ok, [@b, @c, @d]}))
+      hold(pid, [@a])
+      assert LedOverride.idle?(:sys.get_state(pid).led)
+      assert :sys.get_state(pid).jobs == %{}
+
+      Process.sleep(400)
+      refute_received {:lights, {:set, @a, _, _}}
+    end
+
+    test "an unanswered release is asked again under the same id" do
+      test = self()
+      release = fn macs, reply_to -> send(test, {:release, macs, reply_to}) end
+      {pid, _agent} = start(release: release, release_timeout_ms: 10)
+      hold(pid, [@a], [@a])
+      Commander.command(cmd({:bulb, @a}, on()), pid)
+
+      tags =
+        for _ <- 1..4 do
+          assert_receive {:release, [@a], {^pid, tag}}, 2_000
+          tag
+        end
+
+      assert [_one] = Enum.uniq(tags)
+      assert map_size(:sys.get_state(pid).led.releases) == 1
     end
 
     test "streaming bulbs and their groups are pushed with the Streaming effect" do

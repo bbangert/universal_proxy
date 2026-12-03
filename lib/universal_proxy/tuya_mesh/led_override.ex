@@ -21,18 +21,28 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
     * `dirty`: the bulb may show music mode (it was held or streamed)
       and no state has been fully accepted since the owner stopped.
     * `desired`: the one full DP state (components included) still owed
-      to it, `%{seq, dps, kind, reply_to}`: the latest HA command merged
-      over the best-known base (`:command`), an owner's restore
-      (`:restore`, answered to `reply_to`), or the pre-stream base
-      restored by this module when nobody else will (`:own`).
+      to it, `%{seq, dps, requested, kind, reply_to}`: the latest HA
+      command merged over the best-known base (`:command`), an owner's
+      restore (`:restore`, answered to `reply_to`), or the pre-stream
+      base restored by this module when nobody else will (`:own`). Its
+      frames are the full state (`Commands.restore_entries/1`) plus every
+      DP an HA command explicitly set (`requested`) that the full state
+      can't carry (an unknown on/off sends only the mode).
     * `seq`s are stamped at receipt from one counter, so a bulb's
       commands are always merged in the order they were received; an
       `attempt` (from the same counter) names each job sent for it.
     * `queued`: commands received while the owner's answer is awaited
-      (the first `release_timeout_ms` of an `:asked` bulb), then merged
-      in order over the base: the kept pre-stream state, else the
-      owner's answer (an older snapshot never replaces a kept state,
-      which may hold a command received after it).
+      (the first `release_timeout_ms` of an `:asked` bulb, and only
+      then), then merged in order over the base: the kept pre-stream
+      state, else the owner's answer (an older snapshot never replaces a
+      kept state, which may hold a command received after it). Each
+      keeps its `origin` (the commanded light and its sub-device id): a
+      queued command whose light is gone, or whose group the bulb left,
+      is revoked (`{:revoke, origin, macs}`), like any group command
+      not yet sent.
+    * `release`: the id the owner was asked to let it go under; asked
+      again (on the same backoff) under the same id, so a late answer
+      still counts and the outstanding ids never outnumber the bulbs.
 
   A desired state stays owed until a job carrying all of its frames is
   accepted after the owner stopped, a newer one replaces it, the bulb
@@ -43,6 +53,13 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
   clean and owes nothing; its status reports stay ignored for
   `release_timeout_ms` more (`quiet?/3`).
 
+  Every map here is bounded by the bulbs, never by the number of events
+  or the time elapsed: one record, `taken`, `quiet` entry and outstanding
+  release per bulb at most (`taken` is kept per bulb a stream took until
+  it leaves the mesh), and one restore per bulb still pending for it.
+  Only `queued` grows with commands, and only within one
+  `release_timeout_ms`.
+
   A restore is stale (acknowledged as done, never sent) when any HA
   command for the bulb was received since the stream took it
   (`snapshot/2`), whether or not a restore completed in between.
@@ -52,9 +69,12 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
     * `{:overlay, %{held:, streaming:, owner:}, views}`: the owner's
       report; `views` holds the kept state of newly held bulbs.
     * `{:owner_down, owner}`: the owner process died.
-    * `{:command, macs, request, settings, views}`: an HA command for
-      `macs` (a bulb, or a group's members), `views` their kept states.
-      When no bulb of it is involved the only effect is `:pass`.
+    * `{:command, origin, macs, request, settings, views}`: an HA
+      command for `macs` (a bulb, or a group's members), `origin` the
+      light it was for (`{target, device_id}`), `views` their kept
+      states. When no bulb of it is involved the only effect is `:pass`.
+    * `{:revoke, origin, macs | :all}`: drops the queued commands from
+      `origin` for `macs` (its light is gone, or they left its group).
     * `{:released, id, states}`: the owner's answer to release `id`.
     * `{:job, mac, attempt, :ok | :failed}`: every frame of the attempt
       was accepted, or not (failed, expired, dropped).
@@ -65,8 +85,9 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
 
     * `:pass`: admit the command as an ordinary one.
     * `{:release, id, macs}`: ask the owner to let `macs` go.
-    * `{:send, mac, attempt, seq, dps}`: start (or replace) the bulb's
-      job with `Commands.restore_batches(dps)`.
+    * `{:send, mac, attempt, seq, dps, batches}`: start (or replace)
+      the bulb's job with `batches` (each at most 16 bytes), leaving it
+      showing `dps`.
     * `{:cancel, mac, attempt}`: drop that attempt's job.
     * `{:answer, reply_to, :ok | {:error, {:failed, macs}}}`.
   """
@@ -82,8 +103,9 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
   @type event ::
           {:overlay, %{held: [mac()], streaming: [mac()], owner: term()}, %{mac() => dps() | nil}}
           | {:owner_down, term()}
-          | {:command, [mac()], Proto.LightCommandRequest.t(), Commands.settings(),
+          | {:command, origin(), [mac()], Proto.LightCommandRequest.t(), Commands.settings(),
              %{mac() => dps() | nil}}
+          | {:revoke, origin(), [mac()] | :all}
           | {:released, seq(), %{mac() => dps() | nil}}
           | {:job, mac(), seq(), :ok | :failed}
           | {:restore, reply_to(), %{mac() => dps() | nil}}
@@ -94,11 +116,20 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
   @type effect ::
           :pass
           | {:release, seq(), [mac()]}
-          | {:send, mac(), seq(), seq(), dps()}
+          | {:send, mac(), seq(), seq(), dps(), [Commands.batch()]}
           | {:cancel, mac(), seq()}
           | {:answer, reply_to(), :ok | {:error, {:failed, [mac()]}}}
 
-  @type desired :: %{seq: seq(), dps: dps(), kind: :command | :restore | :own, reply_to: term()}
+  @typedoc "The light a command was for, `{target, device_id}` (opaque here)."
+  @type origin :: term()
+
+  @type desired :: %{
+          seq: seq(),
+          dps: dps(),
+          requested: [Commands.entry()],
+          kind: :command | :restore | :own,
+          reply_to: term()
+        }
 
   @type bulb :: %{
           phase: :held | :asked | :free,
@@ -107,7 +138,8 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
           ask_every: pos_integer(),
           dirty: boolean(),
           base: dps() | nil,
-          queued: [{seq(), Proto.LightCommandRequest.t(), Commands.settings()}],
+          release: seq() | nil,
+          queued: [{seq(), Proto.LightCommandRequest.t(), Commands.settings(), origin()}],
           desired: desired() | nil,
           attempt: seq() | nil,
           landed: boolean(),
@@ -217,6 +249,13 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
   @spec macs(t()) :: [mac()]
   def macs(%__MODULE__{bulbs: bulbs}), do: Map.keys(bulbs)
 
+  @doc "The lights queued commands came from (see `{:revoke, origin, macs}`)."
+  @spec origins(t()) :: [origin()]
+  def origins(%__MODULE__{bulbs: bulbs}) do
+    for({_mac, rec} <- bulbs, {_seq, _req, _settings, origin} <- rec.queued, do: origin)
+    |> Enum.uniq()
+  end
+
   @doc "Where unanswered restores answer."
   @spec restore_askers(t()) :: [reply_to()]
   def restore_askers(%__MODULE__{restores: restores}), do: Map.keys(restores)
@@ -265,7 +304,7 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
 
   defp event(t, {:owner_down, _other}, _now, fx), do: {t, fx}
 
-  defp event(t, {:command, macs, request, settings, views}, now, fx) do
+  defp event(t, {:command, origin, macs, request, settings, views}, now, fx) do
     {seq, t} = next(t)
 
     taken =
@@ -278,7 +317,7 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
     t = %{t | taken: taken}
 
     if involved?(t, macs) do
-      cmd = {seq, request, settings}
+      cmd = {seq, request, settings, origin}
 
       {t, fx, asks} =
         Enum.reduce(macs, {t, fx, []}, fn mac, {t, fx, asks} ->
@@ -302,7 +341,7 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
 
         Enum.reduce(macs, {t, fx}, fn mac, {t, fx} ->
           case t.bulbs[mac] do
-            %{phase: :asked} -> stop(t, fx, mac, answered(states, mac))
+            %{phase: :asked, release: ^id} -> stop(t, fx, mac, answered(states, mac))
             _other -> {t, fx}
           end
         end)
@@ -326,7 +365,7 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
       Enum.reduce(valid, {t, fx}, fn {mac, dps}, {t, fx} ->
         {t, fx} = detach_restore(t, fx, mac)
         rec = t.bulbs[mac] || new_bulb(t, phase_of(t, mac), dps, false)
-        desired = %{seq: seq, dps: dps || %{}, kind: :restore, reply_to: reply_to}
+        desired = desired(seq, dps || %{}, :restore, reply_to)
         rec = %{rec | base: dps || rec.base, desired: desired}
         send_desired(put(t, mac, rec), fx, mac)
       end)
@@ -345,6 +384,17 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
       _other, acc ->
         acc
     end)
+  end
+
+  defp event(t, {:revoke, origin, macs}, _now, fx) do
+    bulbs =
+      Map.new(t.bulbs, fn {mac, rec} ->
+        if macs == :all or mac in macs,
+          do: {mac, %{rec | queued: Enum.reject(rec.queued, &(elem(&1, 3) == origin))}},
+          else: {mac, rec}
+      end)
+
+    {%{t | bulbs: bulbs}, fx}
   end
 
   defp event(t, {:left_mesh, mac}, _now, fx) do
@@ -426,14 +476,16 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
   end
 
   # Asks the owner to let `macs` go: the first ask holds commands back
-  # for `release_timeout_ms`; a repeated one (`waited?`) does not.
+  # for `release_timeout_ms`; a repeated one (`waited?`) does not. A bulb
+  # asked again keeps its release id (so a late answer still counts);
+  # one newly asked shares a fresh one with the others asked with it.
   defp ask(t, fx, [], _now, _waited?), do: {t, fx}
 
   defp ask(t, fx, macs, now, waited?) do
-    {id, t} = next(t)
+    {fresh, t} = next(t)
 
-    t =
-      Enum.reduce(macs, t, fn mac, t ->
+    {t, by_id} =
+      Enum.reduce(macs, {t, %{}}, fn mac, {t, by_id} ->
         rec = t.bulbs[mac]
 
         every =
@@ -441,12 +493,20 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
             do: min(rec.ask_every * 2, t.max_retry_ms),
             else: t.release_timeout_ms
 
+        id = if rec.phase == :asked and rec.release != nil, do: rec.release, else: fresh
         waited = waited? and rec.phase != :held
         rec = %{rec | phase: :asked, waited: waited or rec.waited, due: now + every}
-        put(t, mac, %{rec | ask_every: every})
+        t = put(t, mac, %{rec | ask_every: every, release: id})
+        {t, Map.update(by_id, id, [mac], &[mac | &1])}
       end)
 
-    {%{t | releases: Map.put(t.releases, id, macs)}, [{:release, id, macs} | fx]}
+    by_id
+    |> Enum.sort()
+    |> Enum.reduce({t, fx}, fn {id, asked}, {t, fx} ->
+      asked = Enum.reverse(asked)
+      releases = Map.update(t.releases, id, asked, &Enum.uniq(&1 ++ asked))
+      {%{t | releases: releases}, [{:release, id, asked} | fx]}
+    end)
   end
 
   # The owner stopped streaming `mac` (its answer, a report without it,
@@ -456,7 +516,8 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
   # here: the kept one may hold a command received after that snapshot.
   defp stop(t, fx, mac, answered) do
     rec = t.bulbs[mac]
-    rec = %{rec | phase: :free, due: nil, waited: false, base: rec.base || answered}
+    rec = %{rec | phase: :free, due: nil, waited: false, release: nil}
+    rec = %{rec | base: rec.base || answered}
     rec = fold_queued(rec)
 
     if rec.desired,
@@ -533,8 +594,15 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
     {t, fx} =
       Enum.reduce(t.bulbs, {t, fx}, fn {mac, _rec}, acc -> normalize_bulb(acc, mac, now) end)
 
-    live = for {mac, %{phase: :asked}} <- t.bulbs, do: mac
-    releases = Map.filter(t.releases, fn {_id, macs} -> Enum.any?(macs, &(&1 in live)) end)
+    asked = for {mac, %{phase: :asked, release: id}} <- t.bulbs, into: MapSet.new(), do: {mac, id}
+
+    releases =
+      for {id, macs} <- t.releases,
+          live = Enum.filter(macs, &MapSet.member?(asked, {&1, id})),
+          live != [],
+          into: %{},
+          do: {id, live}
+
     quiet = Map.filter(t.quiet, fn {_mac, until} -> until > now end)
     {%{t | releases: releases, quiet: quiet}, fx}
   end
@@ -544,7 +612,7 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
 
   defp normalize_bulb(t, fx, mac, %{phase: :free, desired: nil, dirty: true} = rec, _now) do
     {seq, t} = next(t)
-    desired = %{seq: seq, dps: rec.base || %{}, kind: :own, reply_to: nil}
+    desired = desired(seq, rec.base || %{}, :own, nil)
     send_desired(put(t, mac, %{rec | desired: desired}), fx, mac)
   end
 
@@ -576,6 +644,7 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
       ask_every: t.release_timeout_ms,
       dirty: dirty,
       base: base,
+      release: nil,
       queued: [],
       desired: nil,
       attempt: nil,
@@ -602,12 +671,62 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
   defp current(%{desired: %{dps: dps}}), do: dps
   defp current(%{base: base}), do: base || %{}
 
-  defp command_desired(rec, {seq, request, settings}) do
+  defp command_desired(rec, {seq, request, settings, _origin}) do
     current = current(rec)
-    set = expected(Commands.entries(request, settings, current))
+    entries = Commands.entries(request, settings, current)
     components = Commands.components(request, current)
-    dps = current |> Map.merge(set) |> Map.merge(components)
-    %{seq: seq, dps: dps, kind: :command, reply_to: nil}
+    dps = current |> Map.merge(expected(entries)) |> Map.merge(components)
+    %{desired(seq, dps, :command, nil) | requested: requested(rec.desired, entries)}
+  end
+
+  defp desired(seq, dps, kind, reply_to),
+    do: %{seq: seq, dps: dps, requested: [], kind: kind, reply_to: reply_to}
+
+  # What HA explicitly set since the last state that landed: the latest
+  # value per DP, in order. An off drops the rest (it sets only DP1).
+  defp requested(_prev, on: false), do: [on: false]
+
+  # A mode set drops the other mode's values.
+  defp requested(%{kind: :command, requested: prev}, entries) do
+    keys = Keyword.keys(entries)
+    mode = mode_of(entries)
+    Enum.reject(prev, fn {key, _v} -> key in keys or other_mode?(key, mode) end) ++ entries
+  end
+
+  defp requested(_prev, entries), do: entries
+
+  defp other_mode?(:colour, :white), do: true
+  defp other_mode?(key, :colour) when key in [:temp, :brightness], do: true
+  defp other_mode?(_key, _mode), do: false
+
+  # The mode requested entries set, or imply by their values.
+  defp mode_of(entries) do
+    cond do
+      Keyword.has_key?(entries, :mode) -> Keyword.get(entries, :mode)
+      Keyword.has_key?(entries, :colour) -> :colour
+      Keyword.has_key?(entries, :temp) or Keyword.has_key?(entries, :brightness) -> :white
+      true -> nil
+    end
+  end
+
+  # The full state, in the mode HA asked for, then whatever an HA command
+  # set that it doesn't carry (in place of its own value for that DP): a
+  # full state of unknown on/off is only a mode.
+  defp frames(%{dps: dps, requested: requested}) do
+    full = Commands.restore_entries(dps)
+
+    full =
+      case mode_of(requested) do
+        nil ->
+          full
+
+        mode ->
+          Enum.map(full, fn {key, v} -> if key == :mode, do: {:mode, mode}, else: {key, v} end)
+      end
+
+    missing = Commands.unconfirmed(requested, expected(full))
+    keys = Keyword.keys(missing)
+    Commands.split(Enum.reject(full, fn {key, _v} -> key in keys end) ++ missing)
   end
 
   # A command with nothing to send (a colour brightness in white mode)
@@ -627,7 +746,7 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
     rec = t.bulbs[mac]
     rec = %{rec | attempt: attempt, landed: false, retry_at: nil}
     %{seq: seq, dps: dps} = rec.desired
-    {put(t, mac, rec), [{:send, mac, attempt, seq, dps} | fx]}
+    {put(t, mac, rec), [{:send, mac, attempt, seq, dps, frames(rec.desired)} | fx]}
   end
 
   defp stale_restore?(t, mac) do
