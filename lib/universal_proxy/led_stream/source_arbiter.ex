@@ -7,10 +7,13 @@ defmodule UniversalProxy.LedStream.SourceArbiter do
   it started with (a packet from the same IP under another CID is another
   source). `admit_ddp/3` and `admit_e131/4` run, in this order:
 
-    1. a global packet-rate limit (`global_rate`/`global_burst`, default
+    1. a per-IP limit (`rate`/`burst`, default 250/s, burst 100);
+    2. a global packet-rate limit (`global_rate`/`global_burst`, default
        1 000/s, burst 200: spoofed source addresses each get a fresh
-       per-IP bucket, this bounds them all);
-    2. a per-IP limit (`rate`/`burst`, default 250/s, burst 100);
+       per-IP bucket, this bounds them all), spent only by packets that
+       passed their own IP's limit, and never by the active source (same
+       IP and protocol, and same CID for E1.31): one host flooding, or
+       many spoofed ones, can't starve the stream already running;
     3. arbitration:
        * with no active source, the sender becomes the active one;
        * the active source's packets are accepted (and keep it alive);
@@ -39,11 +42,20 @@ defmodule UniversalProxy.LedStream.SourceArbiter do
        packet is refused with no other effect: it neither refreshes the
        active source's silence timer nor counts towards a takeover.
 
-  E1.31 stream termination is per universe: a terminated packet from the
-  active source retires that universe, and the stream ends
-  (`:terminated`) only when every universe the source sent has
-  terminated (`{:reject, :partial_terminate}` before that). A terminated
-  packet never takes over a stream.
+  E1.31 stream termination is per universe: compliant senders send the
+  stream-terminated packet three times, so a universe is retired only on
+  the `terminate_packets`-th (default 2) in-order terminated packet
+  within `terminate_window_ms` (default 1 000) from the active source
+  (`{:reject, :terminate_pending}` before that; a data packet for the
+  universe cancels it). One forged packet therefore ends nothing. The
+  stream ends (`:terminated`) only when every universe the source sent
+  has been retired (`{:reject, :partial_terminate}` before that). A
+  terminated packet never takes over a stream.
+
+  The active source tracks at most `max_universes` (default 64)
+  universes: a data packet for one more is refused
+  (`{:reject, :universe_limit}`), so a source can't grow the set (and
+  with it the work an end of stream takes) without bound.
 
   Results: `:took_over` (accepted, and the active source just changed:
   reset the `FrameBuffer`), `:accept`, `:terminated` (the active source
@@ -60,12 +72,21 @@ defmodule UniversalProxy.LedStream.SourceArbiter do
   @type protocol :: :ddp | :e131
   @type source :: {:inet.ip_address(), protocol()}
   @type reject_reason ::
-          :rate_limited | :not_active | :out_of_order | :partial_terminate | :bad_priority
+          :rate_limited
+          | :not_active
+          | :out_of_order
+          | :partial_terminate
+          | :terminate_pending
+          | :universe_limit
+          | :bad_priority
   @type result :: :accept | :took_over | :terminated | {:reject, reject_reason()}
 
   @type t :: %__MODULE__{
           takeover_ms: pos_integer(),
           takeover_packets: pos_integer(),
+          terminate_packets: pos_integer(),
+          terminate_window_ms: pos_integer(),
+          max_universes: pos_integer(),
           limiter: RateLimit.t(),
           global: RateLimit.t(),
           sequence: Sequence.t(),
@@ -76,7 +97,8 @@ defmodule UniversalProxy.LedStream.SourceArbiter do
                 cid: binary() | nil,
                 priority: 0..200,
                 last_at: integer(),
-                universes: MapSet.t(pos_integer())
+                universes: MapSet.t(pos_integer()),
+                terminating: %{pos_integer() => {pos_integer(), integer()}}
               },
           challenger:
             nil
@@ -91,6 +113,9 @@ defmodule UniversalProxy.LedStream.SourceArbiter do
 
   defstruct takeover_ms: 2_000,
             takeover_packets: 5,
+            terminate_packets: 2,
+            terminate_window_ms: 1_000,
+            max_universes: 64,
             limiter: %RateLimit{},
             global: %RateLimit{rate: 1_000, burst: 200, max_keys: 1},
             sequence: %Sequence{},
@@ -99,7 +124,8 @@ defmodule UniversalProxy.LedStream.SourceArbiter do
 
   @doc """
   An arbiter. `opts`: `takeover_ms` (default 2 000), `takeover_packets`
-  (5), `rate`, `burst`, `max_ips`
+  (5), `terminate_packets` (2), `terminate_window_ms` (1 000),
+  `max_universes` (64), `rate`, `burst`, `max_ips`
   (per-IP limit, see `RateLimit.new/1`), `global_rate`, `global_burst`.
   `{:error, {:bad_option, key}}` on a bad value.
   """
@@ -115,13 +141,19 @@ defmodule UniversalProxy.LedStream.SourceArbiter do
              max_keys: :global_keys
            ),
          {:ok, takeover} <- int_opt(opts, :takeover_ms, 2_000, 1, nil),
-         {:ok, packets} <- int_opt(opts, :takeover_packets, 5, 1, nil) do
+         {:ok, packets} <- int_opt(opts, :takeover_packets, 5, 1, nil),
+         {:ok, terminates} <- int_opt(opts, :terminate_packets, 2, 1, nil),
+         {:ok, window} <- int_opt(opts, :terminate_window_ms, 1_000, 1, nil),
+         {:ok, universes} <- int_opt(opts, :max_universes, 64, 1, nil) do
       {:ok,
        %__MODULE__{
          limiter: limiter,
          global: global,
          takeover_ms: takeover,
-         takeover_packets: packets
+         takeover_packets: packets,
+         terminate_packets: terminates,
+         terminate_window_ms: window,
+         max_universes: universes
        }}
     end
   end
@@ -146,7 +178,7 @@ defmodule UniversalProxy.LedStream.SourceArbiter do
     else
       case gate(arb, source, cid, p, packet, now) do
         {{:reject, _} = reject, arb} -> {reject, arb}
-        {result, admitted} -> sequence(admitted, arb, ip, packet, result)
+        {result, admitted} -> sequence(admitted, arb, ip, packet, result, now)
       end
     end
   end
@@ -167,18 +199,23 @@ defmodule UniversalProxy.LedStream.SourceArbiter do
   # -- gate ---------------------------------------------------------------
 
   defp gate(arb, {ip, _} = source, cid, priority, packet, now) do
-    case RateLimit.check(arb.global, :all, now) do
-      {:limited, global} ->
-        {{:reject, :rate_limited}, %{arb | global: global}}
+    case RateLimit.check(arb.limiter, ip, now) do
+      {:limited, limiter} ->
+        {{:reject, :rate_limited}, %{arb | limiter: limiter}}
 
-      {:ok, global} ->
-        case RateLimit.check(arb.limiter, ip, now) do
-          {:limited, limiter} ->
-            {{:reject, :rate_limited}, %{arb | global: global, limiter: limiter}}
+      {:ok, limiter} ->
+        arb = %{arb | limiter: limiter}
 
-          {:ok, limiter} ->
-            arb = %{arb | global: global, limiter: limiter}
-            arbitrate(arb, source, cid, priority, packet, now)
+        if active?(arb, source, cid) do
+          arbitrate(arb, source, cid, priority, packet, now)
+        else
+          case RateLimit.check(arb.global, :all, now) do
+            {:limited, global} ->
+              {{:reject, :rate_limited}, %{arb | global: global}}
+
+            {:ok, global} ->
+              arbitrate(%{arb | global: global}, source, cid, priority, packet, now)
+          end
         end
     end
   end
@@ -273,7 +310,8 @@ defmodule UniversalProxy.LedStream.SourceArbiter do
       cid: cid,
       priority: priority,
       last_at: now,
-      universes: MapSet.new()
+      universes: MapSet.new(),
+      terminating: %{}
     }
 
     {:took_over, %{arb | active: active, challenger: nil}}
@@ -286,7 +324,7 @@ defmodule UniversalProxy.LedStream.SourceArbiter do
 
   # `before` is the arbiter ahead of arbitration: an out-of-order packet
   # keeps only the rate-limit charge, not the arbitration it would cause.
-  defp sequence(arb, before, ip, packet, result) do
+  defp sequence(arb, before, ip, packet, result, now) do
     key = {ip, packet.cid, packet.universe}
     cid = packet.cid
 
@@ -297,30 +335,73 @@ defmodule UniversalProxy.LedStream.SourceArbiter do
         do: Sequence.drop(arb.sequence, &match?({^ip, ^cid, _}, &1)),
         else: arb.sequence
 
-    case Sequence.check(tracker, key, packet.seq) do
-      {:out_of_order, seq} ->
-        {{:reject, :out_of_order},
-         %{arb | sequence: seq, active: before.active, challenger: before.challenger}}
+    if over_limit?(arb, packet) do
+      # Refused like an out-of-order packet: no arbitration effect.
+      {{:reject, :universe_limit}, %{before | global: arb.global, limiter: arb.limiter}}
+    else
+      case Sequence.check(tracker, key, packet.seq) do
+        {:out_of_order, seq} ->
+          {{:reject, :out_of_order},
+           %{arb | sequence: seq, active: before.active, challenger: before.challenger}}
 
-      {:ok, seq} ->
-        arb = %{arb | sequence: seq}
+        {:ok, seq} ->
+          arb = %{arb | sequence: seq}
 
-        if packet.terminated?,
-          do: terminate(arb, key, packet.universe),
-          else: live(arb, packet.universe, result)
+          if packet.terminated?,
+            do: terminate(arb, key, packet.universe, now),
+            else: live(arb, packet.universe, result)
+      end
     end
   end
 
-  defp live(%{active: active} = arb, universe, result),
-    do: {result, %{arb | active: %{active | universes: MapSet.put(active.universes, universe)}}}
+  # A new universe for an active source already tracking max_universes.
+  defp over_limit?(%{active: active, max_universes: max}, %{terminated?: false, universe: u}),
+    do: not MapSet.member?(active.universes, u) and MapSet.size(active.universes) >= max
 
-  defp terminate(%{active: active} = arb, key, universe) do
+  defp over_limit?(_arb, _packet), do: false
+
+  defp live(%{active: active} = arb, universe, result) do
+    active = %{
+      active
+      | universes: MapSet.put(active.universes, universe),
+        terminating: Map.delete(active.terminating, universe)
+    }
+
+    {result, %{arb | active: active}}
+  end
+
+  defp terminate(%{active: active} = arb, key, universe, now) do
+    count =
+      case Map.get(active.terminating, universe) do
+        {n, first} when now - first <= arb.terminate_window_ms -> {n + 1, first}
+        _none_or_stale -> {1, now}
+      end
+
+    # A universe the source never sent has nothing to wait for (and so
+    # `terminating` stays within `universes`).
+    if MapSet.member?(active.universes, universe) and elem(count, 0) < arb.terminate_packets do
+      terminating = Map.put(active.terminating, universe, count)
+      {{:reject, :terminate_pending}, %{arb | active: %{active | terminating: terminating}}}
+    else
+      retire(arb, key, universe)
+    end
+  end
+
+  defp retire(%{active: active} = arb, key, universe) do
     universes = MapSet.delete(active.universes, universe)
     arb = %{arb | sequence: Sequence.forget(arb.sequence, key)}
 
-    if MapSet.size(universes) == 0,
-      do: {:terminated, %{arb | active: nil, challenger: nil}},
-      else: {{:reject, :partial_terminate}, %{arb | active: %{active | universes: universes}}}
+    if MapSet.size(universes) == 0 do
+      {:terminated, %{arb | active: nil, challenger: nil}}
+    else
+      active = %{
+        active
+        | universes: universes,
+          terminating: Map.delete(active.terminating, universe)
+      }
+
+      {{:reject, :partial_terminate}, %{arb | active: active}}
+    end
   end
 
   # -- options -----------------------------------------------------------

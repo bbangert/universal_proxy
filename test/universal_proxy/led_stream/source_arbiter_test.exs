@@ -188,7 +188,7 @@ defmodule UniversalProxy.LedStream.SourceArbiterTest do
 
   describe "E1.31 termination" do
     test "the stream ends only once every universe it sent has terminated" do
-      {:took_over, a} = e131(arb(), @ip_b, [universe: 1], 0)
+      {:took_over, a} = e131(arb(terminate_packets: 1), @ip_b, [universe: 1], 0)
       {:accept, a} = e131(a, @ip_b, [universe: 2], 1)
 
       assert {{:reject, :partial_terminate}, a} =
@@ -211,9 +211,84 @@ defmodule UniversalProxy.LedStream.SourceArbiterTest do
     end
   end
 
+  describe "terminate hardening" do
+    test "one terminated packet ends nothing; the second within the window does" do
+      {:took_over, a} = e131(arb(), @ip_b, [universe: 1], 0)
+
+      assert {{:reject, :terminate_pending}, a} =
+               e131(a, @ip_b, [seq: 1, terminated?: true], 10)
+
+      assert SourceArbiter.active(a) == {@ip_b, :e131}
+      assert {:terminated, a} = e131(a, @ip_b, [seq: 2, terminated?: true], 20)
+      assert SourceArbiter.active(a) == nil
+    end
+
+    test "terminated packets further apart than the window don't add up" do
+      {:took_over, a} = e131(arb(terminate_window_ms: 100), @ip_b, [universe: 1], 0)
+      {{:reject, :terminate_pending}, a} = e131(a, @ip_b, [seq: 1, terminated?: true], 10)
+      assert {{:reject, :terminate_pending}, a} = e131(a, @ip_b, [seq: 2, terminated?: true], 111)
+      assert {:terminated, _} = e131(a, @ip_b, [seq: 3, terminated?: true], 150)
+    end
+
+    test "a data packet for the universe cancels a pending terminate" do
+      {:took_over, a} = e131(arb(), @ip_b, [universe: 1], 0)
+      {{:reject, :terminate_pending}, a} = e131(a, @ip_b, [seq: 1, terminated?: true], 10)
+      {:accept, a} = e131(a, @ip_b, [seq: 2], 11)
+      assert {{:reject, :terminate_pending}, _} = e131(a, @ip_b, [seq: 3, terminated?: true], 12)
+    end
+
+    test "an out-of-order terminated packet doesn't count" do
+      {:took_over, a} = e131(arb(), @ip_b, [universe: 1, seq: 10], 0)
+      {{:reject, :terminate_pending}, a} = e131(a, @ip_b, [seq: 11, terminated?: true], 1)
+      assert {{:reject, :out_of_order}, a} = e131(a, @ip_b, [seq: 11, terminated?: true], 2)
+      assert SourceArbiter.active(a) == {@ip_b, :e131}
+      assert {:terminated, _} = e131(a, @ip_b, [seq: 12, terminated?: true], 3)
+    end
+
+    test "pending terminates are tracked only for universes the source sent" do
+      {:took_over, a} = e131(arb(rate: 100_000, burst: 100_000), @ip_b, [universe: 1], 0)
+
+      a =
+        Enum.reduce(2..500, a, fn u, a ->
+          {{:reject, :partial_terminate}, a} =
+            e131(a, @ip_b, [universe: u, seq: 1, terminated?: true], u)
+
+          a
+        end)
+
+      assert map_size(a.active.terminating) == 0
+    end
+  end
+
+  describe "universe limit" do
+    test "the active source can't track more than max_universes" do
+      {:took_over, a} = e131(arb(max_universes: 3), @ip_b, [universe: 1], 0)
+      {:accept, a} = e131(a, @ip_b, [universe: 2], 1)
+      {:accept, a} = e131(a, @ip_b, [universe: 3], 2)
+      assert {{:reject, :universe_limit}, a2} = e131(a, @ip_b, [universe: 4], 3)
+      assert MapSet.size(a2.active.universes) == 3
+      # Known universes carry on.
+      assert {:accept, _} = e131(a2, @ip_b, [universe: 2, seq: 1], 4)
+    end
+
+    test "a flood of universes stays bounded at the default limit" do
+      {:took_over, a} = e131(arb(rate: 100_000, burst: 100_000), @ip_b, [universe: 1], 0)
+
+      a =
+        Enum.reduce(2..1_000, a, fn u, a ->
+          {_result, a} = e131(a, @ip_b, [universe: u], u)
+          a
+        end)
+
+      assert MapSet.size(a.active.universes) == 64
+    end
+  end
+
   describe "silence boundary" do
     test "a terminate after takeover_ms of silence uses the running stream's universes" do
-      {:took_over, a} = e131(arb(takeover_ms: 2_000), @ip_b, [universe: 1], 0)
+      {:took_over, a} =
+        e131(arb(takeover_ms: 2_000, terminate_packets: 1), @ip_b, [universe: 1], 0)
+
       {:accept, a} = e131(a, @ip_b, [universe: 2], 1)
 
       assert {{:reject, :partial_terminate}, a} =
@@ -224,7 +299,9 @@ defmodule UniversalProxy.LedStream.SourceArbiterTest do
     end
 
     test "exactly at takeover_ms: a terminate still ends only its universe" do
-      {:took_over, a} = e131(arb(takeover_ms: 2_000), @ip_b, [universe: 1], 0)
+      {:took_over, a} =
+        e131(arb(takeover_ms: 2_000, terminate_packets: 1), @ip_b, [universe: 1], 0)
+
       {:accept, a} = e131(a, @ip_b, [universe: 2], 0)
 
       assert {{:reject, :partial_terminate}, _} =
@@ -320,6 +397,32 @@ defmodule UniversalProxy.LedStream.SourceArbiterTest do
       assert SourceArbiter.active(a) == {@ip_a, :ddp}
     end
 
+    test "the per-IP limit comes first: a flooding host doesn't spend the global budget" do
+      a = arb(rate: 10, burst: 10, global_rate: 10, global_burst: 20)
+
+      {_, a} =
+        Enum.map_reduce(1..1_000, a, fn _, a -> SourceArbiter.admit_ddp(a, @ip_b, 0) end)
+
+      # B used 10 global tokens; a newcomer still finds the rest.
+      assert {:took_over, _} =
+               SourceArbiter.admit_ddp(SourceArbiter.release(a, {@ip_b, :ddp}), @ip_a, 0)
+    end
+
+    test "the active source is exempt from the global limit" do
+      a = arb(global_rate: 1, global_burst: 5, rate: 1_000, burst: 1_000)
+      {:took_over, a} = SourceArbiter.admit_ddp(a, @ip_a, 0)
+
+      # Spoofed addresses drain the global budget...
+      {_, a} =
+        Enum.map_reduce(1..50, a, fn i, a -> SourceArbiter.admit_ddp(a, {10, 0, 0, i}, 0) end)
+
+      # ...and the active source is not held back by it.
+      {results, _} =
+        Enum.map_reduce(1..100, a, fn _, a -> SourceArbiter.admit_ddp(a, @ip_a, 0) end)
+
+      assert Enum.all?(results, &(&1 == :accept))
+    end
+
     test "the global limit bounds spoofed source addresses" do
       a = arb(global_rate: 1, global_burst: 10)
 
@@ -330,6 +433,47 @@ defmodule UniversalProxy.LedStream.SourceArbiterTest do
     end
   end
 
+  property "an active source at 80 pps keeps its stream while another host floods" do
+    check all(
+            flood_pps <- integer(1_000..5_000),
+            spoofed? <- boolean(),
+            proto <- member_of([:ddp, :e131]),
+            max_runs: 25
+          ) do
+      {:took_over, a} = admit(arb(), proto, @ip_a, @cid_a, 0, 0)
+
+      # 10 s: the active source every 12.5 ms, the flood in between.
+      flood_gap = 1_000_000 / flood_pps
+
+      events =
+        Enum.map(1..800, &{round(&1 * 12.5), :real, &1}) ++
+          Enum.map(1..(flood_pps * 10), &{round(&1 * flood_gap / 1_000), :flood, &1})
+
+      {delivered, _} =
+        events
+        |> Enum.sort()
+        |> Enum.reduce({0, a}, fn
+          {t, :real, i}, {n, a} ->
+            case admit(a, proto, @ip_a, @cid_a, rem(i, 256), t) do
+              {:accept, a} -> {n + 1, a}
+              {_other, a} -> {n, a}
+            end
+
+          {t, :flood, i}, {n, a} ->
+            ip = if spoofed?, do: {10, 0, div(rem(i, 65_536), 256), rem(i, 256)}, else: @ip_b
+            {_result, a} = admit(a, proto, ip, @cid_b, rem(i, 256), t)
+            {n, a}
+        end)
+
+      assert delivered >= 760
+    end
+  end
+
+  defp admit(a, :ddp, ip, _cid, _seq, now), do: SourceArbiter.admit_ddp(a, ip, now)
+
+  defp admit(a, :e131, ip, cid, seq, now),
+    do: SourceArbiter.admit_e131(a, ip, pkt(cid: cid, seq: seq, priority: 200), now)
+
   test "validates options" do
     assert {:error, {:bad_option, :takeover_ms}} = SourceArbiter.new(takeover_ms: 0)
     assert {:error, {:bad_option, :takeover_packets}} = SourceArbiter.new(takeover_packets: 0)
@@ -337,6 +481,12 @@ defmodule UniversalProxy.LedStream.SourceArbiterTest do
     assert {:error, {:bad_option, :max_ips}} = SourceArbiter.new(max_ips: 0)
     assert {:error, {:bad_option, :global_rate}} = SourceArbiter.new(global_rate: 0)
     assert {:error, {:bad_option, :global_burst}} = SourceArbiter.new(global_burst: -1)
+    assert {:error, {:bad_option, :terminate_packets}} = SourceArbiter.new(terminate_packets: 0)
+
+    assert {:error, {:bad_option, :terminate_window_ms}} =
+             SourceArbiter.new(terminate_window_ms: 0)
+
+    assert {:error, {:bad_option, :max_universes}} = SourceArbiter.new(max_universes: 0)
     assert {:ok, %{limiter: %{max_keys: 8}}} = SourceArbiter.new(max_ips: 8)
     assert {:ok, %{global: %{rate: 5, burst: 200}}} = SourceArbiter.new(global_rate: 5)
   end
