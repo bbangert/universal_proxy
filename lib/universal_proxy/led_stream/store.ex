@@ -465,7 +465,7 @@ defmodule UniversalProxy.LedStream.Store do
   defp decode_slot(_data), do: :corrupt
 
   defp safe_term(payload) do
-    :erlang.binary_to_term(payload, [:safe])
+    Plug.Crypto.non_executable_binary_to_term(payload, [:safe])
   rescue
     ArgumentError -> :corrupt
   end

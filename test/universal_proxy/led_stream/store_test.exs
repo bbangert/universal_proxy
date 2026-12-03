@@ -221,6 +221,30 @@ defmodule UniversalProxy.LedStream.StoreTest do
     assert log =~ "snapshot"
   end
 
+  test "a slot whose payload holds a fun is corrupt, not returned", %{
+    opts: opts,
+    tmp_dir: tmp_dir
+  } do
+    store = start(opts)
+    assert :ok = Store.put_snapshot(@snapshot, store)
+    stop_supervised!(Store)
+
+    # A valid header and CRC around a term that only a non-executable
+    # decode rejects.
+    payload = :erlang.term_to_binary({:snapshot, fn -> :ok end})
+    seq = 99
+    crc = :erlang.crc32([<<seq::64>>, payload])
+    record = ["LEDSNAP1", <<seq::64, crc::32, byte_size(payload)::32>>, payload]
+
+    for slot <- Path.wildcard(Path.join(tmp_dir, "led.snapshot.*")),
+        do: File.write!(slot, record)
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      store = start(opts)
+      assert Store.snapshot(store) == {:ok, nil}
+    end)
+  end
+
   defp await(request) do
     receive do
       message ->
