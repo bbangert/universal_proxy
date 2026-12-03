@@ -17,12 +17,18 @@ defmodule UniversalProxy.LedStream.Store do
   each record carrying a sequence number and a CRC: a write (a clear is
   a write of "none") rewrites the older slot in place and `fsync`s it,
   so a power cut mid-write tears only that slot and the other still
-  holds the previous snapshot; reads take the newest intact slot. No
-  rename is involved (whose durability would need a directory `fsync`,
-  which Erlang can't do), and the settings file can't take the snapshot
-  with it: the power cut the snapshot exists for is also what most
-  likely corrupts a file. Slots that are both unreadable are logged at
-  error level as a lost snapshot and read as none.
+  holds the previous snapshot; reads take the newest intact slot. The
+  settings file can't take the snapshot with it: the power cut the
+  snapshot exists for is also what most likely corrupts a file. Slots
+  that are both unreadable are logged at error level as a lost snapshot
+  and read as none.
+
+  A new file's name is durable only once its directory is synced too
+  (`fsync` on the directory, `sync_dir/1`). The directory is synced at
+  every start, after creating any missing slot, and again on a write
+  that creates a slot (one gone missing since). Until a sync has
+  succeeded, every snapshot write syncs it again after the slot's own,
+  and fails (`{:error, {:dir_sync, reason}}`) if it fails.
 
   **Settings** (`settings/1`, merged over the defaults):
 
@@ -113,7 +119,8 @@ defmodule UniversalProxy.LedStream.Store do
   @doc """
   Starts the store. `opts`: `:name`, `:table`, `:dets_path`,
   `:snapshot_path` (the slots' base, default the DETS path's), `:pubsub`,
-  `:reopen_ms` (first retry while degraded).
+  `:reopen_ms` (first retry while degraded), `:sync_dir` (`dir -> :ok |
+  {:error, reason}`, default `sync_dir/1`; tests).
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts \\ []) do
@@ -239,6 +246,21 @@ defmodule UniversalProxy.LedStream.Store do
     :exit, _ -> {:error, :unavailable}
   end
 
+  @doc """
+  Syncs directory `dir` (`fsync(2)` on it), making the names of files
+  created in it durable.
+  """
+  @spec sync_dir(Path.t()) :: :ok | {:error, term()}
+  def sync_dir(dir) do
+    with {:ok, io} <- :file.open(dir, [:read, :raw, :directory]) do
+      try do
+        :file.sync(io)
+      after
+        :file.close(io)
+      end
+    end
+  end
+
   # -- Server --
 
   @impl GenServer
@@ -253,6 +275,9 @@ defmodule UniversalProxy.LedStream.Store do
       name: Keyword.get(opts, :table, :led_stream),
       path: path,
       slots: {"#{base}.snapshot.0", "#{base}.snapshot.1"},
+      sync_dir: Keyword.get(opts, :sync_dir, &sync_dir/1),
+      # Whether the slots' names are known durable (see the moduledoc).
+      dir_synced?: false,
       seq: 0,
       pubsub: Keyword.get(opts, :pubsub, UniversalProxy.PubSub),
       table: nil,
@@ -399,15 +424,32 @@ defmodule UniversalProxy.LedStream.Store do
 
   # -- Snapshot slots --
 
-  # Both slots exist from the start, so a write only ever rewrites an
-  # existing file (whose directory entry is long durable).
+  # Both slots exist from the start, their names synced, so a write only
+  # rewrites a file whose name is durable. Synced on every start: slots
+  # found there may have been created by a Store that crashed before its
+  # own sync landed.
   defp prepare_slots(state) do
     for slot <- Tuple.to_list(state.slots), not File.exists?(slot), do: File.touch(slot)
+    state = dir_sync(state)
 
     case read_snapshot(state) do
       {_read, state} -> state
     end
   end
+
+  # A failure leaves the next write to sync it.
+  defp dir_sync(state) do
+    case durable_name(%{state | dir_synced?: false}) do
+      :ok ->
+        %{state | dir_synced?: true}
+
+      {:error, reason} ->
+        Logger.error("LedStream.Store: can't sync #{slot_dir(state)}: #{inspect(reason)}")
+        %{state | dir_synced?: false}
+    end
+  end
+
+  defp slot_dir(state), do: state.slots |> elem(0) |> Path.dirname()
 
   # The newest intact slot; with none intact but some data present the
   # snapshot is lost, which is said loudly and read as none (an error
@@ -476,13 +518,26 @@ defmodule UniversalProxy.LedStream.Store do
     crc = :erlang.crc32([<<seq::64>>, payload])
     record = [@magic, <<seq::64, crc::32, byte_size(payload)::32>>, payload]
 
-    with {:ok, io} <- :file.open(elem(state.slots, rem(seq, 2)), [:write, :binary, :raw]),
-         :ok <- write_sync(io, record) do
-      {:ok, %{state | seq: seq}}
+    slot = elem(state.slots, rem(seq, 2))
+    state = if File.exists?(slot), do: state, else: %{state | dir_synced?: false}
+
+    with {:ok, io} <- :file.open(slot, [:write, :binary, :raw]),
+         :ok <- write_sync(io, record),
+         :ok <- durable_name(state) do
+      {:ok, %{state | seq: seq, dir_synced?: true}}
     else
       {:error, reason} = error ->
         Logger.error("LedStream.Store: snapshot write failed: #{inspect(reason)}")
         {error, state}
+    end
+  end
+
+  defp durable_name(%{dir_synced?: true}), do: :ok
+
+  defp durable_name(state) do
+    case state.sync_dir.(slot_dir(state)) do
+      :ok -> :ok
+      {:error, reason} -> {:error, {:dir_sync, reason}}
     end
   end
 

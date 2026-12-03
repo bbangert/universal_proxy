@@ -173,6 +173,79 @@ defmodule UniversalProxy.LedStream.StoreTest do
     assert Store.snapshot(store) == {:ok, @snapshot}
   end
 
+  # A test-controlled directory sync: reports each call, answers what
+  # the agent holds.
+  defp dir_sync(answer \\ :ok) do
+    test = self()
+    agent = start_supervised!({Agent, fn -> answer end}, id: make_ref())
+
+    sync = fn dir ->
+      send(test, {:dir_sync, dir})
+      Agent.get(agent, & &1)
+    end
+
+    {sync, agent}
+  end
+
+  test "creating the slots syncs their directory", %{opts: opts, tmp_dir: tmp_dir} do
+    {sync, _agent} = dir_sync()
+    store = start([sync_dir: sync] ++ opts)
+    assert_receive {:dir_sync, ^tmp_dir}, 1_000
+    assert File.exists?(Path.join(tmp_dir, "led.snapshot.0"))
+    assert File.exists?(Path.join(tmp_dir, "led.snapshot.1"))
+
+    # The entries are durable: a write needs no directory sync.
+    assert :ok = Store.put_snapshot(@snapshot, store)
+    refute_received {:dir_sync, _}
+  end
+
+  # Slots found at start may come from a Store that crashed before its
+  # own sync landed.
+  test "slots already there are synced again at start", %{opts: opts, tmp_dir: tmp_dir} do
+    store = start(opts)
+    :ok = Store.put_snapshot(@snapshot, store)
+    stop_supervised!(Store)
+
+    {sync, _agent} = dir_sync()
+    store = start([sync_dir: sync] ++ opts)
+    assert_receive {:dir_sync, ^tmp_dir}, 1_000
+    assert Store.snapshot(store) == {:ok, @snapshot}
+  end
+
+  test "until the directory syncs, a snapshot write fails", %{opts: opts, tmp_dir: tmp_dir} do
+    {sync, agent} = dir_sync({:error, :eio})
+    store = start([sync_dir: sync] ++ opts)
+    assert_receive {:dir_sync, ^tmp_dir}, 1_000
+
+    assert {:error, {:dir_sync, :eio}} = Store.put_snapshot(@snapshot, store)
+    assert_receive {:dir_sync, ^tmp_dir}, 1_000
+
+    Agent.update(agent, fn _ -> :ok end)
+    assert :ok = Store.put_snapshot(@snapshot, store)
+    assert_receive {:dir_sync, ^tmp_dir}, 1_000
+    assert :ok = Store.clear_snapshot(store)
+    refute_received {:dir_sync, _}
+  end
+
+  test "a slot gone since start is created again, and its directory synced", %{
+    opts: opts,
+    tmp_dir: tmp_dir
+  } do
+    {sync, _agent} = dir_sync()
+    store = start([sync_dir: sync] ++ opts)
+    assert_receive {:dir_sync, _}, 1_000
+    File.rm!(Path.join(tmp_dir, "led.snapshot.1"))
+
+    assert :ok = Store.put_snapshot(@snapshot, store)
+    assert_receive {:dir_sync, ^tmp_dir}, 1_000
+    assert Store.snapshot(store) == {:ok, @snapshot}
+  end
+
+  test "the real directory sync works on this file system", %{tmp_dir: tmp_dir} do
+    assert Store.sync_dir(tmp_dir) == :ok
+    assert {:error, _} = Store.sync_dir(Path.join(tmp_dir, "missing"))
+  end
+
   test "a torn snapshot write leaves the previous snapshot", %{opts: opts, tmp_dir: tmp_dir} do
     store = start(opts)
     newer = %{@snapshot | bulbs: %{"AA" => %{1 => false}}}
