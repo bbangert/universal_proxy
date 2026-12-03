@@ -57,6 +57,11 @@ defmodule UniversalProxy.LedStream.E131.Sequence do
   @spec forget(t(), key()) :: t()
   def forget(%__MODULE__{last: last} = t, key), do: %{t | last: Map.delete(last, key)}
 
+  @doc "Forgets every key for which `fun` returns true."
+  @spec drop(t(), (key() -> as_boolean(term()))) :: t()
+  def drop(%__MODULE__{last: last} = t, fun) when is_function(fun, 1),
+    do: %{t | last: Map.reject(last, fn {key, _} -> fun.(key) end)}
+
   @doc "How many sources are remembered."
   @spec size(t()) :: non_neg_integer()
   def size(%__MODULE__{last: last}), do: map_size(last)

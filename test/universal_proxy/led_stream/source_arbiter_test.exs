@@ -212,6 +212,42 @@ defmodule UniversalProxy.LedStream.SourceArbiterTest do
   end
 
   describe "sequence check" do
+    test "a released source that restarts its numbering is admitted at once" do
+      {:took_over, a} = e131(arb(), @ip_b, [seq: 10], 0)
+      a = SourceArbiter.release(a, {@ip_b, :e131})
+      assert {:took_over, a} = e131(a, @ip_b, [seq: 0], 10)
+      assert SourceArbiter.active(a) == {@ip_b, :e131}
+      {results, _} = e131_n(a, @ip_b, [seq: 1], 10, 20)
+      assert Enum.all?(results, &(&1 == :accept))
+    end
+
+    test "a source that takes over again after silence starts with fresh numbering" do
+      {:took_over, a} = e131(arb(takeover_ms: 1_000), @ip_b, [seq: 10], 0)
+      {:took_over, a} = SourceArbiter.admit_ddp(a, @ip_a, 1_000)
+      assert {:took_over, _} = e131(a, @ip_b, [seq: 3], 2_000)
+    end
+
+    test "the active source restarting after takeover_ms of silence is a new stream" do
+      {:took_over, a} = e131(arb(takeover_ms: 1_000), @ip_b, [seq: 10], 0)
+      assert {:took_over, a} = e131(a, @ip_b, [seq: 0], 1_000)
+      assert {:accept, _} = e131(a, @ip_b, [seq: 1], 1_001)
+    end
+
+    test "a stale challenger streak expires after takeover_ms" do
+      {:took_over, a} = e131(arb(takeover_ms: 1_000), @ip_a, [cid: @cid_a, priority: 100], 0)
+      {_, a} = e131_n(a, @ip_b, [priority: 150, seq: 10], 3, 10)
+      # Keep A alive; B comes back much later, renumbered from 0.
+      a =
+        Enum.reduce(1..5, a, fn i, a ->
+          {:accept, a} = e131(a, @ip_a, [cid: @cid_a, seq: i], i * 900)
+          a
+        end)
+
+      {results, a} = e131_n(a, @ip_b, [priority: 150, seq: 0], 5, 4_600)
+      assert results == List.duplicate({:reject, :not_active}, 4) ++ [:took_over]
+      assert SourceArbiter.active(a) == {@ip_b, :e131}
+    end
+
     test "an out-of-order packet from the active source is refused" do
       {:took_over, a} = e131(arb(), @ip_b, [seq: 10], 0)
       assert {{:reject, :out_of_order}, a} = e131(a, @ip_b, [seq: 9], 1)
@@ -289,47 +325,75 @@ defmodule UniversalProxy.LedStream.SourceArbiterTest do
              terminated?: frequency([{5, constant(false)}, {1, constant(true)}])
            })}
         ),
-        tuple({constant(:release), member_of(ips)})
+        tuple({constant(:release), member_of(ips), member_of([:ddp, :e131])})
       ])
 
     check all(
             steps <- list_of(tuple({integer(0..1_500), packet}), max_length: 80),
-            packets <- integer(1..5)
+            packets <- integer(1..5),
+            restart_ip <- member_of(ips),
+            restart_cid <- member_of([@cid_a, @cid_b]),
+            restart_seq <- integer(0..255),
+            restart_universe <- integer(1..3)
           ) do
       a = arb(takeover_packets: packets, rate: 1_000, burst: 1_000)
 
-      Enum.reduce(steps, {a, 0, nil}, fn {gap, step}, {a, now, expected} ->
-        now = now + gap
+      {a, now, _} = run_arbiter_steps(a, steps)
 
-        {result, a2, source} =
-          case step do
-            {:ddp, ip} ->
-              {r, a2} = SourceArbiter.admit_ddp(a, ip, now)
-              {r, a2, {ip, :ddp}}
+      # Whatever came before, a (re)started sender is admitted on its first
+      # packet once the active stream has been quiet for takeover_ms, and
+      # its in-order packets keep being accepted.
+      p = %{
+        cid: restart_cid,
+        priority: 100,
+        universe: restart_universe,
+        terminated?: false,
+        seq: restart_seq
+      }
 
-            {:e131, ip, p} ->
-              {r, a2} = SourceArbiter.admit_e131(a, ip, p, now)
-              {r, a2, {ip, :e131}}
+      now = now + 2_000
+      assert {:took_over, a} = SourceArbiter.admit_e131(a, restart_ip, p, now)
 
-            {:release, ip} ->
-              {:released, SourceArbiter.release(a, {ip, :ddp}), {ip, :ddp}}
-          end
-
-        expected =
-          case result do
-            :took_over -> source
-            :terminated -> nil
-            :released -> if expected == source, do: nil, else: expected
-            _ -> expected
-          end
-
-        assert SourceArbiter.active(a2) == expected
-
-        if match?({:reject, _}, result),
-          do: assert(SourceArbiter.active(a2) == SourceArbiter.active(a))
-
-        {a2, now, expected}
+      Enum.reduce(1..3, a, fn i, a ->
+        p = %{p | seq: rem(restart_seq + i, 256)}
+        assert {:accept, a} = SourceArbiter.admit_e131(a, restart_ip, p, now + i)
+        a
       end)
     end
+  end
+
+  defp run_arbiter_steps(a, steps) do
+    Enum.reduce(steps, {a, 0, nil}, fn {gap, step}, {a, now, expected} ->
+      now = now + gap
+
+      {result, a2, source} =
+        case step do
+          {:ddp, ip} ->
+            {r, a2} = SourceArbiter.admit_ddp(a, ip, now)
+            {r, a2, {ip, :ddp}}
+
+          {:e131, ip, p} ->
+            {r, a2} = SourceArbiter.admit_e131(a, ip, p, now)
+            {r, a2, {ip, :e131}}
+
+          {:release, ip, proto} ->
+            {:released, SourceArbiter.release(a, {ip, proto}), {ip, proto}}
+        end
+
+      expected =
+        case result do
+          :took_over -> source
+          :terminated -> nil
+          :released -> if expected == source, do: nil, else: expected
+          _ -> expected
+        end
+
+      assert SourceArbiter.active(a2) == expected
+
+      if match?({:reject, _}, result),
+        do: assert(SourceArbiter.active(a2) == SourceArbiter.active(a))
+
+      {a2, now, expected}
+    end)
   end
 end

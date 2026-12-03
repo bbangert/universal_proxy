@@ -337,6 +337,53 @@ defmodule UniversalProxy.LedStream.SchedulerTest do
       assert @b in sent
     end
 
+    # Runs `rounds` radio slots `step` ms apart from `from`; `failing` always
+    # fails, everything else airs. Returns the {dest, dps} sent, in order.
+    defp run_with_failing(s, failing, from, step, rounds) do
+      Enum.reduce(0..(rounds - 1), {[], s}, fn i, {acc, s} ->
+        now = from + i * step
+
+        case Scheduler.next(s, now) do
+          {{:send, ^failing, dps, _}, s} ->
+            {[{failing, dps} | acc], Scheduler.settle(s, :dropped, now)}
+
+          {{:send, d, dps, _}, s} ->
+            {[{d, dps} | acc], Scheduler.settle(s, :aired, now)}
+
+          {_, s} ->
+            {acc, s}
+        end
+      end)
+      |> then(fn {acc, s} -> {Enum.reverse(acc), s} end)
+    end
+
+    for backoff <- [0, 2_000] do
+      test "a failing sub-threshold flush yields its turn (max_backoff_ms #{backoff})" do
+        grey = {100, 100, 100}
+        lighter = {102, 102, 102}
+        s = sched([@a, @b], max_backoff_ms: unquote(backoff))
+        s = Scheduler.put(s, [{@a, grey}, {@b, grey}], 0)
+        {_, _, s} = air(s, 0)
+        {_, _, s} = air(s, 120)
+        # Both below the threshold: they go out only via the flush, @a first.
+        s = Scheduler.put(s, [{@a, lighter}, {@b, lighter}], 1_000)
+        {sent, _} = run_with_failing(s, @a, 1_250, 120, 10)
+
+        assert Enum.any?(sent, fn {d, dps} ->
+                 d == @b and Enum.member?(dps, hd(Color.music_dps(Color.to_hsv(lighter))))
+               end)
+      end
+
+      test "a failing idle re-assert yields its turn (max_backoff_ms #{backoff})" do
+        s = sched([@a, @b], idle_assert_ms: 1_000, max_backoff_ms: unquote(backoff))
+        s = Scheduler.put(s, [{@a, @red}, {@b, @red}], 0)
+        {_, _, s} = air(s, 0)
+        {_, _, s} = air(s, 120)
+        {sent, _} = run_with_failing(s, @a, 1_000, 125, 20)
+        assert {@b, Color.assert_dps(Color.to_hsv(@red))} in sent
+      end
+    end
+
     test "works on a negative monotonic clock" do
       t = -1_000_000
 
@@ -580,6 +627,51 @@ defmodule UniversalProxy.LedStream.SchedulerTest do
       sent = drain(s, now, sent, 0)
 
       for {d, rgb} <- finals do
+        expected = Color.payload(Color.to_hsv(rgb))
+        assert {13, :raw, ^expected} = List.last(Map.fetch!(sent, d))
+      end
+    end
+  end
+
+  property "a dest that always fails never starves the others' final colours" do
+    check all(
+            puts <- list_of(tuple({integer(0..50), member_of(@dests), rgb_gen()}), max_length: 40),
+            failing <- member_of(@dests),
+            outcome <- member_of([:dropped, {:error, :mesh_down}]),
+            backoff <- member_of([0, 2_000]),
+            idle <- member_of([:off, 1_000])
+          ) do
+      s = sched(@dests, max_backoff_ms: backoff, idle_assert_ms: idle)
+
+      settle = fn s, d, now ->
+        Scheduler.settle(s, if(d == failing, do: outcome, else: :aired), now)
+      end
+
+      {s, now, finals, sent} =
+        Enum.reduce(puts, {s, 0, %{}, %{}}, fn {gap, d, rgb}, {s, now, finals, sent} ->
+          now = now + gap
+          s = Scheduler.put(s, [{d, rgb}], now)
+
+          {s, sent} =
+            case Scheduler.next(s, now) do
+              {{:send, d, dps, _}, s} -> {settle.(s, d, now), Map.put(sent, d, dps)}
+              {_, s} -> {s, sent}
+            end
+
+          {s, now, Map.put(finals, d, rgb), sent}
+        end)
+
+      # Bounded drain: the failing dest stays due for ever.
+      {_s, _now, sent} =
+        Enum.reduce_while(1..200, {s, now, sent}, fn _, {s, now, sent} ->
+          case Scheduler.next(s, now) do
+            {{:send, d, dps, _}, s} -> {:cont, {settle.(s, d, now), now, Map.put(sent, d, dps)}}
+            {{:wait, ms}, s} -> {:cont, {s, now + ms, sent}}
+            {:idle, _} -> {:halt, {s, now, sent}}
+          end
+        end)
+
+      for {d, rgb} <- finals, d != failing do
         expected = Color.payload(Color.to_hsv(rgb))
         assert {13, :raw, ^expected} = List.last(Map.fetch!(sent, d))
       end

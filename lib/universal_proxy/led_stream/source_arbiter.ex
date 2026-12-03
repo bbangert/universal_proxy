@@ -15,7 +15,8 @@ defmodule UniversalProxy.LedStream.SourceArbiter do
        * with no active source, the sender becomes the active one;
        * the active source's packets are accepted (and keep it alive);
        * another source takes over when the active one has been silent
-         for `takeover_ms` (default 2 000);
+         for `takeover_ms` (default 2 000); so does the silent source
+         itself when it resumes (`:took_over`: a new stream);
        * an E1.31 source with a higher priority (0..200)
          takes over from another E1.31 source only after
          `takeover_packets` (default 5) consecutive higher-priority
@@ -23,14 +24,17 @@ defmodule UniversalProxy.LedStream.SourceArbiter do
          count restarts on a packet from a different challenger, and on
          the challenger's own packet that doesn't outrank the active
          source; a packet out of order against the challenger's own
-         earlier ones (`:out_of_order`) doesn't count. DDP has no
-         priority and is never pre-empted by one: E1.31 takes over from
-         DDP (and DDP from E1.31) only after silence;
+         earlier ones (`:out_of_order`) doesn't count, and a streak
+         idle for `takeover_ms` starts over. DDP has no priority and is
+         never pre-empted by one: E1.31 takes over from DDP (and DDP
+         from E1.31) only after silence;
        * everything else is refused (`:not_active`);
     4. for E1.31, the per-source sequence check
        (`UniversalProxy.LedStream.E131.Sequence`, keyed `{ip, cid,
        universe}`), only now that the packet is admitted, so a spoofer
-       can't push the real source's sequence ahead. An out-of-order
+       can't push the real source's sequence ahead. A stream that has just
+       become active (`:took_over`) starts with fresh sequence state for
+       its IP and CID. An out-of-order
        packet is refused with no other effect: it neither refreshes the
        active source's silence timer nor counts towards a takeover.
 
@@ -79,7 +83,8 @@ defmodule UniversalProxy.LedStream.SourceArbiter do
                 source: source(),
                 cid: binary() | nil,
                 count: pos_integer(),
-                seqs: %{pos_integer() => byte()}
+                seqs: %{pos_integer() => byte()},
+                last_at: integer()
               }
         }
 
@@ -184,11 +189,13 @@ defmodule UniversalProxy.LedStream.SourceArbiter do
     active = arb.active
 
     cond do
-      active?(arb, source, cid) ->
-        {:accept, %{arb | active: %{active | priority: priority, last_at: now}}}
-
+      # After takeover_ms of silence any source, the old one included,
+      # starts a new stream (fresh sequence state, buffer reset).
       now - active.last_at >= arb.takeover_ms ->
         take(arb, source, cid, priority, now)
+
+      active?(arb, source, cid) ->
+        {:accept, %{arb | active: %{active | priority: priority, last_at: now}}}
 
       challenges?(arb, source, priority) ->
         challenge(arb, source, cid, priority, packet, now)
@@ -214,8 +221,12 @@ defmodule UniversalProxy.LedStream.SourceArbiter do
   defp challenge(arb, source, cid, priority, %{universe: u, seq: seq}, now) do
     {count, seqs} =
       case arb.challenger do
-        %{source: ^source, cid: ^cid, count: n, seqs: seqs} -> {n, seqs}
-        _ -> {0, %{}}
+        %{source: ^source, cid: ^cid, count: n, seqs: seqs, last_at: at}
+        when now - at < arb.takeover_ms ->
+          {n, seqs}
+
+        _ ->
+          {0, %{}}
       end
 
     in_order? =
@@ -232,7 +243,14 @@ defmodule UniversalProxy.LedStream.SourceArbiter do
         take(arb, source, cid, priority, now)
 
       true ->
-        challenger = %{source: source, cid: cid, count: count + 1, seqs: Map.put(seqs, u, seq)}
+        challenger = %{
+          source: source,
+          cid: cid,
+          count: count + 1,
+          seqs: Map.put(seqs, u, seq),
+          last_at: now
+        }
+
         {{:reject, :not_active}, %{arb | challenger: challenger}}
     end
   end
@@ -258,8 +276,16 @@ defmodule UniversalProxy.LedStream.SourceArbiter do
   # keeps only the rate-limit charge, not the arbitration it would cause.
   defp sequence(arb, before, ip, packet, result) do
     key = {ip, packet.cid, packet.universe}
+    cid = packet.cid
 
-    case Sequence.check(arb.sequence, key, packet.seq) do
+    # A stream that just became active starts with fresh numbering; the
+    # tracker only judges packets within the current active stream.
+    tracker =
+      if result == :took_over,
+        do: Sequence.drop(arb.sequence, &match?({^ip, ^cid, _}, &1)),
+        else: arb.sequence
+
+    case Sequence.check(tracker, key, packet.seq) do
       {:out_of_order, seq} ->
         {{:reject, :out_of_order},
          %{arb | sequence: seq, active: before.active, challenger: before.challenger}}

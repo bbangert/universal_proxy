@@ -87,6 +87,8 @@ defmodule UniversalProxy.LedStream.Scheduler do
           sent_at: integer() | nil,
           mode_at: integer() | nil,
           due_since: integer() | nil,
+          requeued_at: integer() | nil,
+          queue_seq: non_neg_integer(),
           failures: non_neg_integer(),
           excluded?: boolean()
         }
@@ -105,6 +107,7 @@ defmodule UniversalProxy.LedStream.Scheduler do
           slots: %{dest() => slot()},
           cooldowns: %{dest() => {integer(), non_neg_integer()}},
           epoch: non_neg_integer(),
+          next_seq: non_neg_integer(),
           last_send_at: integer() | nil,
           last_idle_assert_at: integer() | nil,
           in_flight: nil | map()
@@ -123,6 +126,7 @@ defmodule UniversalProxy.LedStream.Scheduler do
             slots: %{},
             cooldowns: %{},
             epoch: 0,
+            next_seq: 0,
             last_send_at: nil,
             last_idle_assert_at: nil,
             in_flight: nil
@@ -158,7 +162,7 @@ defmodule UniversalProxy.LedStream.Scheduler do
       s = struct(%__MODULE__{color: color}, Keyword.delete(opts, :color))
 
       case first_bad(s) do
-        nil -> {:ok, %{s | slots: fresh_slots(dests, %{})}}
+        nil -> {:ok, fresh_slots(s, dests, %{})}
         key -> {:error, {:bad_option, key}}
       end
     end
@@ -196,7 +200,7 @@ defmodule UniversalProxy.LedStream.Scheduler do
       end)
 
     cooldowns = history |> Map.drop(dests) |> prune_cooldowns(s)
-    %{s | slots: fresh_slots(dests, old), cooldowns: cooldowns, epoch: s.epoch + 1}
+    %{fresh_slots(s, dests, old) | cooldowns: cooldowns, epoch: s.epoch + 1}
   end
 
   @doc "How many departed dests' cooldowns are remembered (see `restart/2`)."
@@ -259,7 +263,7 @@ defmodule UniversalProxy.LedStream.Scheduler do
 
       ready ->
         {dest, slot, kind, _, _} =
-          Enum.min_by(ready, fn {_, slot, _, due_at, _} -> {due_at, slot.rank} end)
+          Enum.min_by(ready, fn {_, slot, _, due_at, _} -> {due_at, slot.queue_seq} end)
 
         send_slot(s, dest, slot, kind, now)
     end
@@ -292,7 +296,14 @@ defmodule UniversalProxy.LedStream.Scheduler do
 
     case {slots, s.cooldowns} do
       {%{^dest => slot}, _} ->
-        %{s | slots: Map.put(slots, dest, failed_slot(s, flight, slot, now)), in_flight: nil}
+        slot = %{failed_slot(s, flight, slot, now) | requeued_at: now, queue_seq: s.next_seq}
+
+        %{
+          s
+          | slots: Map.put(slots, dest, slot),
+            next_seq: s.next_seq + 1,
+            in_flight: nil
+        }
 
       {_, %{^dest => {_at, n}}} ->
         %{s | cooldowns: Map.put(s.cooldowns, dest, {now, n + 1}), in_flight: nil}
@@ -368,11 +379,15 @@ defmodule UniversalProxy.LedStream.Scheduler do
   defp due(s, slot) do
     cond do
       slot.due_since != nil -> {:change, slot.due_since}
-      slot.target_hsv != slot.sent_hsv -> {:change, slot.target_at + s.flush_ms}
+      slot.target_hsv != slot.sent_hsv -> {:change, requeued(slot, slot.target_at + s.flush_ms)}
       s.idle_assert_ms == :off -> nil
-      true -> {:idle_assert, slot.mode_at + s.idle_assert_ms}
+      true -> {:idle_assert, requeued(slot, slot.mode_at + s.idle_assert_ms)}
     end
   end
+
+  # A failed frame goes behind everything already due.
+  defp requeued(%{requeued_at: nil}, at), do: at
+  defp requeued(%{requeued_at: requeued}, at), do: max(at, requeued)
 
   defp ready_at(s, slot, kind, due_at) do
     [due_at, dest_ready(s, slot), after_ms(s.last_send_at, s.total_interval_ms)]
@@ -430,7 +445,8 @@ defmodule UniversalProxy.LedStream.Scheduler do
         sent_hsv: slot.target_hsv,
         sent_at: now,
         mode_at: mode_at,
-        due_since: nil
+        due_since: nil,
+        requeued_at: nil
     }
 
     s = %{
@@ -471,14 +487,28 @@ defmodule UniversalProxy.LedStream.Scheduler do
 
   # -- construction ---------------------------------------------------------
 
-  defp fresh_slots(dests, old) do
-    dests
-    |> Enum.uniq()
-    |> Enum.with_index()
-    |> Map.new(fn {dest, rank} ->
-      kept = Map.get(old, dest, %{sent_at: nil, failures: 0})
-      {dest, %{empty_slot(rank) | sent_at: kept.sent_at, failures: kept.failures}}
-    end)
+  # Ranks give the configured order; queue_seq (the tie-break between
+  # equally due slots) starts in rank order and a failed frame takes the
+  # next one, so it queues behind every other slot.
+  defp fresh_slots(s, dests, old) do
+    dests = Enum.uniq(dests)
+
+    slots =
+      dests
+      |> Enum.with_index()
+      |> Map.new(fn {dest, rank} ->
+        kept = Map.get(old, dest, %{sent_at: nil, failures: 0})
+
+        {dest,
+         %{
+           empty_slot(rank)
+           | sent_at: kept.sent_at,
+             failures: kept.failures,
+             queue_seq: s.next_seq + rank
+         }}
+      end)
+
+    %{s | slots: slots, next_seq: s.next_seq + length(dests)}
   end
 
   # Drops cooldowns that had run out by the last send (no `now` here; the
@@ -506,6 +536,8 @@ defmodule UniversalProxy.LedStream.Scheduler do
       sent_at: nil,
       mode_at: nil,
       due_since: nil,
+      requeued_at: nil,
+      queue_seq: rank,
       failures: 0,
       excluded?: false
     }

@@ -48,6 +48,16 @@ defmodule UniversalProxy.LedStream.E131.SequenceTest do
     assert {:ok, _} = Sequence.check(t, @key, 10)
   end
 
+  test "drop/2 forgets every matching key" do
+    {:ok, t} = Sequence.check(Sequence.new(), {:ip, 1}, 10)
+    {:ok, t} = Sequence.check(t, {:ip, 2}, 10)
+    {:ok, t} = Sequence.check(t, {:other, 1}, 10)
+    t = Sequence.drop(t, &match?({:ip, _}, &1))
+    assert Sequence.size(t) == 1
+    assert {:ok, _} = Sequence.check(t, {:ip, 1}, 10)
+    assert {:out_of_order, _} = Sequence.check(t, {:other, 1}, 10)
+  end
+
   test "bounded: evicts the least recently accepted source" do
     t =
       Enum.reduce(1..3, Sequence.new(3), fn i, t ->
