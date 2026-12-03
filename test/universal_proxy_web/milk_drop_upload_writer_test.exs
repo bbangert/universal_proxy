@@ -49,7 +49,14 @@ defmodule UniversalProxyWeb.MilkDropUploadWriterTest do
     state
   end
 
-  defp files(ctx), do: ctx.dir |> File.ls!() |> Enum.reject(&String.starts_with?(&1, "."))
+  # A restarted library recreates incoming/, so a missing dir holds no files.
+  defp files(ctx) do
+    case File.ls(ctx.dir) do
+      {:ok, names} -> Enum.reject(names, &String.starts_with?(&1, "."))
+      {:error, :enoent} -> []
+      {:error, reason} -> raise File.Error, reason: reason, action: "list", path: ctx.dir
+    end
+  end
 
   test "writes the reserved, server-named 0644 file directly inside incoming/", ctx do
     state = init!(ctx, 6)
