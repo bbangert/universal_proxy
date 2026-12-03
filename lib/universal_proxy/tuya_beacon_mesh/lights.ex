@@ -164,7 +164,8 @@ defmodule UniversalProxy.TuyaBeaconMesh.Lights do
   queue, a newer one replaces it (its number is skipped, harmlessly), and
   stream frames never fill the queue light commands need. `notify:` is
   passed to `Radio.send_frame/3`, so the caller learns when its frame
-  aired or was dropped without polling. `stream_request/4` and
+  aired or was dropped without polling; that message can arrive before
+  the reply to the send does (see `stream/4`). `stream_request/4` and
   `stream_response/2` are the same send without waiting for Lights, for
   a process that paces a stream from its own loop.
 
@@ -506,11 +507,15 @@ defmodule UniversalProxy.TuyaBeaconMesh.Lights do
   otherwise the errors of `set/3` (`t:stream_error/0`). A frame the Radio
   provably never put on air gives its number back, as for every command.
 
-  With `notify:`, a `{:radio_tx, ref, _}` message follows an `{:ok, sn}`
-  reply (see "TX notifications" in `Radio`). After `{:error, :timeout}`,
-  `{:error, :radio_exited}` or a `:mesh_down` from Lights going down, the
-  frame may have been accepted all the same and its message may still
-  arrive: match on `ref` and ignore one for a send already written off.
+  With `notify:`, a frame answered `{:ok, sn}` gets one `{:radio_tx,
+  ref, _}` message (see "TX notifications" in `Radio`). The Radio sends
+  it straight to `pid` while the reply comes from Lights, so it can
+  arrive **before or after** the reply: make the reference and record
+  the frame as in flight before sending, and keep a message that comes
+  first. After `{:error, :timeout}`, `{:error, :radio_exited}` or a
+  `:mesh_down` from Lights going down, the frame may have been accepted
+  all the same and its message may still arrive: match on `ref` and
+  ignore one for a send already written off.
 
   This call waits for Lights (which can be busy for seconds: a persist,
   a stalled Radio). A process that must not block sends with
@@ -537,6 +542,12 @@ defmodule UniversalProxy.TuyaBeaconMesh.Lights do
   `{:error, :mesh_down}` from `stream_response/2`. The request is sent
   whatever the caller does next, so a caller that stops waiting must
   still expect the frame (and its `notify:` message).
+
+  The `notify:` message and the reply reach the caller from different
+  processes, in either order: the frame's `{:radio_tx, ref, _}` can be
+  in the mailbox before the `{:reply, {:ok, sn}}` is. Record the frame
+  as in flight (by `ref`) before calling this, not when the reply
+  arrives, and keep a notification that comes first.
   """
   @spec stream_request(stream_dest(), keyword() | map() | [Dp.dp()], integer(), keyword()) ::
           {:ok, :gen_server.request_id()} | {:error, :bad_opts}

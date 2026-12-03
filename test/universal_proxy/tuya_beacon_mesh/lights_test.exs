@@ -1040,6 +1040,34 @@ defmodule UniversalProxy.TuyaBeaconMesh.LightsTest do
       refute_received {:radio_tx, _, _}
     end
 
+    test "a consumer that records its frame before sending takes the reply and the notification in either order" do
+      # The notification comes from the Radio and the reply from Lights:
+      # nothing orders them, so nothing here depends on which is first.
+      ref = make_ref()
+      in_flight = %{ref: ref, reply: nil, outcome: nil}
+      assert {:ok, request} = Lights.stream_request(:broadcast, @music, 20, notify: {self(), ref})
+
+      settle = fn settle, flight ->
+        if flight.reply && flight.outcome do
+          flight
+        else
+          receive do
+            {:radio_tx, ^ref, outcome} ->
+              settle.(settle, %{flight | outcome: outcome})
+
+            message ->
+              assert {:reply, reply} = Lights.stream_response(message, request)
+              settle.(settle, %{flight | reply: reply})
+          after
+            1_000 -> flunk("frame not settled: #{inspect(flight)}")
+          end
+        end
+      end
+
+      assert %{reply: {:ok, 100}, outcome: :aired} = settle.(settle, in_flight)
+      refute_received {:radio_tx, _, _}
+    end
+
     @tag :capture_log
     test "stream_response/2 maps a missing Lights or Radio to :mesh_down" do
       assert {:ok, request} = Lights.stream_request(:broadcast, @music, 100, server: :no_lights)

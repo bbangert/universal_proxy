@@ -20,9 +20,12 @@ defmodule UniversalProxy.TuyaBeaconMesh.FakeBluez do
   `succeed/1`: `:mgmt` (`read_advertising_features`), `:bluez_radio`
   (`subscribe`), `:acquire`, `:connect`, `{:dbus, member}`, `:receiver`
   (`start_link`), `:advertise`, `:stop_advertising`, `:receiver_stop`
-  (`:hang` makes the receiver ignore a stop), and `:listening` (the
+  (`:hang` makes the receiver ignore a stop), `:listening` (the
   receiver stays alive but `listening?/1` is false, as while the real one
-  retries a lost HCI socket).
+  retries a lost HCI socket), and `:lease_cleanup` (a lease's end leaves
+  its instances up, as while the real `Mgmt`'s removal is still queued or
+  after the kernel refused it; `Mgmt.stop_advertising/3` with the ended
+  lease then removes one, as the real one does).
 
   `Adapter1.Discovering` (read with `Properties.Get`) follows the
   `StartDiscovery` / `StopDiscovery` calls; `stop_discovering/0` turns it
@@ -114,7 +117,10 @@ defmodule UniversalProxy.TuyaBeaconMesh.FakeBluez do
     end
   end
 
-  @doc "Makes `step` return `{:error, reason}` until `succeed/1`."
+  @doc """
+  Makes `step` return `{:error, reason}` until `succeed/1`, or just once
+  for `{:once, reason}`.
+  """
   def fail(step, reason), do: Agent.update(@agent, &put_in(&1.failures[step], reason))
 
   def succeed(step), do: Agent.update(@agent, &%{&1 | failures: Map.delete(&1.failures, step)})
@@ -122,7 +128,13 @@ defmodule UniversalProxy.TuyaBeaconMesh.FakeBluez do
   @doc false
   def failure(step) do
     ensure_started()
-    Agent.get(@agent, &Map.get(&1.failures, step))
+
+    Agent.get_and_update(@agent, fn s ->
+      case Map.get(s.failures, step) do
+        {:once, reason} -> {reason, %{s | failures: Map.delete(s.failures, step)}}
+        reason -> {reason, s}
+      end
+    end)
   end
 
   @doc "Ends the current lease the way `Bluez.Radio` does: notify subscribers."
@@ -138,7 +150,8 @@ defmodule UniversalProxy.TuyaBeaconMesh.FakeBluez do
     {ended?, subs} =
       Agent.get_and_update(@agent, fn
         %{lease: %Lease{ref: ^ref}} = s ->
-          {{true, s.radio_subs}, %{s | lease: nil, instances: %{}}}
+          instances = if s.failures[:lease_cleanup], do: s.instances, else: %{}
+          {{true, s.radio_subs}, %{s | lease: nil, instances: instances}}
 
         s ->
           {{false, []}, s}

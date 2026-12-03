@@ -120,6 +120,11 @@ defmodule UniversalProxy.TuyaBeaconMesh.RadioTest do
     watch_notifications(test)
   end
 
+  # The fake transport's advert removals and lease releases, in order.
+  defp tx_calls(calls) do
+    Enum.filter(calls, &(match?({:stop, _}, &1) or match?({:release, _}, &1)))
+  end
+
   # Nothing more reached the watcher: it has handled everything sent to
   # it before this call (call it once the Radio has answered a call, so
   # whatever the Radio sent is ahead of the sync).
@@ -587,22 +592,85 @@ defmodule UniversalProxy.TuyaBeaconMesh.RadioTest do
     end
 
     @tag :capture_log
-    test "a failed stop holds :aired until the transport is torn down, sent once" do
+    test "a failed stop holds :aired until the removal is confirmed after the release, sent once" do
       {ref, watcher} = calls_at_notify()
       :ok = Radio.send_frame(device_frame(1), 60_000, notify: {watcher, ref})
       {:ok, %{tx: %{instance: instance}}} = Radio.status()
+
+      # The stop fails once, and the lease's end leaves the instance to a
+      # removal still queued in Mgmt: only the teardown's own stop, after
+      # the release, confirms it gone.
+      FakeBluez.fail(:lease_cleanup, :pending)
+      FakeBluez.fail(:stop_advertising, {:once, :busy})
+
+      :ok = Radio.stop_tx()
+      assert_receive {:notified, {:radio_tx, ^ref, :aired}, calls}
+
+      assert [{:stop, ^instance}, {:release, _}, {:stop, ^instance}] =
+               Enum.take(tx_calls(calls), -3)
+
+      assert FakeBluez.instances() == %{}
+
+      wait_until(&ready?/0)
+      refute_notified(watcher)
+    end
+
+    @tag :capture_log
+    test "a removal that keeps failing holds :aired, and readiness, until it goes through" do
+      {ref, watcher} = calls_at_notify()
+      :ok = Radio.send_frame(device_frame(1), 60_000, notify: {watcher, ref})
+      {:ok, %{tx: %{instance: instance}}} = Radio.status()
+      FakeBluez.fail(:lease_cleanup, :pending)
       FakeBluez.fail(:stop_advertising, :busy)
 
       :ok = Radio.stop_tx()
-      assert {:ok, %{last_error: {:stop_advertising, :busy}}} = Radio.status()
-      assert_receive {:notified, {:radio_tx, ^ref, :aired}, calls}
-      # The stop failed first; only the teardown's lease release took the
-      # advert down.
-      assert {:stop, instance} in calls
-      assert Enum.any?(calls, &match?({:release, _}, &1))
+
+      # Still up after the teardown and after setup attempts (each retries
+      # the removal, and power-cycles the adapter): not ready, no message.
+      wait_until(fn ->
+        match?({:ok, %{ready: false, last_error: {:advert_stuck, [^instance]}}}, Radio.status())
+      end)
+
+      wait_until(fn -> Enum.any?(power_sets(FakeBluez.calls()), &match?({_path, false}, &1)) end)
+      assert %{^instance => _} = FakeBluez.instances()
+      assert {:error, :not_ready} = Radio.send_frame(device_frame(2), 10)
+      refute_notified(watcher)
 
       FakeBluez.succeed(:stop_advertising)
       wait_until(&ready?/0)
+      assert_receive {:notified, {:radio_tx, ^ref, :aired}, _calls}
+      assert FakeBluez.instances() == %{}
+
+      {:ok, _} = Radio.status()
+      refute_notified(watcher)
+    end
+
+    @tag :capture_log
+    test "a lease that ended under the advert: :aired once Mgmt confirms the removal" do
+      {ref, watcher} = calls_at_notify()
+      :ok = Radio.send_frame(device_frame(1), 60_000, notify: {watcher, ref})
+      {:ok, %{tx: %{instance: instance}}} = Radio.status()
+      FakeBluez.fail(:lease_cleanup, :pending)
+
+      :ok = FakeBluez.end_lease()
+      assert_receive {:notified, {:radio_tx, ^ref, :aired}, calls}
+      assert {:stop, instance} in calls
+      assert FakeBluez.instances() == %{}
+
+      wait_until(&ready?/0)
+      refute_notified(watcher)
+    end
+
+    @tag :capture_log
+    test "a removal still failing when the radio stops: :aired all the same, once" do
+      {ref, watcher} = calls_at_notify()
+      :ok = Radio.send_frame(device_frame(1), 60_000, notify: {watcher, ref})
+      FakeBluez.fail(:lease_cleanup, :pending)
+      FakeBluez.fail(:stop_advertising, :busy)
+
+      stop_supervised!({Radio, 0})
+      assert_receive {:notified, {:radio_tx, ^ref, :aired}, calls}
+      assert [{:stop, _}, {:release, _}, {:stop, _}] = Enum.take(tx_calls(calls), -3)
       refute_notified(watcher)
     end
 
