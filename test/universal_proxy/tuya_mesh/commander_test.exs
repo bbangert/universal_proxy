@@ -5,7 +5,7 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
 
   alias Espex.Proto.LightCommandRequest, as: Req
   alias Espex.Proto.LightStateResponse
-  alias UniversalProxy.TuyaMesh.{Commander, Commands}
+  alias UniversalProxy.TuyaMesh.{Commander, Commands, LedOverride}
 
   @settings %{min_mireds: 154, max_mireds: 370, invert: false}
   @a "DC23530FB34A"
@@ -1851,7 +1851,7 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
       {pid, _agent} = start(script: %{refuse_until: now() + 60_000})
       Commander.restore(%{@a => @state_a}, {self(), :restored}, pid)
       Commander.cancel_restore({self(), :restored}, pid)
-      assert idle(pid).restores == %{}
+      assert LedOverride.restore_askers(idle(pid).led) == []
       refute_received {:restored, _}
     end
 
@@ -1862,8 +1862,8 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
       assert %{restore_monitors: %{^owner => _}} = :sys.get_state(pid)
 
       Process.exit(owner, :kill)
-      assert %{restores: restores, restore_monitors: monitors} = idle(pid)
-      assert restores == %{}
+      assert %{led: led, restore_monitors: monitors} = idle(pid)
+      assert LedOverride.restore_askers(led) == []
       assert monitors == %{}
     end
 
@@ -1887,7 +1887,7 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
                {@a, [brightness: 1000]}
              ]
 
-      refute MapSet.member?(:sys.get_state(pid).led_held, @a)
+      refute LedOverride.owner_holds?(:sys.get_state(pid).led, @a)
     end
 
     test "a group member's command releases only that bulb; the group's rest is the Hub's" do
@@ -1900,16 +1900,31 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
       idle(pid)
 
       assert sets() == [{@a, [mode: :white, on: false]}]
-      assert :sys.get_state(pid).led_held == MapSet.new([@b, @c])
+      led = :sys.get_state(pid).led
+      assert Enum.filter([@a, @b, @c], &LedOverride.owner_holds?(led, &1)) == [@b, @c]
     end
 
-    test "a group command with a held member releases its members and sets the mode" do
+    test "a group command with a held member releases it; every member gets its full state" do
       {pid, _agent} = start(release: releasing(%{@a => @state_a}))
       hold(pid, [@a])
 
       Commander.command(cmd({:group, 1}, on()), pid)
-      assert_receive {:release, [@a, @b, @c], _}, 2_000
-      assert_receive {:lights, {:group_set, 1, [on: true, mode: :white], [ack: true]}}, 2_000
+      assert_receive {:release, [@a], _}, 2_000
+      idle(pid)
+
+      # Member by member (the group's own frame would reach a bulb still
+      # in music mode as a delta): A over its snapshot, B and C over what
+      # is known of them.
+      assert Enum.sort(sets()) ==
+               Enum.sort([
+                 {@a, [on: true, mode: :white, temp: 200]},
+                 {@a, [brightness: 500]},
+                 {@b, [on: true, mode: :white]},
+                 {@c, [on: true, mode: :white]}
+               ])
+
+      refute_received {:lights, {:group_set, _, _, _}}
+      assert LedOverride.idle?(:sys.get_state(pid).led)
     end
 
     test "a command for a bulb the stream doesn't hold never calls it" do
@@ -1962,7 +1977,9 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
       idle(pid)
       first = sets()
       assert first != []
-      assert %{unreleased: %{@a => _}} = :sys.get_state(pid)
+      led = :sys.get_state(pid).led
+      refute LedOverride.owner_holds?(led, @a)
+      assert LedOverride.obligation?(led, @a)
 
       # Music frames may have landed after it: the bulb gets what HA was
       # last told again, in full, out of music mode.
@@ -1970,31 +1987,36 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
       idle(pid)
       again = sets()
       assert {@a, [on: true, mode: :white, temp: _]} = hd(again)
-      assert %{unreleased: unreleased, late: late} = :sys.get_state(pid)
-      assert unreleased == %{} and late == %{}
+      assert LedOverride.idle?(idle(pid).led)
     end
 
-    test "an unanswered bulb held again gets the release again, at most once per timeout" do
+    test "an unanswered bulb is asked again, backing off, until the Hub stops holding it" do
       test = self()
       release = fn macs, reply_to -> send(test, {:release, macs, reply_to}) end
       {pid, _agent} = start(release: release, release_timeout_ms: 50)
       hold(pid, [@a], [@a])
       Commander.command(cmd({:bulb, @a}, on()), pid)
       assert_receive {:release, [@a], _}, 2_000
-      Process.sleep(80)
-      idle(pid)
+      asked = now()
 
-      # A Hub (restarted, recovering its snapshot) reports A held again.
-      Process.sleep(60)
-      assert %{led_held: held} = hold(pid, [@a])
-      refute MapSet.member?(held, @a)
+      # Asked again after the wait and one more timeout, then twice as
+      # long after each.
       assert_receive {:release, [@a], _}, 2_000
-      hold(pid, [@a])
-      refute_received {:release, _, _}
+      again = now()
+      assert again - asked >= 90
+      assert_receive {:release, [@a], _}, 2_000
+      third = now()
+      assert third - again >= 90
+      assert_receive {:release, [@a], _}, 2_000
+      assert now() - third >= 190
+      refute LedOverride.owner_holds?(hold(pid, [@a]).led, @a)
 
-      # Once the stream no longer holds it, nothing more is needed.
-      assert %{unreleased: unreleased, late: late} = hold(pid, [])
-      assert unreleased == %{} and late == %{}
+      # Once the stream no longer holds it, its state goes out again and
+      # nothing more is needed.
+      sets()
+      hold(pid, [])
+      assert LedOverride.idle?(idle(pid).led)
+      assert [{@a, [on: true, mode: :white]}] = sets()
     end
 
     test "a restore skips a bulb an HA command is taking back" do
@@ -2058,7 +2080,7 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
       GenServer.stop(pid)
 
       {pid2, _agent} = start(release: releasing(%{@a => @state_a}))
-      assert MapSet.size(:sys.get_state(pid2).led_held) == 0
+      assert LedOverride.idle?(:sys.get_state(pid2).led)
 
       # The Hub re-pushes its overlay every few seconds; once it has,
       # commands for the bulb release it again.
@@ -2089,23 +2111,28 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
       :sys.get_state(pid)
     end
 
-    test "the Hub going away: nothing stays held or Streaming, commands go out at once" do
+    test "the Hub going away: its bulbs get their pre-stream state; commands go out at once" do
       {pid, _agent} =
         start(release: releasing(%{}, false), release_timeout_ms: 60_000, push_debounce_ms: 1)
 
+      Commander.command(cmd({:bulb, @a}, warm_full_on()), pid)
+      idle(pid)
+      sets()
       hub = hub_process()
       hold_for(pid, hub, [@a], [@a])
       kill_hub(pid, hub)
 
+      # Nobody else will bring it out of music mode.
       state = idle(pid)
-      assert MapSet.size(state.led_held) == 0
-      assert MapSet.size(state.led_streaming) == 0
+      refute LedOverride.owner_holds?(state.led, @a)
+      refute LedOverride.streaming?(state.led, @a)
+      assert sets() == [{@a, [on: true, mode: :white, temp: 0]}, {@a, [brightness: 1000]}]
 
-      Commander.command(cmd({:bulb, @a}, on()), pid)
+      Commander.command(cmd({:bulb, @a}, %Req{has_state: true, state: false}), pid)
       idle(pid)
       refute_received {:release, _, _}
-      # Out of music mode, in full.
-      assert [{@a, [on: true, mode: _] ++ _} | _] = sets()
+      # Restored, it owes nothing: an ordinary command.
+      assert sets() == [{@a, [on: false]}]
     end
 
     test "after the Hub went away, its bulbs commanded meanwhile are released from the next" do
@@ -2155,7 +2182,8 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
       idle(pid)
       assert sets() == []
 
-      # A new stream of the bulb starts over.
+      # A new stream of the bulb (its snapshot taken) starts over.
+      assert {:ok, _} = Commander.led_snapshot([@a], pid)
       hold(pid, [@a], [@a])
       hold(pid, [@a], [])
       Commander.restore(%{@a => @state_a}, {self(), :restored}, pid)
@@ -2181,34 +2209,27 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
       assert_receive {:lights, {:set, @a, [mode: :white, on: false], _}}, 2_000
       assert_receive {:lights, {:set, @a, [mode: :white, on: false], _}}, 2_000
       Process.sleep(50)
-      assert idle(pid).owed == %{}
+      assert LedOverride.idle?(idle(pid).led)
       refute_received {:lights, {:set, @a, _, _}}
     end
 
-    test "a let-go group member whose diverted direct send failed is still owed and retried" do
+    test "a let-go group member whose send failed is still owed and retried" do
       {pid, _agent} =
         start(
           release: releasing(%{@a => @state_a, @b => @state_b, @c => @state_a}),
           owed_retry_ms: 20,
-          retry_ms: 100,
-          script: %{group_set: [{:error, :busy}], set: %{@a => [{:error, :not_ready}]}}
+          script: %{set: %{@a => [{:error, :not_ready}]}}
         )
 
       hold(pid, [@a, @b, @c], [@a, @b, @c])
       Commander.command(cmd({:group, 1}, on()), pid)
-      assert_receive {:release, _, _}, 2_000
-      assert_receive {:lights, {:group_set, 1, _, _}}, 2_000
+      assert_receive {:release, [@a, @b, @c], _}, 2_000
 
-      # B's newer command diverts the group's frames to A and C directly;
-      # A's fails.
-      Commander.command(cmd({:bulb, @b}, %Req{has_state: true, state: false}), pid)
-      assert_receive {:lights, {:set, @a, _, _}}, 2_000
-
-      # A is sent its state again, then owes nothing.
-      assert_receive {:lights, {:set, @a, _, _}}, 2_000
-      idle(pid)
+      # A's first frame fails: it is sent its state again, then owes nothing.
+      assert_receive {:lights, {:set, @a, [on: true, mode: :white, temp: 200], _}}, 2_000
+      assert_receive {:lights, {:set, @a, [on: true, mode: :white, temp: 200], _}}, 2_000
       Process.sleep(50)
-      assert idle(pid).owed == %{}
+      assert LedOverride.idle?(idle(pid).led)
     end
 
     test "statuses of a bulb being released, or just released, don't touch its view" do
