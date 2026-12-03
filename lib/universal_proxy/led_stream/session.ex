@@ -292,10 +292,12 @@ defmodule UniversalProxy.LedStream.Session do
       other bulb those dests reach that no remaining dest covers (the
       rest of a released group: send it its snapshot state as is). They
       leave the snapshot, which is persisted again.
-    * `:restoring`: the commanded bulbs leave the snapshot; reply with
-      them. A restore already issued still carries their old state, so
-      it is cancelled and issued again without them (or, with no bulbs
-      left, the session ends).
+    * `:restoring`: as when streaming (the reply holds the commanded
+      bulbs and the rest of each released group), since a frame may
+      still resume the stream before the restore. A restore already
+      issued still carries their old state, so it is cancelled and
+      issued again without them (or, with no bulbs left, the session
+      ends).
     * `:entering`: nothing was sent yet, so the reply is empty; the
       release still applies once streaming starts.
     * `:idle`: nothing to do.
@@ -332,15 +334,14 @@ defmodule UniversalProxy.LedStream.Session do
   end
 
   def release(%__MODULE__{phase: :restoring, snapshot: snapshot} = s, macs, now) do
-    states = Map.take(snapshot.bulbs, macs)
+    case apply_release(snapshot, MapSet.new(macs)) do
+      {states, ^snapshot, _dests} ->
+        {states, s, []}
 
-    if states == %{} do
-      {%{}, s, []}
-    else
-      snapshot = %{snapshot | bulbs: Map.drop(snapshot.bulbs, macs)}
-      cancel = if s.restore.issued?, do: [{:cancel_restore, s.restore.id}], else: []
-      {states, s, effects} = restoring_release(s, snapshot, states, now)
-      {states, s, cancel ++ effects}
+      {states, snapshot, _dests} ->
+        cancel = if s.restore.issued?, do: [{:cancel_restore, s.restore.id}], else: []
+        {states, s, effects} = restoring_release(s, snapshot, states, now)
+        {states, s, cancel ++ effects}
     end
   end
 
@@ -374,6 +375,11 @@ defmodule UniversalProxy.LedStream.Session do
   end
 
   defp idle(s, _event, _now), do: {s, []}
+
+  # A frame while the mesh is down still counts as stream activity, but
+  # is dropped like any other mesh-down frame.
+  defp entering(%{mesh_up?: false} = s, {:frame, _mapped}, now),
+    do: {%{s | last_frame_at: now}, []}
 
   defp entering(s, {:frame, mapped}, now) do
     entry = %{s.entry | pending: Map.merge(s.entry.pending, Map.new(mapped))}
@@ -445,6 +451,12 @@ defmodule UniversalProxy.LedStream.Session do
   # -- transitions ------------------------------------------------------
 
   defp mesh(%{phase: :streaming} = s, :down, _now), do: {s, [:stop_sending]}
+
+  # As :stop_sending forgets queued colours, so does entry: only frames
+  # from after the mesh came back are sent.
+  defp mesh(%{phase: :entering, entry: entry} = s, :down, _now),
+    do: {%{s | entry: %{entry | pending: %{}}}, []}
+
   defp mesh(%{phase: :streaming} = s, :up, _now), do: {s, [{:start_sending, s.active}]}
   defp mesh(%{phase: :restoring} = s, :up, now), do: maybe_issue(s, now, [])
   defp mesh(s, _change, _now), do: {s, []}

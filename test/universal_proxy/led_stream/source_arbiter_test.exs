@@ -211,6 +211,38 @@ defmodule UniversalProxy.LedStream.SourceArbiterTest do
     end
   end
 
+  describe "silence boundary" do
+    test "a terminate after takeover_ms of silence uses the running stream's universes" do
+      {:took_over, a} = e131(arb(takeover_ms: 2_000), @ip_b, [universe: 1], 0)
+      {:accept, a} = e131(a, @ip_b, [universe: 2], 1)
+
+      assert {{:reject, :partial_terminate}, a} =
+               e131(a, @ip_b, [universe: 1, seq: 1, terminated?: true], 2_001)
+
+      assert SourceArbiter.active(a) == {@ip_b, :e131}
+      assert {:terminated, _} = e131(a, @ip_b, [universe: 2, seq: 1, terminated?: true], 2_002)
+    end
+
+    test "exactly at takeover_ms: a terminate still ends only its universe" do
+      {:took_over, a} = e131(arb(takeover_ms: 2_000), @ip_b, [universe: 1], 0)
+      {:accept, a} = e131(a, @ip_b, [universe: 2], 0)
+
+      assert {{:reject, :partial_terminate}, _} =
+               e131(a, @ip_b, [universe: 1, seq: 1, terminated?: true], 2_000)
+    end
+
+    test "a DDP source resuming after silence just continues" do
+      {:took_over, a} = SourceArbiter.admit_ddp(arb(takeover_ms: 1_000), @ip_a, 0)
+      assert {:accept, _} = SourceArbiter.admit_ddp(a, @ip_a, 5_000)
+    end
+
+    test "takeover by another source is at takeover_ms exactly, not before" do
+      {:took_over, a} = e131(arb(takeover_ms: 1_000), @ip_a, [cid: @cid_a], 0)
+      assert {{:reject, :not_active}, a} = e131(a, @ip_b, [priority: 0], 999)
+      assert {:took_over, _} = e131(a, @ip_b, [priority: 0, seq: 1], 1_000)
+    end
+  end
+
   describe "sequence check" do
     test "a released source that restarts its numbering is admitted at once" do
       {:took_over, a} = e131(arb(), @ip_b, [seq: 10], 0)

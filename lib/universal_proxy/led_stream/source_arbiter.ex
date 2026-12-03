@@ -15,8 +15,9 @@ defmodule UniversalProxy.LedStream.SourceArbiter do
        * with no active source, the sender becomes the active one;
        * the active source's packets are accepted (and keep it alive);
        * another source takes over when the active one has been silent
-         for `takeover_ms` (default 2 000); so does the silent source
-         itself when it resumes (`:took_over`: a new stream);
+         for `takeover_ms` (default 2 000); so does a silent E1.31
+         source itself when it resumes with data (`:took_over`: a new
+         stream; its terminate packets and DDP just continue);
        * an E1.31 source with a higher priority (0..200)
          takes over from another E1.31 source only after
          `takeover_packets` (default 5) consecutive higher-priority
@@ -188,14 +189,22 @@ defmodule UniversalProxy.LedStream.SourceArbiter do
   defp arbitrate(arb, source, cid, priority, packet, now) do
     active = arb.active
 
+    silent? = now - active.last_at >= arb.takeover_ms
+    own? = active?(arb, source, cid)
+
     cond do
-      # After takeover_ms of silence any source, the old one included,
-      # starts a new stream (fresh sequence state, buffer reset).
-      now - active.last_at >= arb.takeover_ms ->
+      # The silent E1.31 source resuming with data starts a new stream
+      # (fresh sequence state, buffer reset). Its terminate packets, and
+      # DDP (no sequence numbers), carry on with the running stream.
+      own? and silent? and new_stream?(packet) ->
         take(arb, source, cid, priority, now)
 
-      active?(arb, source, cid) ->
+      own? ->
         {:accept, %{arb | active: %{active | priority: priority, last_at: now}}}
+
+      # Terminated packets from other sources never get here (admit_e131/4).
+      silent? ->
+        take(arb, source, cid, priority, now)
 
       challenges?(arb, source, priority) ->
         challenge(arb, source, cid, priority, packet, now)
@@ -204,6 +213,9 @@ defmodule UniversalProxy.LedStream.SourceArbiter do
         {{:reject, :not_active}, %{arb | challenger: drop_streak(arb.challenger, source, cid)}}
     end
   end
+
+  defp new_stream?(%{terminated?: false}), do: true
+  defp new_stream?(_packet), do: false
 
   # The challenger's own non-qualifying packet breaks its streak.
   defp drop_streak(%{source: source, cid: cid}, source, cid), do: nil

@@ -137,6 +137,29 @@ defmodule UniversalProxy.LedStream.SessionTest do
       assert {_, []} = Session.handle(s2, {:persisted, 2}, 2_600)
     end
 
+    test "frames received while the mesh is down during entry are dropped, not replayed" do
+      # Copilot's case: red, mesh down, blue, mesh up, snapshot + persist.
+      {s, _} =
+        run(new(), [{:frame, [{@g, @red}]}, :mesh_down, {:frame, [{@g, @blue}]}, :mesh_up])
+
+      {s, _} = run(s, [{:snapshot_taken, 1, @snap}])
+      assert {_, effects} = Session.handle(s, {:persisted, 2}, 0)
+      refute Enum.any?(effects, &match?({:put, _}, &1))
+    end
+
+    test "only frames from after the mesh came back are sent; mesh-down frames keep entry alive" do
+      {s, _} = run(new(), [{:frame, [{@g, @red}]}, :mesh_down])
+      {s, []} = Session.handle(s, {:frame, [{@g, @blue}]}, 2_000)
+      assert {s, []} = Session.handle(s, :tick, 3_000)
+      assert Session.phase(s) == :entering
+      {s, _} = Session.handle(s, :mesh_up, 3_100)
+      {s, []} = Session.handle(s, {:frame, [{@n4, @blue}]}, 3_200)
+      {s, _} = run(s, [{:snapshot_taken, 1, @snap}], 3_300)
+
+      assert {_, [{:start_sending, _}, {:put, [{@n4, @blue}]}]} =
+               Session.handle(s, {:persisted, 2}, 3_400)
+    end
+
     test "entry with the mesh gone down meanwhile streams without sending" do
       {s, effects} =
         run(new(), [
@@ -376,10 +399,12 @@ defmodule UniversalProxy.LedStream.SessionTest do
       assert Session.phase(s2) == :idle
     end
 
-    test "during an issued restore: cancel, persist, re-issue without the bulb" do
+    test "during an issued restore: cancel, persist, re-issue without the released group" do
       s = restoring()
-      assert {%{"m1" => :s1}, s, effects} = Session.release(s, ["m1"], 1_100)
-      snap = %{@snap | bulbs: Map.delete(@snap.bulbs, "m1")}
+      assert {states, s, effects} = Session.release(s, ["m1"], 1_100)
+      # m1's group goes with it, as when streaming: m2/m3 are handed back too.
+      assert states == %{"m1" => :s1, "m2" => :s2, "m3" => :s3}
+      snap = %{@snap | bulbs: %{"m4" => :s4}}
       assert effects == [{:cancel_restore, 3}, {:persist, 4, snap}, {:restore, 5, snap}]
       assert {%{}, ^s, []} = Session.release(s, ["m1"], 1_100)
       assert {_, [:clear_snapshot]} = Session.handle(s, {:restore_confirmed, 5}, 1_200)
@@ -387,10 +412,22 @@ defmodule UniversalProxy.LedStream.SessionTest do
 
     test "during a pending restore: persist only" do
       {s, _} = Session.handle(streaming(), :terminated, 0)
-      assert {%{"m1" => :s1}, s, [{:persist, 3, snap}]} = Session.release(s, ["m1"], 10)
-      assert snap.bulbs == Map.delete(@snap.bulbs, "m1")
+      assert {states, s, [{:persist, 3, snap}]} = Session.release(s, ["m1"], 10)
+      assert states == %{"m1" => :s1, "m2" => :s2, "m3" => :s3}
+      assert snap.bulbs == %{"m4" => :s4}
       # The pending restore takes its id when issued, after the persist's.
       assert {_, [{:restore, 4, ^snap}]} = Session.handle(s, :tick, 1_000)
+    end
+
+    test "a frame resuming the grace after a release leaves no group member stranded" do
+      {s, _} = Session.handle(streaming(), :terminated, 0)
+      {states, s, _} = Session.release(s, ["m1"], 10)
+      assert Map.keys(states) == ["m1", "m2", "m3"]
+
+      assert {s, [{:start_sending, [@n4]}, {:put, [{@n4, @red}]}]} =
+               Session.handle(s, {:frame, [{@g, @red}, {@n4, @red}]}, 500)
+
+      assert Session.snapshot(s).bulbs == %{"m4" => :s4}
     end
 
     test "releasing every bulb during restore ends the session" do
@@ -618,16 +655,59 @@ defmodule UniversalProxy.LedStream.SessionTest do
 
   defp prop_step(m, {:release, macs}) do
     before = Session.active_dests(m.s)
-    {_states, s2, effects} = Session.release(m.s, macs, m.now)
+    {states, s2, effects} = Session.release(m.s, macs, m.now)
 
     for {:exclude, ds} <- effects, do: assert(Enum.all?(ds, &(&1 in before)))
+    check_bulbs(m.s, s2, {:release, states})
     check_effects(m, s2, effects, true)
   end
 
   defp prop_step(m, event) do
     {s2, effects} = Session.handle(m.s, event, m.now)
     m = %{m | up?: mesh_flag(event, m.up?)}
+    check_bulbs(m.s, s2, event)
     check_effects(m, s2, effects, false)
+  end
+
+  # Once streaming has begun, every snapshot bulb is at all times covered
+  # by an active dest (streaming), by the restore (restoring), or was
+  # handed back by release/3; none falls out of all three.
+  defp check_bulbs(s1, s2, event) do
+    if Session.phase(s2) == :streaming do
+      snap = Session.snapshot(s2)
+
+      covered =
+        for d <- Session.active_dests(s2),
+            mac <- Map.get(snap.dests, d, []),
+            into: MapSet.new(),
+            do: mac
+
+      for mac <- Map.keys(snap.bulbs),
+          do: assert(MapSet.member?(covered, mac), "#{mac} neither streamed nor restored")
+    end
+
+    if Session.phase(s1) in [:streaming, :restoring] do
+      before = Map.keys(Session.snapshot(s1).bulbs)
+
+      after_ =
+        case Session.snapshot(s2) do
+          nil -> []
+          snap -> Map.keys(snap.bulbs)
+        end
+
+      gone = before -- after_
+
+      case event do
+        {:release, states} ->
+          assert gone -- Map.keys(states) == [], "#{inspect(gone)} dropped, not handed back"
+
+        {:restore_confirmed, _} ->
+          :ok
+
+        _ ->
+          assert gone == [], "#{inspect(gone)} dropped on #{inspect(event)}"
+      end
+    end
   end
 
   defp mesh_flag(:mesh_up, _), do: true
