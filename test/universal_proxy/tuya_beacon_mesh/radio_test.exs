@@ -358,6 +358,25 @@ defmodule UniversalProxy.TuyaBeaconMesh.RadioTest do
       ref
     end
 
+    # A notify target that, on each message, forwards it with the fake
+    # transport's calls as they stood then: they show what the radio had
+    # done before notifying.
+    defp calls_at_notify do
+      test = self()
+
+      watcher =
+        spawn_link(fn ->
+          Stream.repeatedly(fn ->
+            receive do
+              msg -> send(test, {:notified, msg, FakeBluez.calls()})
+            end
+          end)
+          |> Stream.run()
+        end)
+
+      {make_ref(), watcher}
+    end
+
     test "a frame reports :aired once its time on air is up" do
       a = notify_send(1, 30)
       assert_receive {:radio_tx, ^a, :aired}, 1_000
@@ -439,6 +458,46 @@ defmodule UniversalProxy.TuyaBeaconMesh.RadioTest do
       stop_supervised!({Radio, 0})
       assert_received {:radio_tx, ^a, :aired}
       assert_received {:radio_tx, ^b, :dropped}
+    end
+
+    test ":aired comes after the transport took the advert off air" do
+      {ref, watcher} = calls_at_notify()
+      :ok = Radio.send_frame(device_frame(1), 60_000, notify: {watcher, ref})
+
+      :ok = Radio.stop_tx()
+      assert_receive {:notified, {:radio_tx, ^ref, :aired}, calls}
+      assert {:stop, 5} in calls
+      refute_receive {:notified, _, _}, 50
+    end
+
+    @tag :capture_log
+    test "a failed stop holds :aired until the transport is torn down, sent once" do
+      {ref, watcher} = calls_at_notify()
+      :ok = Radio.send_frame(device_frame(1), 60_000, notify: {watcher, ref})
+      FakeBluez.fail(:stop_advertising, :busy)
+
+      :ok = Radio.stop_tx()
+      assert_receive {:notified, {:radio_tx, ^ref, :aired}, calls}
+      # The stop failed first; only the teardown's lease release took the
+      # advert down.
+      assert {:stop, 5} in calls
+      assert Enum.any?(calls, &match?({:release, _}, &1))
+
+      FakeBluez.succeed(:stop_advertising)
+      wait_until(&ready?/0)
+      refute_receive {:notified, _, _}, 50
+    end
+
+    @tag :capture_log
+    test "a failed stop while the radio stops: :aired after the transport is released" do
+      {ref, watcher} = calls_at_notify()
+      :ok = Radio.send_frame(device_frame(1), 60_000, notify: {watcher, ref})
+      FakeBluez.fail(:stop_advertising, :busy)
+
+      stop_supervised!({Radio, 0})
+      assert_receive {:notified, {:radio_tx, ^ref, :aired}, calls}
+      assert Enum.any?(calls, &match?({:release, _}, &1))
+      refute_receive {:notified, _, _}, 50
     end
 
     test "a bad notify target is refused before anything is sent" do

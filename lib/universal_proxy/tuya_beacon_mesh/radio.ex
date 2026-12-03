@@ -133,7 +133,10 @@ defmodule UniversalProxy.TuyaBeaconMesh.Radio do
     * `:aired` — the frame went on air (the adapter accepted the
       advertise) and has since come off it, for whatever reason: its
       `duration_ms` ran out, `stop_tx/1` / `clear_tx/1`, the radio losing
-      readiness or stopping;
+      readiness or stopping. It is sent once the transport took the advert
+      down; when taking it down fails, the radio re-runs setup and the
+      message follows the transport's teardown (or `terminate`), which
+      releases the controller;
     * `:dropped` — it left the queue without ever going on air: replaced
       by a coalescing send or dropped by a `:control` one, emptied by
       `stop_tx/1` / `clear_tx/1`, or the radio losing readiness or
@@ -480,6 +483,10 @@ defmodule UniversalProxy.TuyaBeaconMesh.Radio do
           recent_tx: [],
           tx_queue: :queue.new(),
           tx_current: nil,
+          # Jobs taken off tx_current whose stop_transmit failed: still
+          # maybe on air until the transport is torn down (their :aired
+          # notification waits for that).
+          stopping: [],
           last_tx_sn: nil,
           wedge_failures: Keyword.get(opts, :wedge_failures, @wedge_failures),
           wedge_window_ms: Keyword.get(opts, :wedge_window_ms, @wedge_window_ms),
@@ -698,8 +705,10 @@ defmodule UniversalProxy.TuyaBeaconMesh.Radio do
   defp lost(%{ready: true} = state, reason, quiet),
     do: not_ready(%{teardown(state) | backoff_ms: state.retry_ms}, reason, quiet)
 
-  # Already retrying: the next attempt rebuilds whatever this was.
-  defp lost(state, _reason, _quiet), do: state
+  # Already retrying: the next attempt rebuilds whatever this was. The
+  # transport was torn down when readiness was lost, so nothing it had can
+  # still be on air.
+  defp lost(state, _reason, _quiet), do: flush_stopping(state)
 
   defp not_ready(state, reason, quiet \\ false) do
     if reason != state.last_error and not quiet do
@@ -746,7 +755,16 @@ defmodule UniversalProxy.TuyaBeaconMesh.Radio do
     state = cancel_health(state)
     {_result, state} = stop_current(state)
     state = %{drop_queue(state) | ready: false}
-    %{state | tstate: state.transport.teardown(state.tstate)}
+    flush_stopping(%{state | tstate: state.transport.teardown(state.tstate)})
+  end
+
+  # Called once the transport is down: an advert whose stop failed is off
+  # air now.
+  defp flush_stopping(%{stopping: []} = state), do: state
+
+  defp flush_stopping(state) do
+    state.stopping |> Enum.reverse() |> Enum.each(&notify(&1, :aired))
+    %{state | stopping: []}
   end
 
   defp upcase(mac) when is_binary(mac), do: String.upcase(mac)
@@ -893,7 +911,9 @@ defmodule UniversalProxy.TuyaBeaconMesh.Radio do
     state = cancel_health(state)
     {_result, state} = stop_current(state)
     state = drop_queue(state)
-    state.transport.terminate(reason, state.tstate)
+    result = state.transport.terminate(reason, state.tstate)
+    _state = flush_stopping(state)
+    result
   end
 
   defp handle_other({:DOWN, mon, :process, pid, _reason}, state) do
@@ -1107,16 +1127,21 @@ defmodule UniversalProxy.TuyaBeaconMesh.Radio do
 
   defp stop_current(%{tx_current: nil} = state), do: {:ok, state}
 
-  # The advert was on air, so it counts as aired however taking it off
-  # goes.
+  # The advert was on air, so it counts as aired once it is off: now, or,
+  # when stop_transmit fails, once the transport is torn down (every
+  # caller of a failed stop leads to teardown/1, terminate/2 or lost/3 on
+  # a radio already torn down, each of which flushes `stopping`).
   defp stop_current(%{tx_current: current} = state) do
     Process.cancel_timer(current.timer)
-    notify(current, :aired)
     state = %{state | tx_current: nil}
 
     case state.transport.stop_transmit(state.tstate, current.instance) do
-      {:ok, tstate} -> {:ok, %{state | tstate: tstate}}
-      {:error, reason, tstate} -> {{:error, reason}, %{state | tstate: tstate}}
+      {:ok, tstate} ->
+        notify(current, :aired)
+        {:ok, %{state | tstate: tstate}}
+
+      {:error, reason, tstate} ->
+        {{:error, reason}, %{state | tstate: tstate, stopping: [current | state.stopping]}}
     end
   end
 
