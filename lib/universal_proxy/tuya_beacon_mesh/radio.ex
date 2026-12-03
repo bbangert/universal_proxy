@@ -126,24 +126,40 @@ defmodule UniversalProxy.TuyaBeaconMesh.Radio do
 
   A send with `notify: {pid, ref}` gets exactly one
   `{:radio_tx, ref, outcome}` message sent to `pid` (a plain `send/2`,
-  never waited on) for a frame `send_frame/3` accepted (`:ok`); a refused
-  `send_frame/3` reports its error in the reply and sends nothing.
-  `outcome` is:
+  never waited on or monitored; a dead `pid` is harmless) for a frame
+  `send_frame/3` accepted (`:ok`); a send the Radio refused reports its
+  error in the reply and sends nothing. `outcome` is:
 
     * `:aired` — the frame went on air (the adapter accepted the
       advertise) and has since come off it, for whatever reason: its
       `duration_ms` ran out, `stop_tx/1` / `clear_tx/1`, the radio losing
-      readiness or stopping. It is sent once the transport took the advert
-      down; when taking it down fails, the radio re-runs setup and the
-      message follows the transport's teardown (or `terminate`), which
-      releases the controller;
-    * `:dropped` — it left the queue without ever going on air: replaced
-      by a coalescing send or dropped by a `:control` one, emptied by
-      `stop_tx/1` / `clear_tx/1`, or the radio losing readiness or
-      stopping (best effort: a radio that is killed sends nothing);
+      readiness or stopping. It is sent once the advert is known to be
+      down: the transport took it down, or, when that failed, the radio
+      re-ran setup and the transport's teardown (or `terminate`) has
+      returned, which leaves nothing advertising
+      (`c:UniversalProxy.TuyaBeaconMesh.Radio.Transport.teardown/1`);
+    * `:dropped` — it left the queue without ever going on air, and never
+      will: replaced by a coalescing send or dropped by a `:control` one,
+      emptied by `stop_tx/1` / `clear_tx/1`, or the radio losing readiness
+      or stopping (best effort: a radio that is killed sends nothing);
     * `{:error, reason}` — its turn came and the advertise was refused
       (`{:advertise, reason}`, not transmitted) or had an uncertain
       outcome (`{:uncertain, reason}`, see `send_frame/3`).
+
+  What a consumer must allow for:
+
+    * **Match on `ref`, and ignore one it doesn't expect.** A
+      `send_frame/3` that returned `{:error, :timeout}` or `{:error,
+      :radio_exited}` has an unknown fate: the Radio may have accepted
+      the frame after all, and its `{:radio_tx, ref, _}` then still
+      arrives, after the caller saw an error.
+    * **No order between messages.** Several can be sent from one step of
+      the Radio, not in frame order (`stop_tx/1` reports the queued
+      frames `:dropped` before the one on air `:aired`), and a message
+      and the reply to a later `send_frame/3` come from different
+      processes when the send goes through another one. Only this holds:
+      a frame's `:aired` is sent before the next frame goes on air.
+    * **A killed Radio sends nothing**: keep a timeout of your own.
 
   ## RX
 
@@ -237,10 +253,10 @@ defmodule UniversalProxy.TuyaBeaconMesh.Radio do
   Options: `:class` — `:normal` (default) or `:control`; a `:control`
   send drops queued `:normal` frames. `:coalesce` — a key; a `:normal`
   send replaces a queued frame with the same key (see the moduledoc).
-  `:notify` — `{pid, ref}` (a pid and a reference): `pid` is sent one
-  `{:radio_tx, ref, :aired | :dropped | {:error, reason}}` once the
-  accepted frame's fate is known (see "TX notifications" in the
-  moduledoc); default none. `:timeout` — call timeout (default 5000).
+  `:notify` — `{pid, ref}` (a pid and a reference, `valid_notify?/1`):
+  `pid` is sent one `{:radio_tx, ref, :aired | :dropped | {:error,
+  reason}}` once the accepted frame's fate is known (see "TX
+  notifications" in the moduledoc); default none. `:timeout` — call timeout (default 5000).
   `:server`.
 
   `:ok` means accepted for transmission: on air, or queued. A queued frame
@@ -261,7 +277,8 @@ defmodule UniversalProxy.TuyaBeaconMesh.Radio do
   controller went away during the advertise (Bluez: `Bluez.Mgmt` or the
   lease, `reason` `:not_running`, `:lease_expired` or
   `:not_lease_holder`); the radio then re-runs setup as for any other
-  loss.
+  loss. After `:timeout` or `:radio_exited` a `:notify` message for the
+  frame may still arrive (the Radio can have accepted it after all).
   """
   @spec send_frame(binary(), non_neg_integer(), keyword()) ::
           :ok
@@ -306,12 +323,18 @@ defmodule UniversalProxy.TuyaBeaconMesh.Radio do
   end
 
   defp notify_opt(opts) do
-    case Keyword.get(opts, :notify) do
-      nil -> {:ok, nil}
-      {pid, ref} = notify when is_pid(pid) and is_reference(ref) -> {:ok, notify}
-      _other -> {:error, :bad_notify}
-    end
+    notify = Keyword.get(opts, :notify)
+    if valid_notify?(notify), do: {:ok, notify}, else: {:error, :bad_notify}
   end
+
+  @doc """
+  Whether `notify` is a `send_frame/3` `:notify` value: `nil` (none) or
+  `{pid, ref}` with a pid and a reference.
+  """
+  @spec valid_notify?(term()) :: boolean()
+  def valid_notify?(nil), do: true
+  def valid_notify?({pid, ref}) when is_pid(pid) and is_reference(ref), do: true
+  def valid_notify?(_other), do: false
 
   @doc "Takes the current advert off air and empties the TX queue."
   @spec stop_tx(keyword()) :: :ok | {:error, :not_running}
@@ -705,10 +728,8 @@ defmodule UniversalProxy.TuyaBeaconMesh.Radio do
   defp lost(%{ready: true} = state, reason, quiet),
     do: not_ready(%{teardown(state) | backoff_ms: state.retry_ms}, reason, quiet)
 
-  # Already retrying: the next attempt rebuilds whatever this was. The
-  # transport was torn down when readiness was lost, so nothing it had can
-  # still be on air.
-  defp lost(state, _reason, _quiet), do: flush_stopping(state)
+  # Already retrying: the next attempt rebuilds whatever this was.
+  defp lost(state, _reason, _quiet), do: state
 
   defp not_ready(state, reason, quiet \\ false) do
     if reason != state.last_error and not quiet do
@@ -758,7 +779,8 @@ defmodule UniversalProxy.TuyaBeaconMesh.Radio do
     flush_stopping(%{state | tstate: state.transport.teardown(state.tstate)})
   end
 
-  # Called once the transport is down: an advert whose stop failed is off
+  # Called once the transport's teardown (or terminate) has returned,
+  # which leaves nothing advertising: an advert whose stop failed is off
   # air now.
   defp flush_stopping(%{stopping: []} = state), do: state
 
@@ -790,6 +812,8 @@ defmodule UniversalProxy.TuyaBeaconMesh.Radio do
       notify: notify
     }
 
+    # Dropping a queued job makes room for this one, so a send that is
+    # refused as :queue_full below has dropped (and notified) nothing.
     queue = drop_superseded(state.tx_queue, job)
     state = %{state | tx_queue: queue}
 
@@ -1128,9 +1152,11 @@ defmodule UniversalProxy.TuyaBeaconMesh.Radio do
   defp stop_current(%{tx_current: nil} = state), do: {:ok, state}
 
   # The advert was on air, so it counts as aired once it is off: now, or,
-  # when stop_transmit fails, once the transport is torn down (every
-  # caller of a failed stop leads to teardown/1, terminate/2 or lost/3 on
-  # a radio already torn down, each of which flushes `stopping`).
+  # when stop_transmit fails, once the transport is torn down. A stop can
+  # only fail with an advert on air, so on a ready radio (or in
+  # terminate/2), and each caller then reaches teardown/1 (directly, or
+  # through a wedge or lost/3 while ready) or is terminate/2: `stopping`
+  # is empty again before the callback returns.
   defp stop_current(%{tx_current: current} = state) do
     Process.cancel_timer(current.timer)
     state = %{state | tx_current: nil}

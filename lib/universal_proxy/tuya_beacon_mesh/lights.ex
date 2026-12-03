@@ -164,7 +164,9 @@ defmodule UniversalProxy.TuyaBeaconMesh.Lights do
   queue, a newer one replaces it (its number is skipped, harmlessly), and
   stream frames never fill the queue light commands need. `notify:` is
   passed to `Radio.send_frame/3`, so the caller learns when its frame
-  aired or was dropped without polling.
+  aired or was dropped without polling. `stream_request/4` and
+  `stream_response/2` are the same send without waiting for Lights, for
+  a process that paces a stream from its own loop.
 
   Lights must stay the **only** source of sequence numbers for a mesh,
   presence pings and streams included. On hardware the bulbs compared
@@ -458,6 +460,31 @@ defmodule UniversalProxy.TuyaBeaconMesh.Lights do
   @typedoc "Where `stream/4` sends: one bulb (MAC or label), a group (name or local id), or every bulb."
   @type stream_dest :: {:node, String.t()} | {:group, String.t() | byte()} | :broadcast
 
+  @typedoc """
+  Why `stream/4` sent nothing, or may not have (see its doc and
+  "Commands"): `:timeout`, `:radio_exited` and `{:uncertain, _}` leave
+  the frame's fate unknown.
+  """
+  @type stream_error ::
+          :mesh_down
+          | :unknown_dest
+          | :bad_opts
+          | :bad_notify
+          | {:bad_option, :window_ms}
+          | :bad_dps
+          | :no_dps
+          | {:bad_dp, term()}
+          | :too_long
+          | :busy
+          | :queue_full
+          | :persist_failed
+          | {:advertise, term()}
+          | {:uncertain, term()}
+          | :timeout
+          | :radio_exited
+
+  @type stream_result :: {:ok, 0..0xFFFF} | {:error, stream_error()}
+
   @doc """
   Sends one streaming DP set (no ack) to `dest` (see "Streaming"),
   advertised for `window_ms` clamped to 20..3000, and returns the
@@ -466,27 +493,83 @@ defmodule UniversalProxy.TuyaBeaconMesh.Lights do
   `dest`: `{:node, mac_or_label}` (`localKey`, masked with the bulb's own
   `beaconKey`), `{:group, name_or_id}` (`FF gg`) or `:broadcast`
   (`FF FF`), both keyed with the mesh key. `dps` as in `set/3`, at most
-  16 bytes encoded (`{:error, :too_long}`). `opts`: `notify:` `{pid,
-  ref}` (see `Radio.send_frame/3`; `{:error, :bad_notify}` otherwise),
-  `:server`.
+  16 bytes encoded (`{:error, :too_long}`). `window_ms` is any integer
+  (`{:error, {:bad_option, :window_ms}}` otherwise). `opts`: `notify:`
+  `{pid, ref}` (see `Radio.send_frame/3`; `{:error, :bad_notify}`
+  otherwise), `:server`.
 
   Returns as soon as the Radio accepted (or refused) the frame; it never
-  waits for it to air. `{:error, :mesh_down}` when the Radio (or Lights)
-  is not running or not ready, `{:error, :unknown_dest}` for a bulb or
-  group not in the inventory (or a malformed `dest`), and otherwise the
-  errors of `set/3`. A frame the Radio provably never put on air gives
-  its number back, as for every command.
+  waits for it to air. `{:error, :mesh_down}` when the Radio is not
+  running or not ready, or Lights is not running (or went down during
+  the call: the frame's fate is then unknown), `{:error, :unknown_dest}`
+  for a bulb or group not in the inventory (or a malformed `dest`), and
+  otherwise the errors of `set/3` (`t:stream_error/0`). A frame the Radio
+  provably never put on air gives its number back, as for every command.
+
+  With `notify:`, a `{:radio_tx, ref, _}` message follows an `{:ok, sn}`
+  reply (see "TX notifications" in `Radio`). After `{:error, :timeout}`,
+  `{:error, :radio_exited}` or a `:mesh_down` from Lights going down, the
+  frame may have been accepted all the same and its message may still
+  arrive: match on `ref` and ignore one for a send already written off.
+
+  This call waits for Lights (which can be busy for seconds: a persist,
+  a stalled Radio). A process that must not block sends with
+  `stream_request/4` instead.
   """
   @spec stream(stream_dest(), keyword() | map() | [Dp.dp()], integer(), keyword()) ::
-          {:ok, 0..0xFFFF} | {:error, term()}
+          stream_result()
   def stream(dest, dps, window_ms, opts \\ []) do
-    with {:ok, server, opts} <- split_server(opts) do
-      case call_server(server, {:stream, dest, dps, window_ms, Keyword.get(opts, :notify)}) do
-        {:error, :not_running} -> {:error, :mesh_down}
-        reply -> reply
+    with {:ok, request} <- stream_request(dest, dps, window_ms, opts) do
+      case :gen_server.receive_response(request, @call_timeout) do
+        :timeout -> {:error, :timeout}
+        response -> stream_reply(response)
       end
     end
   end
+
+  @doc """
+  `stream/4` without waiting: sends the request to Lights
+  (`:gen_server.send_request/2`) and returns its request id. The reply
+  arrives as a message in the calling process; pass each candidate
+  message to `stream_response/2`.
+
+  Never fails for a Lights that is not running: that shows as
+  `{:error, :mesh_down}` from `stream_response/2`. The request is sent
+  whatever the caller does next, so a caller that stops waiting must
+  still expect the frame (and its `notify:` message).
+  """
+  @spec stream_request(stream_dest(), keyword() | map() | [Dp.dp()], integer(), keyword()) ::
+          {:ok, :gen_server.request_id()} | {:error, :bad_opts}
+  def stream_request(dest, dps, window_ms, opts \\ []) do
+    with {:ok, server, opts} <- split_server(opts) do
+      request = {:stream, dest, dps, window_ms, Keyword.get(opts, :notify)}
+      {:ok, :gen_server.send_request(server, request)}
+    end
+  end
+
+  @doc """
+  Whether `message` answers the `stream_request/4` with id `request`:
+  `{:reply, result}` with what `stream/4` would have returned (a Lights
+  that is not running, or went down before replying, is `{:error,
+  :mesh_down}`), or `:no_reply` for any other message. For use in a
+  `handle_info/2`; one request gets one `{:reply, _}`.
+  """
+  @spec stream_response(term(), :gen_server.request_id()) ::
+          {:reply, stream_result()} | :no_reply
+  def stream_response(message, request) do
+    case :gen_server.check_response(message, request) do
+      :no_reply -> :no_reply
+      response -> {:reply, stream_reply(response)}
+    end
+  end
+
+  # The one place a mesh that can't send becomes :mesh_down: the Radio
+  # not ready or not running (replies), Lights not running or gone.
+  defp stream_reply({:reply, {:error, reason}}) when reason in [:not_ready, :not_running],
+    do: {:error, :mesh_down}
+
+  defp stream_reply({:reply, reply}), do: reply
+  defp stream_reply({:error, {_reason, _server}}), do: {:error, :mesh_down}
 
   @spec status(String.t(), keyword()) :: {:ok, map()} | {:error, term()}
   def status(mac_or_label, opts \\ []), do: call(opts, {:status, mac_or_label})
@@ -843,20 +926,9 @@ defmodule UniversalProxy.TuyaBeaconMesh.Lights do
     with {:ok, to_dest} <- stream_dest(state, dest),
          :ok <- check_notify(notify),
          :ok <- check_window(window_ms) do
-      # send_built/3 takes exactly this number (or none).
-      sn = Seq.next(state.seq)
       build = fn sn -> to_dest.(&Control.stream_set(&1, sn, dps, &2, &3, window_ms)) end
-
-      case send_built(state, build, coalesce: :stream, notify: notify) do
-        {:ok, state} ->
-          {:reply, {:ok, sn}, state}
-
-        {{:error, reason}, state} when reason in [:not_ready, :not_running] ->
-          {:reply, {:error, :mesh_down}, state}
-
-        {error, state} ->
-          {:reply, error, state}
-      end
+      {reply, state} = send_sn(state, build, coalesce: :stream, notify: notify)
+      {:reply, reply, state}
     else
       {:error, reason} -> {:reply, {:error, reason}, state}
     end
@@ -994,9 +1066,10 @@ defmodule UniversalProxy.TuyaBeaconMesh.Lights do
     end
   end
 
-  defp check_notify(nil), do: :ok
-  defp check_notify({pid, ref}) when is_pid(pid) and is_reference(ref), do: :ok
-  defp check_notify(_notify), do: {:error, :bad_notify}
+  # Checked here, before a number is taken: the Radio would refuse it
+  # only after.
+  defp check_notify(notify),
+    do: if(Radio.valid_notify?(notify), do: :ok, else: {:error, :bad_notify})
 
   defp check_window(ms) when is_integer(ms), do: :ok
   defp check_window(_ms), do: {:error, {:bad_option, :window_ms}}
@@ -1082,6 +1155,14 @@ defmodule UniversalProxy.TuyaBeaconMesh.Lights do
   end
 
   defp send_built(state, build, send_opts) do
+    case send_sn(state, build, send_opts) do
+      {{:ok, _sn}, state} -> {:ok, state}
+      {error, state} -> {error, state}
+    end
+  end
+
+  # send_built/3 that also says which number the frame took.
+  defp send_sn(state, build, send_opts) do
     sn = Seq.next(state.seq)
 
     # take_sn/1 hands out the cursor (a new lease starts there), so the
@@ -1092,7 +1173,7 @@ defmodule UniversalProxy.TuyaBeaconMesh.Lights do
 
       {reply, state} =
         case Radio.send_frame(frame, send_ms, opts) do
-          :ok -> {:ok, state}
+          :ok -> {{:ok, sn}, state}
           {:error, reason} = error when reason in @untransmitted -> {error, give_back(state, sn)}
           {:error, {:advertise, _}} = error -> {error, give_back(state, sn)}
           {:error, _} = error -> {error, state}

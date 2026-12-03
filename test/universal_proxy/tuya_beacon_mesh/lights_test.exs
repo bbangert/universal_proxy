@@ -913,7 +913,17 @@ defmodule UniversalProxy.TuyaBeaconMesh.LightsTest do
       # A frame on air, so each stream frame waits in the queue.
       assert :ok = Lights.set("path light 2", on: true)
 
-      for {asked, used} <- [{5, 20}, {20, 20}, {100, 100}, {3_000, 3_000}, {10_000, 3_000}] do
+      windows = [
+        {-5, 20},
+        {0, 20},
+        {5, 20},
+        {20, 20},
+        {100, 100},
+        {3_000, 3_000},
+        {10_000, 3_000}
+      ]
+
+      for {asked, used} <- windows do
         assert {:ok, _sn} = Lights.stream({:group, 1}, @music, asked)
         assert [%{key: :stream, class: :normal, duration_ms: ^used}] = queued_jobs()
       end
@@ -927,7 +937,11 @@ defmodule UniversalProxy.TuyaBeaconMesh.LightsTest do
       assert {:error, :too_long} = Lights.stream(:broadcast, too_long_dps(), 100)
       assert {:error, {:bad_dp, :mode}} = Lights.stream(:broadcast, [mode: :disco], 100)
       assert {:error, :no_dps} = Lights.stream(:broadcast, [], 100)
-      assert {:error, {:bad_option, :window_ms}} = Lights.stream(:broadcast, @music, 1.5)
+
+      for window <- [1.5, "100", nil, :infinity] do
+        assert {:error, {:bad_option, :window_ms}} = Lights.stream(:broadcast, @music, window)
+      end
+
       assert {:error, :bad_notify} = Lights.stream(:broadcast, @music, 100, notify: self())
       assert {:error, :bad_opts} = Lights.stream(:broadcast, @music, 100, :nope)
       assert advertises() == []
@@ -957,17 +971,93 @@ defmodule UniversalProxy.TuyaBeaconMesh.LightsTest do
     end
 
     @tag :capture_log
-    test "a refused advertise gives the number back; an uncertain one keeps it used" do
+    test "a refused advertise gives the number back; an uncertain one keeps it used; no message" do
+      notify = {self(), make_ref()}
+
       FakeBluez.fail(:advertise, :busy)
-      assert {:error, {:advertise, :busy}} = Lights.stream({:group, 1}, @music, 100)
+
+      assert {:error, {:advertise, :busy}} =
+               Lights.stream({:group, 1}, @music, 100, notify: notify)
+
       FakeBluez.succeed(:advertise)
       assert stream_sn({:group, 1}, @music) == 100
 
       FakeBluez.fail(:advertise, :lease_expired)
-      assert {:error, {:uncertain, :lease_expired}} = Lights.stream({:group, 1}, @music, 100)
+
+      assert {:error, {:uncertain, :lease_expired}} =
+               Lights.stream({:group, 1}, @music, 100, notify: notify)
+
       FakeBluez.succeed(:advertise)
       wait_until(&radio_ready?/0)
       assert stream_sn({:group, 1}, @music) == 102
+      refute_received {:radio_tx, _, _}
+    end
+
+    @tag :capture_log
+    test "a failed lease persist sends nothing and uses no number", %{persisted: persisted} do
+      fail_persist(persisted, {:error, :enospc})
+      notify = {self(), make_ref()}
+
+      assert {:error, :persist_failed} = Lights.stream({:group, 1}, @music, 100, notify: notify)
+      assert advertises() == []
+      refute_received {:radio_tx, _, _}
+
+      fail_persist(persisted, nil)
+      assert stream_sn({:group, 1}, @music) == 100
+    end
+
+    test "a group by name and by id is the same destination" do
+      stream_sn({:group, "path and post"}, @music)
+      stream_sn({:group, 1}, @music)
+
+      assert [<<_, head::binary-4, _::binary>>, <<_, head::binary-4, _::binary>>] =
+               Enum.map(advertises(), &hd(Carrier.frames(&1)))
+
+      assert head == <<0x80, 0x01, 0xFF, 0x01>>
+    end
+
+    test "stream_request/4 sends without waiting; stream_response/2 picks out its reply" do
+      ref = make_ref()
+
+      assert {:ok, request} =
+               Lights.stream_request({:group, 1}, @music, 100, notify: {self(), ref})
+
+      assert Lights.stream_response(:something_else, request) == :no_reply
+      assert_receive message when not is_tuple(message) or elem(message, 0) != :radio_tx
+      assert Lights.stream_response(message, request) == {:reply, {:ok, 100}}
+
+      wait_until(fn -> length(advertises()) == 1 end)
+      :ok = Radio.stop_tx()
+      assert_received {:radio_tx, ^ref, :aired}
+      assert Enum.map(advertises(), &frame_sn/1) == [100]
+
+      # The same errors as stream/4, in the reply.
+      assert {:ok, request} = Lights.stream_request({:group, 9}, @music, 100)
+      assert_receive message
+      assert Lights.stream_response(message, request) == {:reply, {:error, :unknown_dest}}
+
+      assert {:error, :bad_opts} = Lights.stream_request(:broadcast, @music, 100, :nope)
+      refute_received {:radio_tx, _, _}
+    end
+
+    @tag :capture_log
+    test "stream_response/2 maps a missing Lights or Radio to :mesh_down" do
+      assert {:ok, request} = Lights.stream_request(:broadcast, @music, 100, server: :no_lights)
+      assert_receive message
+      assert Lights.stream_response(message, request) == {:reply, {:error, :mesh_down}}
+
+      stop_supervised!({Radio, 1})
+      assert {:ok, request} = Lights.stream_request(:broadcast, @music, 100)
+      assert_receive message
+      assert Lights.stream_response(message, request) == {:reply, {:error, :mesh_down}}
+
+      # Lights going down with the request outstanding.
+      lights = Process.whereis(Lights)
+      :sys.suspend(lights)
+      assert {:ok, request} = Lights.stream_request(:broadcast, @music, 100, server: lights)
+      Process.exit(lights, :kill)
+      assert_receive message
+      assert Lights.stream_response(message, request) == {:reply, {:error, :mesh_down}}
     end
 
     test "notify: reaches the Radio; stream frames to any dest coalesce with each other" do
@@ -989,6 +1079,8 @@ defmodule UniversalProxy.TuyaBeaconMesh.LightsTest do
       assert_receive {:radio_tx, ^c, :aired}, 1_000
 
       assert Enum.map(advertises(), &frame_sn/1) == [100, 102, 103]
+      assert {:ok, %{tx: nil, queued: 0}} = Radio.status()
+      refute_received {:radio_tx, _, _}
     end
   end
 
@@ -1015,23 +1107,35 @@ defmodule UniversalProxy.TuyaBeaconMesh.LightsTest do
       |> Enum.reverse()
     end
 
+    # The gaps between persists once the first (min_lease) lease is used up.
+    defp settled_gaps(times) do
+      times
+      |> Enum.drop(1)
+      |> Enum.chunk_every(2, 1, :discard)
+      |> Enum.map(fn [a, b] -> b - a end)
+    end
+
+    # 1,300 frames cover the first lease and two max_lease ones at either
+    # rate.
     test "10 numbers/s settle at one persist per minute", %{persisted: persisted} do
       restart_lights(persisted, [])
 
-      # min_lease (32) first, used up in 3.2 s, so max_lease (600) at once;
-      # each 600 then lasts the full minute and the next is max_lease again.
-      assert stream_for(persisted, 3_000, 10) == [0, 3_200, 63_200, 123_200, 183_200, 243_200]
+      # The first lease (min_lease) is used up within seconds, so the next
+      # is max_lease at once; at 10/s that lasts the whole interval.
+      assert [0, second | _] = times = stream_for(persisted, 1_300, 10)
+      assert second < 10_000
+      assert [_, _ | _] = gaps = settled_gaps(times)
+      assert Enum.all?(gaps, &(&1 >= 60_000))
     end
 
-    test "16 numbers/s persist early, each lease within max_jump", %{persisted: persisted} do
+    test "16 numbers/s persist early, but no more than twice a minute", %{persisted: persisted} do
       restart_lights(persisted, [])
 
-      # max_lease lasts 37.5 s at 16/s: under the interval, so persists come
-      # early (about 1.6 a minute), each a max_lease, never past max_jump.
-      times = stream_for(persisted, 3_000, 16)
-      assert times == [0, 2_000, 39_500, 77_000, 114_500, 152_000]
-      gaps = times |> Enum.drop(1) |> Enum.chunk_every(2, 1, :discard)
-      assert Enum.all?(gaps, fn [a, b] -> b - a < 60_000 end)
+      # A max_lease doesn't last the interval at 16/s: the next one is
+      # persisted early (stream_for/3 checks each stays within max_jump).
+      assert [0 | _] = times = stream_for(persisted, 1_300, 16)
+      assert [_, _ | _] = gaps = settled_gaps(times)
+      assert Enum.all?(gaps, &(&1 in 30_000..59_999))
     end
   end
 

@@ -131,7 +131,9 @@ defmodule UniversalProxy.TuyaBeaconMesh.Radio.Transport.Bluez do
 
   # Takes everything setup got back down, except the D-Bus connection and
   # the Bluez.Radio subscription, which are reused by the next attempt.
-  # Releasing the lease removes every instance sent under it.
+  # Releasing the lease removes every instance sent under it (also one a
+  # failed stop_transmit left behind), which is what lets the Radio report
+  # such a frame as off air after teardown.
   @impl true
   def teardown(state) do
     state = state |> stop_receiver() |> stop_discovery()
