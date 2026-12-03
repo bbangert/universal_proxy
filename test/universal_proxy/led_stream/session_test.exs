@@ -369,6 +369,38 @@ defmodule UniversalProxy.LedStream.SessionTest do
       assert {_, [{:persist, 6, _}]} = Session.handle(s, {:restore_confirmed, 5}, 5_200)
     end
 
+    # Keeps the stream alive until `until` with a frame every 2 s.
+    defp keep_streaming(s, from, until) do
+      Enum.reduce(Range.new(from, until - 1, 2_000), s, fn at, s ->
+        {s, effects} = Session.handle(s, {:frame, [{@n4, @red}]}, at)
+        refute Enum.any?(effects, &match?({:restore_released, _, _}, &1))
+        s
+      end)
+    end
+
+    test "a stream flapping in the grace keeps a failed released-bulb restore's backoff" do
+      {_, s, _} = Session.release(streaming(), ["m1"], 0)
+      {s, []} = Session.handle(s, {:restore_failed, 4, :x}, 100)
+      {s, [:stop_sending]} = Session.handle(s, :terminated, 200)
+      s = keep_streaming(s, 300, 5_100)
+      assert Session.next_tick_at(s) == 5_100
+      assert {_, [{:restore_released, _, states}]} = Session.handle(s, :tick, 5_100)
+      assert states == %{"m2" => :s2, "m3" => :s3}
+    end
+
+    test "a released-bulb restore cut short by a flap waits out its backoff" do
+      {_, s, _} = Session.release(streaming(), ["m1"], 0)
+      {s, [:stop_sending, {:cancel_restore, 4}]} = Session.handle(s, :terminated, 200)
+      s = keep_streaming(s, 300, 5_200)
+      assert Session.next_tick_at(s) == 5_200
+      assert {s, [{:restore_released, _, _}]} = Session.handle(s, :tick, 5_200)
+
+      # Cut short again: the backoff has doubled.
+      {s, [:stop_sending, {:cancel_restore, _}]} = Session.handle(s, :terminated, 5_300)
+      s = keep_streaming(s, 5_400, 15_300)
+      assert Session.next_tick_at(s) == 15_300
+    end
+
     test "commanding a bulb whose released restore is out re-issues it without the bulb" do
       {_, s, _} = Session.release(streaming(), ["m1"], 0)
       assert {%{"m2" => :s2}, _s, effects} = Session.release(s, ["m2"], 10)
@@ -663,6 +695,22 @@ defmodule UniversalProxy.LedStream.SessionTest do
       assert Session.phase(s) == :idle
     end
 
+    test "a stream that ended during the hold-off doesn't start when it ends" do
+      s = cycle(new(), 0)
+      {s, []} = Session.handle(s, {:frame, [{@g, @red}]}, 3_000)
+      {s, []} = Session.handle(s, :terminated, 3_100)
+      assert Session.next_tick_at(s) == nil
+      assert {%{phase: :idle}, []} = Session.handle(s, :tick, 3_500)
+    end
+
+    test "an HA command during the hold-off forgets the frame held from before it" do
+      s = cycle(new(), 0)
+      {s, []} = Session.handle(s, {:frame, [{@g, @red}]}, 3_000)
+      {%{}, s, []} = Session.release(s, ["m1"], 3_100)
+      assert Session.next_tick_at(s) == nil
+      assert {%{phase: :idle}, []} = Session.handle(s, :tick, 3_500)
+    end
+
     test "the mesh going down forgets a held-off frame" do
       s = cycle(new(), 0)
       {s, []} = Session.handle(s, {:frame, [{@g, @red}]}, 2_000)
@@ -851,9 +899,13 @@ defmodule UniversalProxy.LedStream.SessionTest do
         tuple({constant(:release), list_of(member_of(["m1", "m2", "m3", "m4"]), max_length: 2)})
       ])
 
+    # SESSION_PROP_RUNS raises the run count for a deeper search.
+    runs = String.to_integer(System.get_env("SESSION_PROP_RUNS", "100"))
+
     check all(
             up? <- boolean(),
-            steps <- list_of(tuple({integer(0..2_000), events}), max_length: 50)
+            steps <- list_of(tuple({integer(0..2_000), events}), max_length: 50),
+            max_runs: runs
           ) do
       run_model(up?, steps)
     end
@@ -896,6 +948,8 @@ defmodule UniversalProxy.LedStream.SessionTest do
       last_id: 0,
       restore: nil,
       side: %{},
+      # When each bulb's released-bulb restore was last issued.
+      side_issued: %{},
       last_restore_at: nil,
       up?: up?
     }
@@ -933,7 +987,8 @@ defmodule UniversalProxy.LedStream.SessionTest do
     for {:exclude, ds} <- effects, do: assert(Enum.all?(ds, &(&1 in before)))
     check_bulbs(m.s, s2, {:release, states})
     kept_or_restored!(m.s, s2, macs)
-    check_effects(m, s2, effects, true)
+    # An HA command re-issues the restores it touches at once, by design.
+    check_effects(%{m | side_issued: %{}}, s2, effects, true)
   end
 
   defp prop_step(m, event) do
@@ -1035,7 +1090,7 @@ defmodule UniversalProxy.LedStream.SessionTest do
             assert Session.phase(m.s) == :idle and Session.snapshot(m.s) == nil
             # Never during a hold-off.
             assert m.s.retry_at == nil or m.now >= m.s.retry_at
-            new_id(m, :snapshot, id)
+            %{new_id(m, :snapshot, id) | side_issued: %{}}
 
           {:persist, id, snap} ->
             assert snap == Session.snapshot(s2)
@@ -1057,8 +1112,21 @@ defmodule UniversalProxy.LedStream.SessionTest do
             assert Session.phase(s2) == :streaming
             assert states != %{}
             assert Enum.all?(Map.keys(states), &Map.has_key?(Session.snapshot(s2).bulbs, &1))
+            # However the stream flaps, a bulb's restore goes again only
+            # after at least retry_ms.
+            for mac <- Map.keys(states), at = m.side_issued[mac], at != nil do
+              assert m.now - at >= 5_000,
+                     "#{mac}'s released-bulb restore re-issued after #{m.now - at} ms"
+            end
+
             m = new_id(m, :side, id)
-            %{m | side: Map.put(m.side, id, Map.keys(states))}
+            issued = Map.new(Map.keys(states), &{&1, m.now})
+
+            %{
+              m
+              | side: Map.put(m.side, id, Map.keys(states)),
+                side_issued: Map.merge(m.side_issued, issued)
+            }
 
           {:cancel_restore, id} ->
             if Map.has_key?(m.side, id) do

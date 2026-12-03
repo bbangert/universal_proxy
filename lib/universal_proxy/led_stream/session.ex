@@ -85,7 +85,10 @@ defmodule UniversalProxy.LedStream.Session do
       is kept and, if it is still recent (within `silence_ms`) when the
       hold-off ends, it starts the session then (`next_tick_at/1` names
       that time; `holdoff_until/2` reports it). A lone frame older than
-      that is dropped: the session would only restore again.
+      that is dropped: the session would only restore again. So is the
+      held frame on `:terminated` (its stream ended), mesh down, or an HA
+      command (`release/3`, which it predates); a newer frame replaces
+      it.
     * A failed persist outside entry is retried after `retry_ms`, doubling
       per consecutive failure up to `max_holdoff_ms`.
     * Mesh down: frames are dropped (no `{:put, _}`), nothing is sent;
@@ -162,6 +165,7 @@ defmodule UniversalProxy.LedStream.Session do
           last_restore_at: integer() | nil,
           persist: nil | %{id: id(), retry_at: integer() | nil, backoff: pos_integer()},
           side: [side()],
+          side_hold: %{mac() => %{not_before: integer(), backoff: pos_integer()}},
           holdoff_ms: pos_integer(),
           max_holdoff_ms: pos_integer(),
           holdoff: pos_integer() | nil,
@@ -188,6 +192,7 @@ defmodule UniversalProxy.LedStream.Session do
             last_restore_at: nil,
             persist: nil,
             side: [],
+            side_hold: %{},
             holdoff_ms: 2_000,
             max_holdoff_ms: 60_000,
             holdoff: nil,
@@ -447,7 +452,9 @@ defmodule UniversalProxy.LedStream.Session do
     * `:idle`: nothing to do.
   """
   @spec release(t(), [mac()], integer()) :: {%{mac() => term()}, t(), [effect()]}
-  def release(%__MODULE__{phase: :idle} = s, _macs, _now), do: {%{}, s, []}
+  # A frame held from a hold-off predates the command: never replayed
+  # over it.
+  def release(%__MODULE__{phase: :idle} = s, _macs, _now), do: {%{}, %{s | deferred: nil}, []}
 
   def release(%__MODULE__{phase: :entering, entry: entry} = s, macs, _now) do
     released = MapSet.union(entry.released, MapSet.new(macs))
@@ -521,6 +528,9 @@ defmodule UniversalProxy.LedStream.Session do
       do: enter(s, mapped, at, now),
       else: {%{s | deferred: nil}, []}
   end
+
+  # The stream a held frame came from has ended.
+  defp idle(s, :terminated, _now), do: {%{s | deferred: nil}, []}
 
   defp idle(s, _event, _now), do: {s, []}
 
@@ -697,11 +707,35 @@ defmodule UniversalProxy.LedStream.Session do
     do: {finish_session(s, now), [:stop_sending | cancel_side(s)] ++ [:clear_snapshot]}
 
   # Released bulbs still awaiting their own restore are in the snapshot:
-  # the session's restore covers them.
+  # the session's restore covers them. Their restores' schedule is kept
+  # for a resume in the grace (see `side_entry/3`).
   defp end_stream(s, now) do
     not_before = spaced(s, now + s.restore_grace_ms)
     effects = [:stop_sending | cancel_side(s)]
-    begin_restore(%{s | phase: :restoring, side: []}, now, not_before, effects)
+    s = %{s | phase: :restoring, side: [], side_hold: hold_side(s, now)}
+    begin_restore(s, now, not_before, effects)
+  end
+
+  # Per bulb, when its released-bulb restore may go again and with what
+  # backoff: a waiting one keeps its time; one out (cancelled now) counts
+  # as failed, so a stream flapping in and out of the grace never issues
+  # a restore per flap.
+  defp hold_side(s, now) do
+    Enum.reduce(s.side, s.side_hold, fn entry, hold ->
+      held =
+        case entry do
+          %{id: nil, retry_at: at} when is_integer(at) ->
+            %{not_before: at, backoff: entry.backoff}
+
+          _out ->
+            %{
+              not_before: now + entry.backoff,
+              backoff: min(entry.backoff * 2, s.max_holdoff_ms)
+            }
+        end
+
+      Enum.reduce(entry.macs, hold, &Map.put(&2, &1, held))
+    end)
   end
 
   # -- released bulbs ---------------------------------------------------
@@ -729,7 +763,13 @@ defmodule UniversalProxy.LedStream.Session do
     {s, Enum.reverse(cancels) ++ issued}
   end
 
-  defp side_entry(s, macs, now), do: %{id: nil, macs: macs, retry_at: now, backoff: s.retry_ms}
+  # Bulbs whose restore was held over a stream end keep its schedule.
+  defp side_entry(s, macs, now) do
+    held = Enum.flat_map(macs, &List.wrap(Map.get(s.side_hold, &1)))
+    retry_at = Enum.reduce(held, now, &max(&1.not_before, &2))
+    backoff = Enum.reduce(held, s.retry_ms, &max(&1.backoff, &2))
+    %{id: nil, macs: macs, retry_at: retry_at, backoff: backoff}
+  end
 
   defp issue_side(%{phase: :streaming, mesh_up?: true} = s, now) do
     {side, {s, effects}} =
@@ -814,7 +854,15 @@ defmodule UniversalProxy.LedStream.Session do
     do: clear_held(%{s | phase: :idle, restore: nil, entry: nil, last_frame_at: nil})
 
   defp clear_held(s),
-    do: %{s | snapshot: nil, active: [], active_set: MapSet.new(), persist: nil, side: []}
+    do: %{
+      s
+      | snapshot: nil,
+        active: [],
+        active_set: MapSet.new(),
+        persist: nil,
+        side: [],
+        side_hold: %{}
+    }
 
   # A persist after a failed one keeps its backoff.
   defp persist(s) do
