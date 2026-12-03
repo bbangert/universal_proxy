@@ -67,7 +67,7 @@ defmodule UniversalProxy.LedStream.E131 do
 
   @type packet :: %{
           cid: <<_::128>>,
-          source_name: binary(),
+          source_name: binary() | nil,
           priority: 0..200,
           sync_address: 0..0xFFFF,
           seq: byte(),
@@ -93,14 +93,21 @@ defmodule UniversalProxy.LedStream.E131 do
   @doc """
   Parses one E1.31 data packet; `data` is the DMX slots after the start
   code (0..512 bytes).
+
+  `opts`: `source_name: false` skips decoding the source name (it is
+  then `nil`): a receiver that never shows it saves that work on every
+  packet, before any rate limit applies.
   """
-  @spec parse(binary()) :: {:ok, packet()} | {:error, error()}
+  @spec parse(binary(), keyword()) :: {:ok, packet()} | {:error, error()}
+  def parse(bin, opts \\ [])
+
   def parse(
         <<0x0010::16, 0x0000::16, acn_id::binary-size(12), root_fl::16, root_vector::32,
           cid::binary-size(16), framing_fl::16, framing_vector::32, name::binary-size(64),
           priority, sync_address::16, seq, options, universe::16, dmp_fl::16, dmp_vector,
           address_data_type, first_address::16, increment::16, count::16, start_code,
-          slots::binary>> = bin
+          slots::binary>> = bin,
+        opts
       ) do
     size = byte_size(bin)
 
@@ -123,7 +130,7 @@ defmodule UniversalProxy.LedStream.E131 do
       {:ok,
        %{
          cid: cid,
-         source_name: source_name(name),
+         source_name: if(Keyword.get(opts, :source_name, true), do: source_name(name)),
          priority: priority,
          sync_address: sync_address,
          seq: seq,
@@ -135,11 +142,11 @@ defmodule UniversalProxy.LedStream.E131 do
     end
   end
 
-  def parse(<<pre::16, post::16, _::binary>> = bin)
+  def parse(<<pre::16, post::16, _::binary>> = bin, _opts)
       when byte_size(bin) >= @header_bytes and (pre != 0x0010 or post != 0),
       do: {:error, :bad_preamble}
 
-  def parse(bin) when is_binary(bin), do: {:error, :short}
+  def parse(bin, _opts) when is_binary(bin), do: {:error, :short}
 
   @doc """
   Writes `packet`'s slots into `buffer` as RGB pixels: universe

@@ -112,6 +112,15 @@ defmodule UniversalProxy.LedStream.E131Test do
       assert {:error, {:start_code, 0xDD}} = E131.parse(E131.build(<<1>>, start_code: 0xDD))
     end
 
+    test "source_name: false skips the name" do
+      packet = E131.build(<<1, 2, 3>>, source_name: "xLights")
+
+      assert {:ok, %{source_name: nil, data: <<1, 2, 3>>}} =
+               E131.parse(packet, source_name: false)
+
+      assert {:ok, %{source_name: "xLights"}} = E131.parse(packet, source_name: true)
+    end
+
     test "source name stops at the first NUL and stays a binary" do
       assert {:ok, %{source_name: ""}} = E131.parse(E131.build(<<>>, source_name: ""))
 
