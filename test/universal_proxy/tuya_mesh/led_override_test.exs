@@ -345,6 +345,17 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
     end
   end
 
+  # Copilot's third review.
+  describe "regressions (third review)" do
+    test "3. holding a bulb again cancels its automatic restore's job" do
+      {t, _} = overlay(new(), [@a], [@a], %{@a => @white})
+      {t, fx} = overlay(t, [])
+      assert {@a, attempt, _, @white} = send_to(fx, @a)
+      {_t, fx} = overlay(t, [@a], [@a])
+      assert {:cancel, @a, attempt} in fx
+    end
+  end
+
   # ── Model-based property ─────────────────────────────────────────────
   #
   # A simulated Hub (its messages to the Commander in one FIFO, delivered
@@ -366,7 +377,14 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
   #      base state knows (bases start unknown, partial or full);
   #   I7 nothing grows with the events or time: every map in the state
   #      is bounded by the bulbs (queued commands only wait out the
-  #      first release timeout).
+  #      first release timeout);
+  #   I8 the driver's job table never diverges from the state: the jobs
+  #      it holds (they can wait any time to air) are exactly the
+  #      bulbs' attempts, so a job forgotten here can't air later;
+  #   I9 a status report made while the bulb shows music mode never
+  #      reaches its view, however late a status repeats it (Lights
+  #      keeps each DP's latest value and time) and whatever the view
+  #      knows (it may be dropped and built again).
   #
   # The bulbs' physical DPs (`phys`) are what the frames that landed set;
   # what this module is told of them (`view`) may know less. Lifecycle
@@ -408,6 +426,10 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
       revoked: MapSet.new(),
       removed: MapSet.new(),
       store_up: true,
+      lights: %{},
+      stamp: 0,
+      music_stamps: MapSet.new(),
+      mviews: %{},
       display: Map.new(@macs, &{&1, {:state, @default}}),
       touched: Map.new(@macs, &{&1, false}),
       cmds: Map.new(@macs, &{&1, []}),
@@ -417,7 +439,11 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
     }
 
     world =
-      Enum.reduce(events, world, &(&2 |> step(&1) |> check_responsibility(&1) |> check_bounded()))
+      Enum.reduce(
+        events,
+        world,
+        &(&2 |> step(&1) |> check_responsibility(&1) |> check_bounded() |> check_jobs(&1))
+      )
 
     world = settle(world, 400)
     check_final(world)
@@ -439,13 +465,67 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
     do: if(mac in w.group, do: w, else: %{w | group: w.group ++ [mac]})
 
   defp step(w, {:remove, mac}) do
-    w = %{w | removed: MapSet.put(w.removed, mac), jobs: Map.delete(w.jobs, mac)}
+    # Its job stays with the driver until cancelled (its id is kept).
+    w = %{w | removed: MapSet.put(w.removed, mac)}
     w |> feed({:left_mesh, mac}) |> elem(0)
   end
 
   defp step(w, {:store, up?}), do: %{w | store_up: up?}
 
+  # A bulb reports what it shows; the status carries every bulb's
+  # retained DPs.
+  defp step(w, {:report, mac}) do
+    if MapSet.member?(w.removed, mac) do
+      w
+    else
+      at = w.stamp + 1
+      reported = Map.new(Map.take(w.phys[mac], [1, 2, 3]), fn {dp, v} -> {dp, {v, at}} end)
+      lights = Map.update(w.lights, mac, reported, &Map.merge(&1, reported))
+
+      music =
+        if w.display[mac] == :music,
+          do: MapSet.put(w.music_stamps, {mac, at}),
+          else: w.music_stamps
+
+      status(%{w | stamp: at, lights: lights, music_stamps: music})
+    end
+  end
+
+  # An unrelated update: the same retained DPs, times and all.
+  defp step(w, :replay), do: status(w)
+
+  # The view dropped and built again (an identity blip, a seed): no cursor.
+  defp step(w, {:view_reset, mac}), do: %{w | mviews: Map.delete(w.mviews, mac)}
+
   defp step(w, step), do: hub_step(w, step)
+
+  # The Commander's view of each bulb: its DPs taken after the screen, by
+  # report time (`real_report/3`'s cursor).
+  defp status(w) do
+    Enum.reduce(w.lights, w, fn {mac, reported}, w ->
+      if MapSet.member?(w.removed, mac) do
+        w
+      else
+        dp_at = Map.new(reported, fn {dp, {_v, at}} -> {dp, at} end)
+        {t, allowed} = w.impl.screen(w.t, mac, dp_at, w.now)
+        view = Map.get(w.mviews, mac, %{})
+
+        view =
+          Enum.reduce(allowed, view, fn {dp, at}, view ->
+            if at > Map.get(view, dp, -1) do
+              refute MapSet.member?(w.music_stamps, {mac, at}),
+                     "I9: #{mac}'s music report (#{at}) entered its view: DP#{dp}"
+
+              Map.put(view, dp, at)
+            else
+              view
+            end
+          end)
+
+        %{w | t: t, mviews: Map.put(w.mviews, mac, view)}
+      end
+    end)
+  end
 
   defp origin(w, :group), do: {{:group, 1}, w.group_id}
   defp origin(_w, mac), do: {{:bulb, mac}, 0}
@@ -825,7 +905,8 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
     restoring = Enum.count(bulbs, &match?(%{desired: %{reply_to: r}} when r != nil, &1))
 
     assert map_size(t.bulbs) <= length(@macs) and map_size(t.taken) <= length(@macs) and
-             map_size(t.quiet) <= length(@macs),
+             map_size(t.quiet) <= length(@macs) and map_size(t.floors) <= length(@macs) and
+             Enum.all?(t.floors, fn {_mac, floor} -> map_size(floor) <= 3 end),
            "I7: per-bulb maps outgrew the bulbs: #{inspect(t, limit: :infinity)}"
 
     assert map_size(t.releases) <= length(asked) and
@@ -841,6 +922,17 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
 
       assert rec.ask_every <= t.max_retry_ms and rec.backoff <= t.max_retry_ms
     end
+
+    w
+  end
+
+  # I8
+  defp check_jobs(w, event) do
+    held = Map.new(w.jobs, fn {mac, job} -> {mac, job.attempt} end)
+    owed = for {mac, %{attempt: a}} <- w.t.bulbs, a != nil, into: %{}, do: {mac, a}
+
+    assert held == owed,
+           "I8: after #{inspect(event)} the driver holds jobs #{inspect(held)}, the state #{inspect(owed)}"
 
     w
   end
@@ -865,7 +957,7 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
       w = if w.hub.alive and w.queue == [], do: step(w, :hub_end), else: w
       w = Enum.reduce(Map.keys(w.jobs), w, &step(&2, {:job, &1, true}))
       w = step(w, {:advance, 500})
-      settle(w |> check_responsibility(:settle) |> check_bounded(), n - 1)
+      settle(w |> check_responsibility(:settle) |> check_bounded() |> check_jobs(:settle), n - 1)
     end
   end
 
@@ -963,7 +1055,10 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
       {1, tuple({constant(:group_leave), mac})},
       {1, tuple({constant(:group_join), mac})},
       {1, tuple({constant(:remove), mac})},
-      {1, tuple({constant(:store), boolean()})}
+      {1, tuple({constant(:store), boolean()})},
+      {3, tuple({constant(:report), mac})},
+      {2, constant(:replay)},
+      {1, tuple({constant(:view_reset), mac})}
     ])
   end
 

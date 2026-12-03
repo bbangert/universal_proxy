@@ -2414,6 +2414,71 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
       refute_received {:lights, {:set, @a, _, _}}
     end
 
+    # Copilot's third review.
+    test "a music report suppressed while streamed never enters a view when replayed" do
+      {pid, _agent} = start(release: releasing(%{@a => @state_a}), release_timeout_ms: 50)
+      Commander.command(cmd({:bulb, @a}, warm_full_on()), pid)
+      idle(pid)
+      hold(pid, [@a, @d], [@a, @d])
+
+      # Music reports while streamed (stamped after anything sent here).
+      music = %{1 => true, 2 => 3, 3 => 10}
+      report = status([{@a, music, now() + 60_000}, {@d, music, now() + 60_000}])
+      send(pid, {:tuya_mesh_status, report})
+
+      Commander.command(cmd({:bulb, @a}, %Req{has_state: true, state: false}), pid)
+      assert_receive {:release, [@a], _}, 2_000
+      hold(pid, [])
+      idle(pid)
+      Process.sleep(120)
+      assert LedOverride.idle?(:sys.get_state(pid).led)
+
+      # An unrelated status repeats the retained reports, times and all.
+      send(pid, {:tuya_mesh_status, report})
+      views = :sys.get_state(pid).views
+      assert %{1 => false, 2 => 0, 3 => 1000} = views[{:bulb, @a}].dps
+      refute match?(%{dps: %{2 => 3}}, views[{:bulb, @d}])
+
+      # A later report is taken as usual.
+      send(pid, {:tuya_mesh_status, status([{@a, %{3 => 400}, now() + 70_000}])})
+      assert %{3 => 400} = :sys.get_state(pid).views[{:bulb, @a}].dps
+    end
+
+    test "while the inventory can't be read, nothing owed goes out, whatever ids are kept" do
+      {pid, agent} = start(release: releasing(%{@a => @state_a}))
+      Agent.update(agent, &Map.put(&1, :inventory, {:error, :invalid_inventory}))
+      hold(pid, [@a], [@a])
+
+      Commander.command(cmd({:bulb, @a}, %Req{has_state: true, state: false}), pid)
+      assert_receive {:release, [@a], _}, 2_000
+      Process.sleep(100)
+      refute_received {:lights, {:set, @a, _, _}}
+      assert LedOverride.obligation?(:sys.get_state(pid).led, @a)
+
+      Agent.update(agent, &Map.delete(&1, :inventory))
+      assert_receive {:lights, {:set, @a, [mode: :white, on: false], _}}, 3_000
+    end
+
+    test "a bulb held again drops its queued automatic restore" do
+      {pid, agent} = start(release: releasing(%{}))
+      Commander.command(cmd({:bulb, @a}, warm_full_on()), pid)
+      idle(pid)
+      sets()
+      hold(pid, [@a], [@a])
+
+      # Let go with nothing owed: restored here, its frame held back...
+      Agent.update(agent, &Map.put(&1, :refuse_until, now() + 300))
+      hold(pid, [])
+      assert_receive {:lights, :refused}, 2_000
+
+      # ...when the Hub holds it again: that restore must not reach it.
+      state = hold(pid, [@a], [@a])
+      assert LedOverride.owner_holds?(state.led, @a)
+      assert state.jobs == %{}
+      Process.sleep(400)
+      refute_received {:lights, {:set, @a, _, _}}
+    end
+
     test "an unanswered release is asked again under the same id" do
       test = self()
       release = fn macs, reply_to -> send(test, {:release, macs, reply_to}) end

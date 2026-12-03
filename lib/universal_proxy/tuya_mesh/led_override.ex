@@ -51,12 +51,16 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
   `max_retry_ms`. An `:asked` bulb is asked again on the same backoff
   until the owner stops. A record is dropped once its bulb is `:free`,
   clean and owes nothing; its status reports stay ignored for
-  `release_timeout_ms` more (`quiet?/3`).
+  `release_timeout_ms` more (`quiet?/3`). A report ignored then is
+  ignored for good (`screen/4`): its DP times are kept as the bulb's
+  floor, so a status repeating it later (DPs are retained with their
+  times) never lets music mode into a view, whatever the view knows.
 
   Every map here is bounded by the bulbs, never by the number of events
   or the time elapsed: one record, `taken`, `quiet` entry and outstanding
   release per bulb at most (`taken` is kept per bulb a stream took until
-  it leaves the mesh), and one restore per bulb still pending for it.
+  it leaves the mesh), one restore per bulb still pending for it, and a
+  floor per bulb and DP until a newer report of that DP.
   Only `queued` grows with commands, and only within one
   `release_timeout_ms`.
 
@@ -88,7 +92,9 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
     * `{:send, mac, attempt, seq, dps, batches}`: start (or replace)
       the bulb's job with `batches` (each at most 16 bytes), leaving it
       showing `dps`.
-    * `{:cancel, mac, attempt}`: drop that attempt's job.
+    * `{:cancel, mac, attempt}`: drop that attempt's job. Every attempt
+      forgotten other than by its own outcome is cancelled, or replaced
+      by the bulb's next `:send`.
     * `{:answer, reply_to, :ok | {:error, {:failed, macs}}}`.
   """
 
@@ -156,6 +162,7 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
           releases: %{seq() => [mac()]},
           restores: %{reply_to() => %{pending: MapSet.t(mac()), failed: [mac()]}},
           quiet: %{mac() => integer()},
+          floors: %{mac() => %{pos_integer() => integer()}},
           seq: seq(),
           release_timeout_ms: pos_integer(),
           retry_ms: pos_integer(),
@@ -170,6 +177,7 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
             releases: %{},
             restores: %{},
             quiet: %{},
+            floors: %{},
             seq: 0,
             release_timeout_ms: 1_000,
             retry_ms: 1_000,
@@ -245,6 +253,28 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
       end
   end
 
+  @doc """
+  Screens a status report of `mac`, `dp_at` (DP id → report time, as
+  `Lights` stamps it): what of it may reach the bulb's view. Nothing
+  while the bulb is `quiet?/3` (its times become the bulb's floor); else
+  only DPs reported after the floor (a later one lifts it).
+  """
+  @spec screen(t(), mac(), %{pos_integer() => integer()}, integer()) ::
+          {t(), %{pos_integer() => integer()}}
+  def screen(%__MODULE__{} = t, mac, dp_at, now) do
+    floor = Map.get(t.floors, mac, %{})
+
+    if quiet?(t, mac, now) do
+      floor = Map.merge(floor, dp_at, fn _dp, a, b -> max(a, b) end)
+      {%{t | floors: Map.put(t.floors, mac, floor)}, %{}}
+    else
+      above? = fn {dp, at} -> not Map.has_key?(floor, dp) or at > floor[dp] end
+      rest = Map.reject(floor, fn {dp, at} -> above?.({dp, Map.get(dp_at, dp, at)}) end)
+      floors = if rest == %{}, do: Map.delete(t.floors, mac), else: Map.put(t.floors, mac, rest)
+      {%{t | floors: floors}, Map.filter(dp_at, above?)}
+    end
+  end
+
   @doc "The bulbs with a record."
   @spec macs(t()) :: [mac()]
   def macs(%__MODULE__{bulbs: bulbs}), do: Map.keys(bulbs)
@@ -282,10 +312,10 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
     entered = MapSet.difference(held, t.held)
     t = %{t | owner: Map.get(report, :owner), held: held, streaming: streaming}
 
-    {t, retake} =
-      Enum.reduce(held, {t, []}, fn mac, {t, retake} ->
+    {t, fx, retake} =
+      Enum.reduce(held, {t, fx, []}, fn mac, {t, fx, retake} ->
         mark? = MapSet.member?(entered, mac) or MapSet.member?(streaming, mac)
-        hold(t, mac, mark?, Map.get(views, mac), retake)
+        hold(t, fx, mac, mark?, Map.get(views, mac), retake)
       end)
 
     {t, fx} = ask(t, fx, Enum.reverse(retake), now, true)
@@ -378,8 +408,8 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
 
     Enum.reduce(t.bulbs, {t, fx}, fn
       {mac, %{desired: %{reply_to: ^reply_to}} = rec}, {t, fx} ->
-        fx = if rec.attempt, do: [{:cancel, mac, rec.attempt} | fx], else: fx
-        {put(t, mac, %{rec | desired: nil, attempt: nil, retry_at: nil}), fx}
+        {rec, fx} = forget(rec, fx, mac)
+        {put(t, mac, rec), fx}
 
       _other, acc ->
         acc
@@ -431,27 +461,34 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
 
   # A bulb the owner reports held. One it had let go (or never asked for)
   # since an HA command took it is taken back again: HA wins.
-  defp hold(t, mac, mark?, view, retake) do
+  defp hold(t, fx, mac, mark?, view, retake) do
     case t.bulbs[mac] do
       nil ->
         t = %{t | taken: Map.put_new(t.taken, mac, :clean)}
         rec = new_bulb(t, :held, Commands.snapshot_dps(view), true)
         t = put(t, mac, rec)
-        if t.taken[mac] == :commanded, do: {t, [mac | retake]}, else: {t, retake}
+        if t.taken[mac] == :commanded, do: {t, fx, [mac | retake]}, else: {t, fx, retake}
 
       %{phase: :free} = rec ->
         if t.taken[mac] == :commanded or match?(%{kind: :command}, rec.desired) do
-          {put(t, mac, %{rec | dirty: true}), [mac | retake]}
+          {put(t, mac, %{rec | dirty: true}), fx, [mac | retake]}
         else
-          desired = if match?(%{kind: :own}, rec.desired), do: nil, else: rec.desired
-          rec = %{rec | phase: :held, dirty: true, desired: desired}
-          rec = if desired, do: rec, else: %{rec | attempt: nil, retry_at: nil}
-          {put(t, mac, rec), retake}
+          # Its own restore would land in the stream: dropped, job and all.
+          {rec, fx} =
+            if match?(%{kind: :own}, rec.desired), do: forget(rec, fx, mac), else: {rec, fx}
+
+          {put(t, mac, %{rec | phase: :held, dirty: true}), fx, retake}
         end
 
       rec ->
-        {put(t, mac, %{rec | dirty: rec.dirty or mark?}), retake}
+        {put(t, mac, %{rec | dirty: rec.dirty or mark?}), fx, retake}
     end
+  end
+
+  # Drops what is owed, cancelling its job.
+  defp forget(rec, fx, mac) do
+    fx = if rec.attempt, do: [{:cancel, mac, rec.attempt} | fx], else: fx
+    {%{rec | desired: nil, attempt: nil, retry_at: nil, landed: false}, fx}
   end
 
   defp command_bulb(t, fx, asks, mac, cmd, view) do
@@ -764,9 +801,8 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
   defp detach_restore(t, fx, mac) do
     case t.bulbs[mac] do
       %{desired: %{reply_to: reply_to}} = rec when reply_to != nil ->
-        fx = if rec.attempt, do: [{:cancel, mac, rec.attempt} | fx], else: fx
-        t = put(t, mac, %{rec | desired: nil, attempt: nil, retry_at: nil})
-        restore_done(t, fx, reply_to, mac, true)
+        {rec, fx} = forget(rec, fx, mac)
+        restore_done(put(t, mac, rec), fx, reply_to, mac, true)
 
       _other ->
         {t, fx}

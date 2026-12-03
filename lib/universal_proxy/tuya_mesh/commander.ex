@@ -243,8 +243,9 @@ defmodule UniversalProxy.TuyaMesh.Commander do
       the death of the process that asked (monitored).
     * **Views.** Status reports of a bulb with a record there (held,
       being let go, owed a state), and for `:release_timeout_ms` after,
-      never reach its view, so the view keeps the pre-stream state;
-      `led_snapshot/3` reads what is owed, else the views, else the
+      never reach its view, nor do they later when a status repeats
+      them (`LedOverride.screen/4`), so the view keeps the pre-stream
+      state; `led_snapshot/3` reads what is owed, else the views, else the
       states kept in the Store, never asking Lights.
     * **A restarted Commander** starts with nothing held, released or
       owed: like every other queued command, what was waiting is lost.
@@ -1260,9 +1261,9 @@ defmodule UniversalProxy.TuyaMesh.Commander do
       |> led_regrouped(old_groups, groups)
 
     # A bulb the LED stream holds, or is letting go, reports music mode:
-    # its view keeps the pre-stream state (see "LED stream").
-    now = now()
-    live = Enum.reject(bulbs, &LedOverride.quiet?(state.led, &1.mac, now))
+    # its view keeps the pre-stream state (see "LED stream"), and those
+    # reports stay out when a later status repeats them.
+    {live, state} = Enum.map_reduce(bulbs, state, &led_screen(&2, &1))
 
     {state, macs} =
       Enum.reduce(live, {state, []}, fn bulb, {state, macs} ->
@@ -1277,6 +1278,12 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   end
 
   defp apply_status(state, _status), do: state
+
+  defp led_screen(state, %{mac: mac} = bulb) do
+    dp_at = for {dp, at} <- Map.get(bulb, :dp_at) || %{}, is_integer(at), into: %{}, do: {dp, at}
+    {led, dp_at} = LedOverride.screen(state.led, mac, dp_at, now())
+    {Map.put(bulb, :dp_at, dp_at), %{state | led: led}}
+  end
 
   # Per DP: a DP whose report time (`dp_at`) moved since last seen here is
   # taken unless it was set here after that report. A ping moves no DP's
@@ -1695,8 +1702,9 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   end
 
   # Whether a bulb is in the stored inventory (`{:present, id}`), not
-  # (`:gone`), or can't be told now (`:unknown`). Sub-device ids alone
-  # can't say: a bulb keeps its id after it leaves.
+  # (`:gone`), or can't be told now (`:unknown`: the inventory unread,
+  # whatever ids are kept). Sub-device ids alone can't say: a bulb keeps
+  # its id after it leaves.
   defp in_mesh(state) do
     ids = read_ids(state)
 
@@ -1710,7 +1718,8 @@ defmodule UniversalProxy.TuyaMesh.Commander do
       id = Map.get(ids, {:bulb, mac})
 
       cond do
-        macs != nil and not MapSet.member?(macs, mac) -> :gone
+        macs == nil -> :unknown
+        not MapSet.member?(macs, mac) -> :gone
         is_integer(id) -> {:present, id}
         true -> :unknown
       end
