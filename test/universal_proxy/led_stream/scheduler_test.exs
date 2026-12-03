@@ -337,6 +337,59 @@ defmodule UniversalProxy.LedStream.SchedulerTest do
       assert @b in sent
     end
 
+    test "works on a negative monotonic clock" do
+      t = -1_000_000
+
+      s =
+        Scheduler.put(
+          sched([@a, @b], dest_interval_ms: 300, total_interval_ms: 100),
+          [{@a, @red}, {@b, @red}],
+          t
+        )
+
+      {_, _, s} = air(s, t)
+      assert {{:wait, 100}, s} = Scheduler.next(s, t)
+      {_, _, s} = air(s, t + 100)
+      s = Scheduler.put(s, [{@a, @green}], t + 100)
+      assert {{:wait, 200}, _} = Scheduler.next(s, t + 100)
+    end
+
+    test "a dest dropped by one restart and re-added keeps its per-dest cap" do
+      s = sched([@a], dest_interval_ms: 300, total_interval_ms: 50)
+      {_, _, s} = air(Scheduler.put(s, [{@a, @red}], 0), 0)
+      s = s |> Scheduler.restart([@b]) |> Scheduler.restart([@a])
+      s = Scheduler.put(s, [{@a, @green}], 50)
+      assert {{:wait, 250}, _} = Scheduler.next(s, 50)
+    end
+
+    test "...and its failure backoff, even when it failed after leaving" do
+      s = sched([@a], dest_interval_ms: 100, total_interval_ms: 50)
+      {{:send, @a, _, _}, s} = Scheduler.next(Scheduler.put(s, [{@a, @red}], 0), 0)
+      s = Scheduler.restart(s, [@b])
+      s = Scheduler.settle(s, {:error, :x}, 10)
+      s = s |> Scheduler.restart([@a]) |> Scheduler.put([{@a, @red}], 60)
+      # failed at 10: interval 100 + backoff 100
+      assert {{:wait, 150}, _} = Scheduler.next(s, 60)
+    end
+
+    test "cooldown history of departed dests is bounded and expires" do
+      s = sched([], dest_interval_ms: 50, total_interval_ms: 50)
+
+      s =
+        Enum.reduce(0..99, s, fn i, s ->
+          dest = {:group, i}
+          t = i * 50
+          s = s |> Scheduler.restart([dest]) |> Scheduler.put([{dest, @red}], t)
+          {_, _, s} = air(s, t)
+          s
+        end)
+
+      s = Scheduler.restart(s, [])
+      assert Scheduler.cooldown_size(s) <= 64
+      # Everything but the last dest's cooldown expired by the last send.
+      assert Scheduler.cooldown_size(s) <= 2
+    end
+
     test "the caps hold across restart/2 and reset/1" do
       s = Scheduler.put(sched([@a]), [{@a, @red}], 0)
       {_, _, s} = air(s, 0)

@@ -14,7 +14,8 @@ defmodule UniversalProxy.LedStream.Session do
   returns the new session and a list of **effects** for the caller (the
   Hub) to carry out **in order**. Nothing here does I/O or allocates
   sequence numbers. Requests carry an id (`next_id`, shared by snapshot,
-  persist and restore requests) and their answers must echo it: an
+  persist and restore requests, strictly increasing in emission order;
+  a retried request gets a new id) and their answers must echo it: an
   answer to a request the session no longer waits for is ignored, so
   the caller may answer asynchronously. Effects:
 
@@ -123,7 +124,7 @@ defmodule UniversalProxy.LedStream.Session do
           last_frame_at: integer() | nil,
           retry_at: integer() | nil,
           entry: nil | map(),
-          restore: nil | %{id: id(), issued?: boolean(), not_before: integer()},
+          restore: nil | %{id: id() | nil, issued?: boolean(), not_before: integer()},
           last_restore_at: integer() | nil,
           persist: nil | %{id: id(), retry_at: integer() | nil},
           next_id: id()
@@ -268,9 +269,11 @@ defmodule UniversalProxy.LedStream.Session do
   def handle(%__MODULE__{persist: %{id: id} = p} = s, {:persist_failed, id, _reason}, now),
     do: {%{s | persist: %{p | retry_at: now + s.retry_ms}}, []}
 
+  # The stream may end on this tick (clearing the snapshot): only a
+  # snapshot that survives it is worth re-persisting.
   def handle(%__MODULE__{phase: phase} = s, :tick, now) when phase in [:streaming, :restoring] do
-    {s, effects} = retry_persist(s, now)
-    {s, more} = tick(s, now)
+    {s, effects} = tick(s, now)
+    {s, more} = retry_persist(s, now)
     {s, effects ++ more}
   end
 
@@ -423,7 +426,7 @@ defmodule UniversalProxy.LedStream.Session do
     do: {to_idle(s), [:clear_snapshot]}
 
   defp restoring(%{restore: %{id: id} = restore} = s, {:restore_failed, id, _reason}, now),
-    do: {%{s | restore: %{restore | issued?: false, not_before: now + s.retry_ms}}, []}
+    do: {%{s | restore: %{restore | id: nil, issued?: false, not_before: retry_at(s, now)}}, []}
 
   defp restoring(%{restore: restore} = s, {:frame, mapped}, now) do
     cancel = if restore.issued?, do: [{:cancel_restore, restore.id}], else: []
@@ -470,23 +473,32 @@ defmodule UniversalProxy.LedStream.Session do
     do: {to_idle(s), [:stop_sending, :clear_snapshot]}
 
   defp end_stream(s, now) do
-    not_before = max(now + s.restore_grace_ms, after_last_restore(s))
+    not_before = spaced(s, now + s.restore_grace_ms)
     begin_restore(%{s | phase: :restoring}, now, not_before, [:stop_sending])
   end
 
-  defp after_last_restore(%{last_restore_at: nil}), do: 0
-  defp after_last_restore(s), do: s.last_restore_at + s.restore_interval_ms
+  # A failed restore retries after retry_ms, but never sooner than
+  # restore_interval_ms after the last issue.
+  defp retry_at(s, now), do: spaced(s, now + s.retry_ms)
 
+  # Monotonic time can be negative: with no restore issued yet there is no
+  # earlier deadline to respect (nil, never 0).
+  defp spaced(%{last_restore_at: nil}, at), do: at
+  defp spaced(s, at), do: max(at, s.last_restore_at + s.restore_interval_ms)
+
+  # A pending restore has no id: each issue (and re-issue) takes a fresh
+  # one, so ids rise in the order effects are emitted and an answer to an
+  # earlier attempt never matches a later one.
   defp begin_restore(s, now, not_before, effects) do
-    {id, s} = take_id(s)
-    s = %{s | restore: %{id: id, issued?: false, not_before: not_before}}
+    s = %{s | restore: %{id: nil, issued?: false, not_before: not_before}}
     maybe_issue(s, now, effects)
   end
 
   defp maybe_issue(%{restore: %{issued?: false} = restore, mesh_up?: true} = s, now, effects)
        when now >= restore.not_before do
-    s = %{s | restore: %{restore | issued?: true}, last_restore_at: now}
-    {s, effects ++ [{:restore, restore.id, s.snapshot}]}
+    {id, s} = take_id(s)
+    s = %{s | restore: %{restore | id: id, issued?: true}, last_restore_at: now}
+    {s, effects ++ [{:restore, id, s.snapshot}]}
   end
 
   defp maybe_issue(s, _now, effects), do: {s, effects}

@@ -103,6 +103,7 @@ defmodule UniversalProxy.LedStream.Scheduler do
           max_backoff_ms: non_neg_integer(),
           color: Color.options(),
           slots: %{dest() => slot()},
+          cooldowns: %{dest() => {integer(), non_neg_integer()}},
           epoch: non_neg_integer(),
           last_send_at: integer() | nil,
           last_idle_assert_at: integer() | nil,
@@ -120,6 +121,7 @@ defmodule UniversalProxy.LedStream.Scheduler do
             max_backoff_ms: 2_000,
             color: Color.default_options(),
             slots: %{},
+            cooldowns: %{},
             epoch: 0,
             last_send_at: nil,
             last_idle_assert_at: nil,
@@ -139,6 +141,7 @@ defmodule UniversalProxy.LedStream.Scheduler do
   ]
 
   @min_interval_ms 50
+  @max_cooldowns 64
 
   @doc """
   A scheduler for `dests` (no colours yet). `opts` (see the moduledoc for
@@ -164,12 +167,41 @@ defmodule UniversalProxy.LedStream.Scheduler do
   @doc """
   Starts over with `dests` (a new session, or the mesh came back): every
   colour and exclusion is forgotten and every dest re-enters music mode
-  with its first frame. The rate caps (and each kept dest's interval and
-  backoff) and the frame in flight carry over.
+  with its first frame. The rate caps and the frame in flight carry over,
+  and so does every dest's interval and backoff: a dest left out keeps
+  its cooldown (in a history bounded to #{@max_cooldowns} dests, pruned
+  once a cooldown has run out), so dropping and re-adding it can't
+  dodge its cap.
   """
   @spec restart(t(), [dest()]) :: t()
-  def restart(%__MODULE__{} = s, dests) when is_list(dests),
-    do: %{s | slots: fresh_slots(dests, s.slots), epoch: s.epoch + 1}
+  def restart(%__MODULE__{} = s, dests) when is_list(dests) do
+    dests = Enum.uniq(dests)
+    kept = MapSet.new(dests)
+
+    departed =
+      for {dest, %{sent_at: at} = slot} <- s.slots,
+          at != nil and not MapSet.member?(kept, dest),
+          into: %{},
+          do: {dest, {at, slot.failures}}
+
+    history = Map.merge(s.cooldowns, departed)
+
+    old =
+      Map.new(dests, fn dest ->
+        case {s.slots, history} do
+          {%{^dest => slot}, _} -> {dest, %{sent_at: slot.sent_at, failures: slot.failures}}
+          {_, %{^dest => {at, n}}} -> {dest, %{sent_at: at, failures: n}}
+          _ -> {dest, %{sent_at: nil, failures: 0}}
+        end
+      end)
+
+    cooldowns = history |> Map.drop(dests) |> prune_cooldowns(s)
+    %{s | slots: fresh_slots(dests, old), cooldowns: cooldowns, epoch: s.epoch + 1}
+  end
+
+  @doc "How many departed dests' cooldowns are remembered (see `restart/2`)."
+  @spec cooldown_size(t()) :: non_neg_integer()
+  def cooldown_size(%__MODULE__{cooldowns: cooldowns}), do: map_size(cooldowns)
 
   @doc """
   Forgets every colour (sending stopped, or the mesh went down), keeping
@@ -243,25 +275,31 @@ defmodule UniversalProxy.LedStream.Scheduler do
   def settle(%__MODULE__{in_flight: nil} = s, _outcome, _now), do: s
 
   def settle(%__MODULE__{in_flight: %{dest: dest}, slots: slots} = s, :aired, _now) do
-    slots =
-      case slots do
-        %{^dest => slot} -> Map.put(slots, dest, %{slot | failures: 0})
-        _ -> slots
-      end
+    case {slots, s.cooldowns} do
+      {%{^dest => slot}, _} ->
+        %{s | slots: Map.put(slots, dest, %{slot | failures: 0}), in_flight: nil}
 
-    %{s | slots: slots, in_flight: nil}
+      {_, %{^dest => {at, _}}} ->
+        %{s | cooldowns: Map.put(s.cooldowns, dest, {at, 0}), in_flight: nil}
+
+      _ ->
+        %{s | in_flight: nil}
+    end
   end
 
   def settle(%__MODULE__{in_flight: flight, slots: slots} = s, _failed, now) do
     dest = flight.dest
 
-    slots =
-      case slots do
-        %{^dest => slot} -> Map.put(slots, dest, failed_slot(s, flight, slot, now))
-        _ -> slots
-      end
+    case {slots, s.cooldowns} do
+      {%{^dest => slot}, _} ->
+        %{s | slots: Map.put(slots, dest, failed_slot(s, flight, slot, now)), in_flight: nil}
 
-    %{s | slots: slots, in_flight: nil}
+      {_, %{^dest => {_at, n}}} ->
+        %{s | cooldowns: Map.put(s.cooldowns, dest, {now, n + 1}), in_flight: nil}
+
+      _ ->
+        %{s | in_flight: nil}
+    end
   end
 
   @doc """
@@ -441,6 +479,20 @@ defmodule UniversalProxy.LedStream.Scheduler do
       kept = Map.get(old, dest, %{sent_at: nil, failures: 0})
       {dest, %{empty_slot(rank) | sent_at: kept.sent_at, failures: kept.failures}}
     end)
+  end
+
+  # Drops cooldowns that had run out by the last send (no `now` here; the
+  # last send is a safe lower bound), then keeps the latest-ending ones.
+  defp prune_cooldowns(cooldowns, s) do
+    ready = fn {_dest, {at, n}} -> at + s.dest_interval_ms + backoff(s, n) end
+
+    live =
+      case s.last_send_at do
+        nil -> Enum.to_list(cooldowns)
+        last -> Enum.filter(cooldowns, &(ready.(&1) > last))
+      end
+
+    live |> Enum.sort_by(ready, :desc) |> Enum.take(@max_cooldowns) |> Map.new()
   end
 
   defp empty_slot(rank) do

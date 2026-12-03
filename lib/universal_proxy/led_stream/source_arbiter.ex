@@ -19,10 +19,13 @@ defmodule UniversalProxy.LedStream.SourceArbiter do
        * an E1.31 source with a higher priority (0..200)
          takes over from another E1.31 source only after
          `takeover_packets` (default 5) consecutive higher-priority
-         packets, so one stray packet can't hijack the stream (a
-         packet from a different challenger restarts the count). DDP has
-         no priority and is never pre-empted by one: E1.31 takes over
-         from DDP (and DDP from E1.31) only after silence;
+         packets, so one stray packet can't hijack the stream. The
+         count restarts on a packet from a different challenger, and on
+         the challenger's own packet that doesn't outrank the active
+         source; a packet out of order against the challenger's own
+         earlier ones (`:out_of_order`) doesn't count. DDP has no
+         priority and is never pre-empted by one: E1.31 takes over from
+         DDP (and DDP from E1.31) only after silence;
        * everything else is refused (`:not_active`);
     4. for E1.31, the per-source sequence check
        (`UniversalProxy.LedStream.E131.Sequence`, keyed `{ip, cid,
@@ -70,7 +73,14 @@ defmodule UniversalProxy.LedStream.SourceArbiter do
                 last_at: integer(),
                 universes: MapSet.t(pos_integer())
               },
-          challenger: nil | %{source: source(), cid: binary() | nil, count: pos_integer()}
+          challenger:
+            nil
+            | %{
+                source: source(),
+                cid: binary() | nil,
+                count: pos_integer(),
+                seqs: %{pos_integer() => byte()}
+              }
         }
 
   defstruct takeover_ms: 2_000,
@@ -113,7 +123,7 @@ defmodule UniversalProxy.LedStream.SourceArbiter do
   @doc "Gates a DDP packet from `ip` at `now` (see the moduledoc)."
   @spec admit_ddp(t(), :inet.ip_address(), integer()) :: {result(), t()}
   def admit_ddp(%__MODULE__{} = arb, ip, now) when is_integer(now),
-    do: gate(arb, {ip, :ddp}, nil, 0, now)
+    do: gate(arb, {ip, :ddp}, nil, 0, nil, now)
 
   @doc """
   Gates a parsed E1.31 packet (`E131.parse/1`) from `ip` at `now` (see
@@ -128,7 +138,7 @@ defmodule UniversalProxy.LedStream.SourceArbiter do
     if packet.terminated? and not active?(arb, source, cid) do
       {{:reject, :not_active}, arb}
     else
-      case gate(arb, source, cid, p, now) do
+      case gate(arb, source, cid, p, packet, now) do
         {{:reject, _} = reject, arb} -> {reject, arb}
         {result, admitted} -> sequence(admitted, arb, ip, packet, result)
       end
@@ -150,7 +160,7 @@ defmodule UniversalProxy.LedStream.SourceArbiter do
 
   # -- gate ---------------------------------------------------------------
 
-  defp gate(arb, {ip, _} = source, cid, priority, now) do
+  defp gate(arb, {ip, _} = source, cid, priority, packet, now) do
     case RateLimit.check(arb.global, :all, now) do
       {:limited, global} ->
         {{:reject, :rate_limited}, %{arb | global: global}}
@@ -161,15 +171,16 @@ defmodule UniversalProxy.LedStream.SourceArbiter do
             {{:reject, :rate_limited}, %{arb | global: global, limiter: limiter}}
 
           {:ok, limiter} ->
-            arbitrate(%{arb | global: global, limiter: limiter}, source, cid, priority, now)
+            arb = %{arb | global: global, limiter: limiter}
+            arbitrate(arb, source, cid, priority, packet, now)
         end
     end
   end
 
-  defp arbitrate(%{active: nil} = arb, source, cid, priority, now),
+  defp arbitrate(%{active: nil} = arb, source, cid, priority, _packet, now),
     do: take(arb, source, cid, priority, now)
 
-  defp arbitrate(arb, source, cid, priority, now) do
+  defp arbitrate(arb, source, cid, priority, packet, now) do
     active = arb.active
 
     cond do
@@ -180,29 +191,50 @@ defmodule UniversalProxy.LedStream.SourceArbiter do
         take(arb, source, cid, priority, now)
 
       challenges?(arb, source, priority) ->
-        challenge(arb, source, cid, priority, now)
+        challenge(arb, source, cid, priority, packet, now)
 
       true ->
-        {{:reject, :not_active}, arb}
+        {{:reject, :not_active}, %{arb | challenger: drop_streak(arb.challenger, source, cid)}}
     end
   end
+
+  # The challenger's own non-qualifying packet breaks its streak.
+  defp drop_streak(%{source: source, cid: cid}, source, cid), do: nil
+  defp drop_streak(challenger, _source, _cid), do: challenger
 
   defp challenges?(%{active: %{source: {_, :e131}} = active}, {_, :e131}, priority),
     do: priority > active.priority
 
   defp challenges?(_arb, _source, _priority), do: false
 
-  defp challenge(arb, source, cid, priority, now) do
-    count =
+  # Only in-order packets count towards a takeover, judged against the
+  # challenger's own sequence numbers (the active source's tracker is not
+  # touched). `seqs` holds at most one entry per counted packet, so it is
+  # bounded by takeover_packets.
+  defp challenge(arb, source, cid, priority, %{universe: u, seq: seq}, now) do
+    {count, seqs} =
       case arb.challenger do
-        %{source: ^source, cid: ^cid, count: n} -> n + 1
-        _ -> 1
+        %{source: ^source, cid: ^cid, count: n, seqs: seqs} -> {n, seqs}
+        _ -> {0, %{}}
       end
 
-    if count >= arb.takeover_packets,
-      do: take(arb, source, cid, priority, now),
-      else:
-        {{:reject, :not_active}, %{arb | challenger: %{source: source, cid: cid, count: count}}}
+    in_order? =
+      case seqs do
+        %{^u => prev} -> not Sequence.out_of_order?(prev, seq)
+        _ -> true
+      end
+
+    cond do
+      not in_order? ->
+        {{:reject, :out_of_order}, arb}
+
+      count + 1 >= arb.takeover_packets ->
+        take(arb, source, cid, priority, now)
+
+      true ->
+        challenger = %{source: source, cid: cid, count: count + 1, seqs: Map.put(seqs, u, seq)}
+        {{:reject, :not_active}, %{arb | challenger: challenger}}
+    end
   end
 
   defp take(arb, source, cid, priority, now) do

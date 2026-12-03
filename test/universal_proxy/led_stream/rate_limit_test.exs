@@ -40,6 +40,12 @@ defmodule UniversalProxy.LedStream.RateLimitTest do
     assert {[:ok], _} = spend(rl, :ip, 1_100, 1)
   end
 
+  test "works on a negative monotonic clock" do
+    rl = limiter(rate: 10, burst: 1)
+    {[:ok, :limited], rl} = spend(rl, :ip, -50_000, 2)
+    assert {[:ok], _} = spend(rl, :ip, -49_900, 1)
+  end
+
   test "keys are independent and bounded" do
     rl = limiter(rate: 1, burst: 1, max_keys: 2)
     {[:ok], rl} = spend(rl, :a, 0, 1)

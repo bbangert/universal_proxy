@@ -199,17 +199,20 @@ defmodule UniversalProxy.LedStream.SessionTest do
     test "a terminated/data toggler gets at most one restore per restore_interval_ms" do
       s = streaming()
 
+      # Each cycle ticks at the end of the 1 000 ms grace, so without the
+      # restore_interval_ms cap every cycle would issue a restore.
       {_s, restores} =
         Enum.reduce(0..59, {s, 0}, fn i, {s, n} ->
-          t = i * 1_000
+          t = i * 1_100
           {s, e1} = Session.handle(s, :terminated, t)
-          {s, e2} = Session.handle(s, :tick, t + 999)
-          {s, e3} = Session.handle(s, {:frame, [{@g, @red}]}, t + 999)
+          {s, e2} = Session.handle(s, :tick, t + 1_000)
+          {s, e3} = Session.handle(s, {:frame, [{@g, @red}]}, t + 1_050)
           count = Enum.count(e1 ++ e2 ++ e3, &match?({:restore, _, _}, &1))
           {s, n + count}
         end)
 
-      assert restores <= div(60_000, 5_000) + 1
+      assert restores >= 1
+      assert restores <= div(66_000, 5_000) + 1
     end
 
     test "a stream ending with the mesh down restores once it is back" do
@@ -244,7 +247,32 @@ defmodule UniversalProxy.LedStream.SessionTest do
       assert {s, []} = Session.handle(s, {:restore_failed, 3, :not_ready}, 2_000)
       assert Session.next_tick_at(s) == 7_000
       assert {^s, []} = Session.handle(s, :tick, 6_999)
-      assert {_, [{:restore, 3, @snap}]} = Session.handle(s, :tick, 7_000)
+      # The retry is a new request with a new id; a late answer to 3 is stale.
+      assert {s, [{:restore, 4, @snap}]} = Session.handle(s, :tick, 7_000)
+      assert {^s, []} = Session.handle(s, {:restore_confirmed, 3}, 7_001)
+    end
+
+    test "a failed restore's retry still waits restore_interval_ms after the last issue" do
+      s = restoring(retry_ms: 100)
+      {s, []} = Session.handle(s, {:restore_failed, 3, :x}, 1_000)
+      assert Session.next_tick_at(s) == 6_000
+      assert {^s, []} = Session.handle(s, :tick, 5_999)
+      assert {_, [{:restore, 4, @snap}]} = Session.handle(s, :tick, 6_000)
+    end
+
+    test "works on a negative monotonic clock: the first restore waits only the grace" do
+      t0 = -10_000
+
+      {s, _} =
+        run(new(), [{:frame, [{@g, @red}]}, {:snapshot_taken, 1, @snap}, {:persisted, 2}], t0)
+
+      {s, [:stop_sending]} = Session.handle(s, :terminated, t0)
+      assert Session.next_tick_at(s) == t0 + 1_000
+      assert {s, [{:restore, 3, @snap}]} = Session.handle(s, :tick, t0 + 1_000)
+      # ...and the next one is spaced from it, not from 0.
+      {s, _} = Session.handle(s, {:frame, [{@g, @red}]}, t0 + 1_100)
+      {s, [:stop_sending]} = Session.handle(s, :terminated, t0 + 1_200)
+      assert Session.next_tick_at(s) == t0 + 6_000
     end
 
     test "no tick is requested while a retry is blocked by the mesh being down" do
@@ -329,6 +357,14 @@ defmodule UniversalProxy.LedStream.SessionTest do
       assert {_, _, [{:exclude, [@n4]}, {:persist, _, _}]} = Session.release(s, ["m4"], 0)
     end
 
+    test "a stream that ends on the tick a persist retry falls due doesn't re-persist" do
+      {_, s, _} = Session.release(streaming(), ["m1", "m4"], 0)
+      {s, []} = Session.handle(s, {:persist_failed, 3, :x}, 0)
+      # Silence (2 500) and the persist retry (5 000) are both due by now.
+      assert {s, [:stop_sending, :clear_snapshot]} = Session.handle(s, :tick, 5_000)
+      assert Session.snapshot(s) == nil
+    end
+
     test "with everything released the session holds until the stream ends" do
       {_, s, _} = Session.release(streaming(), ["m1", "m4"], 0)
       assert Session.active_dests(s) == []
@@ -351,9 +387,10 @@ defmodule UniversalProxy.LedStream.SessionTest do
 
     test "during a pending restore: persist only" do
       {s, _} = Session.handle(streaming(), :terminated, 0)
-      assert {%{"m1" => :s1}, s, [{:persist, 4, snap}]} = Session.release(s, ["m1"], 10)
+      assert {%{"m1" => :s1}, s, [{:persist, 3, snap}]} = Session.release(s, ["m1"], 10)
       assert snap.bulbs == Map.delete(@snap.bulbs, "m1")
-      assert {_, [{:restore, 3, ^snap}]} = Session.handle(s, :tick, 1_000)
+      # The pending restore takes its id when issued, after the persist's.
+      assert {_, [{:restore, 4, ^snap}]} = Session.handle(s, :tick, 1_000)
     end
 
     test "releasing every bulb during restore ends the session" do
@@ -521,14 +558,45 @@ defmodule UniversalProxy.LedStream.SessionTest do
             up? <- boolean(),
             steps <- list_of(tuple({integer(0..2_000), events}), max_length: 50)
           ) do
-      {:ok, s} = Session.new([@g, @n4], mesh_up?: up?)
-      model = %{s: s, now: 0, ids: %{}, last_id: 0, restore: nil, last_restore_at: nil, up?: up?}
-
-      Enum.reduce(steps, model, fn {gap, event}, m ->
-        m = %{m | now: m.now + gap}
-        prop_step(m, resolve(event, m))
-      end)
+      run_model(up?, steps)
     end
+  end
+
+  test "invariants: regression sequence from CI (release while streaming, then entry)" do
+    snap2 = %{
+      bulbs: %{"m1" => 1, "m2" => 2},
+      dests: %{@g => ["m1", "m2"], {:node, "m2"} => ["m2"]}
+    }
+
+    snap3 = %{bulbs: %{"m1" => 1}, dests: %{@g => ["m1", "m2"], @n4 => ["m1"]}}
+
+    run_model(true, [
+      {1303, {:frame, [{{:node, "m2"}, @red}, {@g, @red}]}},
+      {1052, {{:snapshot_taken, :current}, snap2}},
+      {90, {:persisted, :current}},
+      {1562, :tick},
+      {1005, {:release, ["m2"]}},
+      {1731, :tick},
+      {1749, {:restore_failed, 10}},
+      {353, {:restore_failed, 7}},
+      {1556, {:snapshot_failed, :current}},
+      {97, {:restore_failed, 4}},
+      {376, {:persist_failed, :current}},
+      {165, {{:snapshot_taken, :current}, snap3}},
+      {1877, {{:snapshot_taken, 5}, snap2}},
+      {1523, {:restore_confirmed, :current}},
+      {235, {:persist_failed, 11}}
+    ])
+  end
+
+  defp run_model(up?, steps) do
+    {:ok, s} = Session.new([@g, @n4], mesh_up?: up?)
+    model = %{s: s, now: 0, ids: %{}, last_id: 0, restore: nil, last_restore_at: nil, up?: up?}
+
+    Enum.reduce(steps, model, fn {gap, event}, m ->
+      m = %{m | now: m.now + gap}
+      prop_step(m, resolve(event, m))
+    end)
   end
 
   defp resolve({{kind, :current}, snap}, m), do: {kind, id_for(kind, m), snap}

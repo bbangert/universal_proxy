@@ -43,6 +43,13 @@ defmodule UniversalProxy.LedStream.SourceArbiterTest do
       assert SourceArbiter.active(a) == {@ip_a, :ddp}
     end
 
+    test "works on a negative monotonic clock" do
+      t = -5_000_000
+      {:took_over, a} = SourceArbiter.admit_ddp(arb(takeover_ms: 1_000), @ip_a, t)
+      assert {{:reject, :not_active}, a} = SourceArbiter.admit_ddp(a, @ip_b, t + 999)
+      assert {:took_over, _} = SourceArbiter.admit_ddp(a, @ip_b, t + 1_000)
+    end
+
     test "takeover once the active source has been silent for takeover_ms" do
       {:took_over, a} = SourceArbiter.admit_ddp(arb(takeover_ms: 1_000), @ip_a, 0)
       assert {{:reject, :not_active}, a} = e131(a, @ip_b, [priority: 0], 999)
@@ -109,6 +116,46 @@ defmodule UniversalProxy.LedStream.SourceArbiterTest do
       {results, a} = e131_n(a, @ip_b, [priority: 150, seq: 5], 4, 22)
       assert List.last(results) == :took_over
       assert SourceArbiter.active(a) == {@ip_b, :e131}
+    end
+
+    test "the challenger's own non-qualifying packet breaks its streak" do
+      {:took_over, a} = e131(arb(), @ip_a, [cid: @cid_a, priority: 100], 0)
+      {results, a} = e131_n(a, @ip_b, [priority: 150], 4, 10)
+      assert Enum.all?(results, &(&1 == {:reject, :not_active}))
+      {{:reject, :not_active}, a} = e131(a, @ip_b, [priority: 100, seq: 4], 20)
+      assert {{:reject, :not_active}, a} = e131(a, @ip_b, [priority: 150, seq: 5], 21)
+      assert SourceArbiter.active(a) == {@ip_a, :e131}
+      # ...but active-source traffic in between doesn't.
+      {_, a} = e131_n(a, @ip_b, [priority: 150, seq: 6], 3, 30)
+      {:accept, a} = e131(a, @ip_a, [cid: @cid_a, seq: 1], 40)
+      assert {:took_over, _} = e131(a, @ip_b, [priority: 150, seq: 9], 41)
+    end
+
+    test "repeated or out-of-order challenger packets don't count" do
+      {:took_over, a} = e131(arb(), @ip_a, [cid: @cid_a, priority: 100], 0)
+
+      {results, a} =
+        Enum.map_reduce(1..10, a, fn i, a -> e131(a, @ip_b, [priority: 150, seq: 10], i) end)
+
+      assert hd(results) == {:reject, :not_active}
+      assert Enum.all?(tl(results), &(&1 == {:reject, :out_of_order}))
+      assert SourceArbiter.active(a) == {@ip_a, :e131}
+      # In-order packets still count from where the streak stands (1).
+      {results, a} = e131_n(a, @ip_b, [priority: 150, seq: 11], 4, 20)
+      assert List.last(results) == :took_over
+      assert SourceArbiter.active(a) == {@ip_b, :e131}
+    end
+
+    test "challenger packets don't advance the active source's sequence state" do
+      # B (later active) sent seq 50..53 as a challenger; once it takes over,
+      # its own next packets are judged afresh by the main tracker.
+      {:took_over, a} = e131(arb(takeover_packets: 2), @ip_a, [cid: @cid_a, priority: 100], 0)
+
+      {{:reject, :not_active}, a} =
+        e131(a, @ip_b, [priority: 150, seq: 50], 1)
+
+      {:took_over, a} = e131(a, @ip_b, [priority: 150, seq: 51], 2)
+      assert {:accept, _} = e131(a, @ip_b, [priority: 150, seq: 52], 3)
     end
 
     test "equal priority never takes over" do

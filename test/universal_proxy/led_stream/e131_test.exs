@@ -201,7 +201,9 @@ defmodule UniversalProxy.LedStream.E131Test do
             assert byte_size(p.data) == byte_size(pkt) - 126
             assert String.valid?(p.source_name)
             refute p.source_name =~ ~r/[[:cntrl:]]/u
-            assert is_boolean(p.terminated?) and is_boolean(p.force_sync?)
+            options = :binary.at(pkt, 112)
+            assert p.terminated? == ((options &&& 0x40) != 0)
+            assert p.force_sync? == ((options &&& 0x20) != 0)
 
           {:error, _} ->
             :ok
