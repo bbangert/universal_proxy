@@ -123,24 +123,27 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
 
     agent =
       start_supervised!(
-        {Agent,
-         fn ->
-           Map.merge(
-             %{
-               test: test,
-               set: %{},
-               group_set: [],
-               hears: [],
-               bulbs: %{},
-               clock: 0,
-               ids: @ids,
-               all_reads: 0,
-               on_all: & &1,
-               on_set: fn _mac, s -> s end
-             },
-             script
-           )
-         end}
+        Supervisor.child_spec(
+          {Agent,
+           fn ->
+             Map.merge(
+               %{
+                 test: test,
+                 set: %{},
+                 group_set: [],
+                 hears: [],
+                 bulbs: %{},
+                 clock: 0,
+                 ids: @ids,
+                 all_reads: 0,
+                 on_all: & &1,
+                 on_set: fn _mac, s -> s end
+               },
+               script
+             )
+           end},
+          id: make_ref()
+        )
       )
 
     defaults = [
@@ -1765,6 +1768,496 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
       assert_received {:lights, {:group_set, 1, [on: false], _}}
       assert %{1 => true} = :sys.get_state(pid).views[{:bulb, @a}].dps
       refute Enum.any?(pushes(), &(&1.device_id == 5))
+    end
+  end
+
+  describe "LED stream" do
+    @state_a %{1 => true, 2 => 0, 3 => 500, 4 => 200}
+    @state_b %{1 => true, 2 => 1, 11 => <<120::16, 100, 80>>}
+    @state_c %{1 => false, 2 => 0}
+
+    # A Hub that answers each release at once with the commanded bulbs'
+    # states (or never, with `answer?: false`).
+    defp releasing(states, answer? \\ true) do
+      test = self()
+
+      fn macs, {pid, tag} ->
+        send(test, {:release, macs, {pid, tag}})
+        if answer?, do: send(pid, {tag, {:ok, Map.take(states, macs)}})
+        :ok
+      end
+    end
+
+    defp hold(pid, held, streaming \\ []) do
+      Commander.streaming(%{streaming: streaming, held: held}, pid)
+      :sys.get_state(pid)
+    end
+
+    test "led_snapshot reads the kept view, else the saved state, else nil (never Lights)" do
+      {pid, agent} = start()
+      Commander.command(cmd({:bulb, @a}, warm_full_on()), pid)
+      idle(pid)
+      Agent.update(agent, &put_in(&1.bulbs[@c], %{dps: %{1 => false, 2 => 1, 99 => 1}}))
+      :sys.replace_state(pid, &put_in(&1.saved[@b], %{1 => false, 2 => 1, 99 => 1}))
+      flush_lights_status()
+
+      assert {:ok, %{@a => a, @b => %{1 => false, 2 => 1}, @c => nil}} =
+               Commander.led_snapshot([@a, @b, @c], pid)
+
+      assert %{1 => true, 2 => 0, 3 => 1000, 4 => 0} = a
+      refute_received {:lights, {:status, _}}
+
+      GenServer.stop(pid)
+      assert {:error, :unavailable} = Commander.led_snapshot([@a], pid)
+    end
+
+    test "restore sends each bulb its state and answers once all went out" do
+      {pid, _agent} = start()
+      states = %{@a => @state_a, @c => @state_c, "NOT-IN-MESH" => @state_b}
+      Commander.restore(states, {self(), :restored}, pid)
+
+      assert_receive {:restored, :ok}, 2_000
+      idle(pid)
+
+      assert Enum.sort(sets()) ==
+               Enum.sort([
+                 {@a, [brightness: 500]},
+                 {@a, [on: true, mode: :white, temp: 200]},
+                 {@c, [mode: :white, on: false]}
+               ])
+    end
+
+    test "restore entries that aren't a MAC and a DP map are skipped" do
+      {pid, _agent} = start()
+      Commander.restore(%{@a => @state_a, @c => :junk, 7 => @state_b}, {self(), :restored}, pid)
+      assert_receive {:restored, :ok}, 2_000
+      idle(pid)
+      assert Enum.map(sets(), &elem(&1, 0)) |> Enum.uniq() == [@a]
+    end
+
+    test "a bulb whose restore frame fails is reported" do
+      {pid, _agent} = start(script: %{set: %{@a => [{:error, :boom}]}})
+      Commander.restore(%{@a => @state_a, @c => @state_c}, {self(), :restored}, pid)
+      assert_receive {:restored, {:error, {:failed, [@a]}}}, 2_000
+    end
+
+    test "an empty restore answers at once" do
+      {pid, _agent} = start()
+      Commander.restore(%{}, {self(), :restored}, pid)
+      assert_receive {:restored, :ok}, 2_000
+    end
+
+    test "a cancelled restore sends nothing more and never answers" do
+      {pid, _agent} = start(script: %{refuse_until: now() + 60_000})
+      Commander.restore(%{@a => @state_a}, {self(), :restored}, pid)
+      Commander.cancel_restore({self(), :restored}, pid)
+      assert idle(pid).restores == %{}
+      refute_received {:restored, _}
+    end
+
+    test "the restores of a process that died are cancelled and its monitor dropped" do
+      {pid, _agent} = start(script: %{refuse_until: now() + 60_000})
+      owner = spawn(fn -> Process.sleep(:infinity) end)
+      Commander.restore(%{@a => @state_a}, {owner, :restored}, pid)
+      assert %{restore_monitors: %{^owner => _}} = :sys.get_state(pid)
+
+      Process.exit(owner, :kill)
+      assert %{restores: restores, restore_monitors: monitors} = idle(pid)
+      assert restores == %{}
+      assert monitors == %{}
+    end
+
+    test "an HA command supersedes a pending restore, which counts as done" do
+      {pid, _agent} = start(script: %{refuse_until: now() + 200})
+      Commander.restore(%{@a => @state_a}, {self(), :restored}, pid)
+      Commander.command(cmd({:bulb, @a}, on()), pid)
+      assert_receive {:restored, :ok}, 2_000
+    end
+
+    test "a command for a held bulb releases it and goes out in full over its snapshot" do
+      {pid, _agent} = start(release: releasing(%{@a => @state_a}))
+      hold(pid, [@a], [@a])
+
+      Commander.command(cmd({:bulb, @a}, %Req{has_brightness: true, brightness: 1.0}), pid)
+      assert_receive {:release, [@a], _}, 2_000
+      idle(pid)
+
+      assert sets() == [
+               {@a, [on: true, mode: :white, temp: 200]},
+               {@a, [brightness: 1000]}
+             ]
+
+      refute MapSet.member?(:sys.get_state(pid).led_held, @a)
+    end
+
+    test "a group member's command releases only that bulb; the group's rest is the Hub's" do
+      states = %{@a => @state_a, @b => @state_b, @c => @state_c}
+      {pid, _agent} = start(release: releasing(states))
+      hold(pid, [@a, @b, @c], [@a, @b, @c])
+
+      Commander.command(cmd({:bulb, @a}, %Req{has_state: true, state: false}), pid)
+      assert_receive {:release, [@a], _}, 2_000
+      idle(pid)
+
+      assert sets() == [{@a, [mode: :white, on: false]}]
+      assert :sys.get_state(pid).led_held == MapSet.new([@b, @c])
+    end
+
+    test "a group command with a held member releases its members and sets the mode" do
+      {pid, _agent} = start(release: releasing(%{@a => @state_a}))
+      hold(pid, [@a])
+
+      Commander.command(cmd({:group, 1}, on()), pid)
+      assert_receive {:release, [@a, @b, @c], _}, 2_000
+      assert_receive {:lights, {:group_set, 1, [on: true, mode: :white], [ack: true]}}, 2_000
+    end
+
+    test "a command for a bulb the stream doesn't hold never calls it" do
+      {pid, _agent} = start(release: releasing(%{}))
+      hold(pid, [@b])
+      Commander.command(cmd({:bulb, @a}, on()), pid)
+      idle(pid)
+      refute_received {:release, _, _}
+      assert sets() == [{@a, [on: true]}]
+    end
+
+    test "the Commander never waits on the Hub: other bulbs' commands go on meanwhile" do
+      {pid, _agent} = start(release: releasing(%{}, false), release_timeout_ms: 60_000)
+      hold(pid, [@a], [@a])
+
+      Commander.command(cmd({:bulb, @a}, on()), pid)
+      assert_receive {:release, [@a], _}, 2_000
+      Commander.command(cmd({:bulb, @c}, on(), 78), pid)
+      idle(pid)
+      assert sets() == [{@c, [on: true]}]
+    end
+
+    test "commands for a bulb being released wait behind it, then go out in order" do
+      test = self()
+      release = fn macs, reply_to -> send(test, {:release, macs, reply_to}) end
+      {pid, _agent} = start(release: release, release_timeout_ms: 60_000)
+      hold(pid, [@a], [@a])
+
+      Commander.command(cmd({:bulb, @a}, on()), pid)
+      assert_receive {:release, [@a], {^pid, tag}}, 2_000
+      Commander.command(cmd({:bulb, @a}, %Req{has_brightness: true, brightness: 1.0}, 78), pid)
+      idle(pid)
+      assert sets() == []
+      refute_received {:release, _, _}
+
+      send(pid, {tag, {:ok, %{@a => @state_a}}})
+      idle(pid)
+      assert List.last(sets()) == {@a, [brightness: 1000]}
+    end
+
+    test "no answer in time: the command goes out anyway; a late answer re-sends it in full" do
+      test = self()
+      release = fn macs, reply_to -> send(test, {:release, macs, reply_to}) end
+      {pid, _agent} = start(release: release, release_timeout_ms: 50)
+      hold(pid, [@a], [@a])
+
+      Commander.command(cmd({:bulb, @a}, warm_full_on()), pid)
+      assert_receive {:release, [@a], {^pid, tag}}, 2_000
+      Process.sleep(80)
+      idle(pid)
+      first = sets()
+      assert first != []
+      assert %{unreleased: %{@a => _}} = :sys.get_state(pid)
+
+      # Music frames may have landed after it: the bulb gets what HA was
+      # last told again, in full, out of music mode.
+      send(pid, {tag, {:ok, %{@a => @state_a}}})
+      idle(pid)
+      again = sets()
+      assert {@a, [on: true, mode: :white, temp: _]} = hd(again)
+      assert %{unreleased: unreleased, late: late} = :sys.get_state(pid)
+      assert unreleased == %{} and late == %{}
+    end
+
+    test "an unanswered bulb held again gets the release again, at most once per timeout" do
+      test = self()
+      release = fn macs, reply_to -> send(test, {:release, macs, reply_to}) end
+      {pid, _agent} = start(release: release, release_timeout_ms: 50)
+      hold(pid, [@a], [@a])
+      Commander.command(cmd({:bulb, @a}, on()), pid)
+      assert_receive {:release, [@a], _}, 2_000
+      Process.sleep(80)
+      idle(pid)
+
+      # A Hub (restarted, recovering its snapshot) reports A held again.
+      Process.sleep(60)
+      assert %{led_held: held} = hold(pid, [@a])
+      refute MapSet.member?(held, @a)
+      assert_receive {:release, [@a], _}, 2_000
+      hold(pid, [@a])
+      refute_received {:release, _, _}
+
+      # Once the stream no longer holds it, nothing more is needed.
+      assert %{unreleased: unreleased, late: late} = hold(pid, [])
+      assert unreleased == %{} and late == %{}
+    end
+
+    test "a restore skips a bulb an HA command is taking back" do
+      {pid, _agent} =
+        start(release: releasing(%{}, false), release_timeout_ms: 60_000)
+
+      hold(pid, [@a], [@a])
+      Commander.command(cmd({:bulb, @a}, on()), pid)
+      assert_receive {:release, [@a], _}, 2_000
+
+      Commander.restore(%{@a => @state_a, @c => @state_c}, {self(), :restored}, pid)
+      assert_receive {:restored, :ok}, 2_000
+      idle(pid)
+      assert Enum.map(sets(), &elem(&1, 0)) |> Enum.uniq() == [@c]
+    end
+
+    defp flush_lights_status do
+      receive do
+        {:lights, {:status, _}} -> flush_lights_status()
+      after
+        0 -> :ok
+      end
+    end
+
+    test "statuses of held bulbs (music mode) don't touch their views" do
+      {pid, _agent} = start()
+      Commander.command(cmd({:bulb, @a}, warm_full_on()), pid)
+      idle(pid)
+      hold(pid, [@a], [@a])
+      music = %{1 => true, 2 => 3}
+      send(pid, {:tuya_mesh_status, status([{@a, music, now() + 1_000}])})
+      :sys.get_state(pid)
+
+      assert {:ok, %{@a => %{2 => 0, 3 => 1000}}} = Commander.led_snapshot([@a], pid)
+    end
+
+    test "led_snapshot of a group member the mesh doesn't know is nil" do
+      {pid, _agent} = start()
+      assert {:ok, %{"NOT-IN-MESH" => nil}} = Commander.led_snapshot(["NOT-IN-MESH"], pid)
+    end
+
+    test "with no :release option, the reporting Hub's own release is used" do
+      {pid, _agent} = start()
+      test = self()
+      release = fn macs, reply_to -> send(test, {:hub_release, macs, reply_to}) end
+      Commander.streaming(%{streaming: [@a], held: [@a], release: release}, pid)
+      Commander.command(cmd({:bulb, @a}, on()), pid)
+      assert_receive {:hub_release, [@a], {^pid, _tag}}, 2_000
+    end
+
+    test "with no way to release, a held bulb's command waits out the timeout, then goes" do
+      {pid, _agent} = start(release_timeout_ms: 50)
+      hold(pid, [@a], [@a])
+      Commander.command(cmd({:bulb, @a}, on()), pid)
+      assert_receive {:lights, {:set, @a, _, _}}, 2_000
+    end
+
+    test "a restarted Commander holds nothing until the Hub reports again" do
+      {pid, _agent} = start(release: releasing(%{@a => @state_a}))
+      hold(pid, [@a], [@a])
+      GenServer.stop(pid)
+
+      {pid2, _agent} = start(release: releasing(%{@a => @state_a}))
+      assert MapSet.size(:sys.get_state(pid2).led_held) == 0
+
+      # The Hub re-pushes its overlay every few seconds; once it has,
+      # commands for the bulb release it again.
+      hold(pid2, [@a], [@a])
+      Commander.command(cmd({:bulb, @a}, on()), pid2)
+      assert_receive {:release, [@a], _}, 2_000
+    end
+
+    defp hub_process, do: spawn(fn -> Process.sleep(:infinity) end)
+
+    # The Hub's death reaches the Commander as a DOWN, in no order with
+    # this process's messages: wait until it has.
+    defp kill_hub(pid, hub) do
+      Process.exit(hub, :kill)
+      wait_until(fn -> :sys.get_state(pid).led_owner == nil end)
+    end
+
+    defp wait_until(fun, tries \\ 200) do
+      cond do
+        fun.() -> :ok
+        tries == 0 -> flunk("condition never held")
+        true -> Process.sleep(5) && wait_until(fun, tries - 1)
+      end
+    end
+
+    defp hold_for(pid, hub, held, streaming) do
+      Commander.streaming(%{streaming: streaming, held: held, owner: hub}, pid)
+      :sys.get_state(pid)
+    end
+
+    test "the Hub going away: nothing stays held or Streaming, commands go out at once" do
+      {pid, _agent} =
+        start(release: releasing(%{}, false), release_timeout_ms: 60_000, push_debounce_ms: 1)
+
+      hub = hub_process()
+      hold_for(pid, hub, [@a], [@a])
+      kill_hub(pid, hub)
+
+      state = idle(pid)
+      assert MapSet.size(state.led_held) == 0
+      assert MapSet.size(state.led_streaming) == 0
+
+      Commander.command(cmd({:bulb, @a}, on()), pid)
+      idle(pid)
+      refute_received {:release, _, _}
+      # Out of music mode, in full.
+      assert [{@a, [on: true, mode: _] ++ _} | _] = sets()
+    end
+
+    test "after the Hub went away, its bulbs commanded meanwhile are released from the next" do
+      {pid, _agent} = start(release: releasing(%{@a => @state_a}), release_timeout_ms: 50)
+      hub = hub_process()
+      hold_for(pid, hub, [@a], [@a])
+      kill_hub(pid, hub)
+      idle(pid)
+      Commander.command(cmd({:bulb, @a}, on()), pid)
+      idle(pid)
+
+      # A restarting Hub recovers a snapshot that still holds A: its
+      # restore skips A, and A is released from it.
+      hub2 = hub_process()
+      hold_for(pid, hub2, [@a], [])
+      assert_receive {:release, [@a], _}, 2_000
+      Commander.restore(%{@a => @state_a}, {self(), :restored}, pid)
+      assert_receive {:restored, :ok}, 2_000
+    end
+
+    test "a pending release whose Hub goes away is not waited out" do
+      {pid, _agent} = start(release: releasing(%{}, false), release_timeout_ms: 60_000)
+      hub = hub_process()
+      hold_for(pid, hub, [@a], [@a])
+      Commander.command(cmd({:bulb, @a}, on()), pid)
+      assert_receive {:release, [@a], _}, 2_000
+      kill_hub(pid, hub)
+      idle(pid)
+      assert sets() != []
+    end
+
+    test "a restore of a bulb restored and then commanded since is stale: skipped" do
+      {pid, _agent} = start()
+      hold(pid, [@a], [@a])
+      hold(pid, [@a], [])
+      Commander.restore(%{@a => @state_a}, {self(), :restored}, pid)
+      assert_receive {:restored, :ok}, 2_000
+      idle(pid)
+      hold(pid, [], [])
+      Commander.command(cmd({:bulb, @a}, on()), pid)
+      idle(pid)
+      sets()
+
+      # A restarted Hub that never got its clear restores the same snapshot.
+      Commander.restore(%{@a => @state_a}, {self(), :restored}, pid)
+      assert_receive {:restored, :ok}, 2_000
+      idle(pid)
+      assert sets() == []
+
+      # A new stream of the bulb starts over.
+      hold(pid, [@a], [@a])
+      hold(pid, [@a], [])
+      Commander.restore(%{@a => @state_a}, {self(), :restored}, pid)
+      assert_receive {:restored, :ok}, 2_000
+      idle(pid)
+      assert sets() != []
+    end
+
+    test "a failed command to a released bulb is retried in full until it goes out" do
+      {pid, _agent} =
+        start(
+          release: releasing(%{@a => @state_a}),
+          owed_retry_ms: 20,
+          script: %{set: %{@a => [{:error, :boom}, {:error, :boom}]}}
+        )
+
+      hold(pid, [@a], [@a])
+      Commander.command(cmd({:bulb, @a}, %Req{has_state: true, state: false}), pid)
+      assert_receive {:release, [@a], _}, 2_000
+
+      # Two failures, then the full state goes out.
+      assert_receive {:lights, {:set, @a, [mode: :white, on: false], _}}, 2_000
+      assert_receive {:lights, {:set, @a, [mode: :white, on: false], _}}, 2_000
+      assert_receive {:lights, {:set, @a, [mode: :white, on: false], _}}, 2_000
+      Process.sleep(50)
+      assert idle(pid).owed == %{}
+      refute_received {:lights, {:set, @a, _, _}}
+    end
+
+    test "a let-go group member whose diverted direct send failed is still owed and retried" do
+      {pid, _agent} =
+        start(
+          release: releasing(%{@a => @state_a, @b => @state_b, @c => @state_a}),
+          owed_retry_ms: 20,
+          retry_ms: 100,
+          script: %{group_set: [{:error, :busy}], set: %{@a => [{:error, :not_ready}]}}
+        )
+
+      hold(pid, [@a, @b, @c], [@a, @b, @c])
+      Commander.command(cmd({:group, 1}, on()), pid)
+      assert_receive {:release, _, _}, 2_000
+      assert_receive {:lights, {:group_set, 1, _, _}}, 2_000
+
+      # B's newer command diverts the group's frames to A and C directly;
+      # A's fails.
+      Commander.command(cmd({:bulb, @b}, %Req{has_state: true, state: false}), pid)
+      assert_receive {:lights, {:set, @a, _, _}}, 2_000
+
+      # A is sent its state again, then owes nothing.
+      assert_receive {:lights, {:set, @a, _, _}}, 2_000
+      idle(pid)
+      Process.sleep(50)
+      assert idle(pid).owed == %{}
+    end
+
+    test "statuses of a bulb being released, or just released, don't touch its view" do
+      test = self()
+      release = fn macs, reply_to -> send(test, {:release, macs, reply_to}) end
+      {pid, _agent} = start(release: release, release_timeout_ms: 60_000)
+      Commander.command(cmd({:bulb, @a}, warm_full_on()), pid)
+      idle(pid)
+      hold(pid, [@a], [@a])
+
+      Commander.command(cmd({:bulb, @a}, %Req{has_brightness: true, brightness: 0.5}), pid)
+      assert_receive {:release, [@a], {^pid, tag}}, 2_000
+      music = %{1 => true, 2 => 3, 3 => 10}
+      send(pid, {:tuya_mesh_status, status([{@a, music, now() + 1_000}])})
+      assert {:ok, %{@a => %{2 => 0, 3 => 1000}}} = Commander.led_snapshot([@a], pid)
+
+      send(pid, {tag, {:ok, %{@a => @state_a}}})
+      idle(pid)
+      send(pid, {:tuya_mesh_status, status([{@a, music, now() + 2_000}])})
+      assert {:ok, %{@a => %{2 => 0}}} = Commander.led_snapshot([@a], pid)
+    end
+
+    test "a timed-out release lets a queued group command release the group's other held bulbs" do
+      test = self()
+      release = fn macs, reply_to -> send(test, {:release, macs, reply_to}) end
+      {pid, _agent} = start(release: release, release_timeout_ms: 50)
+      hold(pid, [@a, @b], [@a, @b])
+
+      Commander.command(cmd({:bulb, @a}, on()), pid)
+      assert_receive {:release, [@a], _}, 2_000
+      Commander.command(cmd({:group, 1}, on(), 78), pid)
+      assert_receive {:release, macs, _}, 2_000
+      assert @b in macs
+    end
+
+    test "streaming bulbs and their groups are pushed with the Streaming effect" do
+      {pid, _agent} = start(push_debounce_ms: 1)
+      Commander.command(cmd({:bulb, @a}, warm_full_on()), pid)
+      idle(pid)
+      flushed(pid)
+      pushes()
+
+      hold(pid, [@a], [@a])
+      flushed(pid)
+      assert %LightStateResponse{effect: "Streaming"} = last_push(pushes(), 5)
+
+      hold(pid, [], [])
+      flushed(pid)
+      assert %LightStateResponse{effect: ""} = last_push(pushes(), 5)
     end
   end
 end

@@ -1,5 +1,6 @@
 defmodule UniversalProxy.TuyaMesh.CommandsTest do
   use ExUnit.Case, async: true
+  use ExUnitProperties
 
   alias Espex.Proto.LightCommandRequest, as: Req
   alias UniversalProxy.TuyaBeaconMesh.{Control, Dp}
@@ -541,5 +542,93 @@ defmodule UniversalProxy.TuyaMesh.CommandsTest do
       :temp, r -> %{r | has_color_temperature: true, color_temperature: 300.0}
       :rgb, r -> %{r | has_rgb: true, red: 1.0, green: 0.2, blue: 0.0}
     end)
+  end
+
+  describe "restore" do
+    test "an on white bulb: on, mode, temperature, then brightness" do
+      dps = %{1 => true, 2 => 0, 3 => 640, 4 => 200, 13 => <<0, 0, 0, 100, 100>>}
+
+      assert Commands.restore_batches(dps) == [
+               [on: true, mode: :white, temp: 200],
+               [brightness: 640]
+             ]
+    end
+
+    test "an on colour bulb: one frame, with the colour" do
+      dps = %{1 => true, 2 => 1, 3 => 10, 11 => <<240::16, 90, 55>>}
+      assert Commands.restore_batches(dps) == [[on: true, mode: :colour, colour: {240, 90, 55}]]
+    end
+
+    test "colour mode without a readable colour restores white" do
+      assert Commands.restore_entries(%{1 => true, 2 => 1}) == [on: true, mode: :white]
+    end
+
+    test "an off bulb: mode, then off, in one frame" do
+      assert Commands.restore_batches(%{1 => false, 2 => 1, 11 => <<1::16, 2, 3>>, 3 => 500}) ==
+               [[mode: :colour, on: false]]
+    end
+
+    test "scene mode is kept; music or unknown modes restore white" do
+      assert Commands.restore_entries(%{1 => true, 2 => 2, 3 => 900}) == [on: true, mode: :scene]
+      assert Commands.restore_entries(%{1 => true, 2 => 3}) == [on: true, mode: :white]
+      assert Commands.restore_entries(%{1 => true}) == [on: true, mode: :white]
+    end
+
+    test "an unknown state only leaves music mode" do
+      assert Commands.restore_batches(nil) == [[mode: :white]]
+      assert Commands.restore_batches(%{2 => 0}) == [[mode: :white]]
+    end
+
+    # Any state a snapshot can hold (stored by another build, or odd
+    # values a bulb reported): every frame encodes and fits 16 bytes, and
+    # none is music mode.
+    property "every restore frame, for any stored state, encodes within 16 bytes" do
+      check all(dps <- one_of([constant(nil), dps_gen()]), max_runs: 500) do
+        batches = Commands.restore_batches(dps)
+        assert batches != []
+        assert_fits(batches)
+
+        for batch <- batches, do: refute(Keyword.get(batch, :mode) == :music)
+      end
+    end
+
+    defp dps_gen do
+      odd = one_of([integer(), boolean(), binary(), constant(nil), float()])
+
+      fixed_map(%{
+        1 => one_of([boolean(), odd]),
+        2 => one_of([integer(0..3), odd]),
+        3 => one_of([integer(0..1000), odd]),
+        4 => one_of([integer(0..1000), odd]),
+        11 =>
+          one_of([
+            bind({integer(0..359), integer(0..100), integer(0..255)}, fn {h, sat, v} ->
+              constant(<<h::16, sat, v>>)
+            end),
+            odd
+          ])
+      })
+      |> bind(fn full ->
+        bind(list_of(member_of([1, 2, 3, 4, 11])), fn drop ->
+          constant(Map.drop(full, drop))
+        end)
+      end)
+    end
+  end
+
+  describe "snapshot_dps/1" do
+    test "keeps the state DPs and drops a music mode" do
+      assert Commands.snapshot_dps(%{1 => true, 2 => 0, 3 => 500, 4 => 10, 99 => 1}) ==
+               %{1 => true, 2 => 0, 3 => 500, 4 => 10}
+
+      assert Commands.snapshot_dps(%{1 => true, 2 => 3, 3 => 500}) == %{1 => true, 3 => 500}
+    end
+
+    test "nothing usable is nil" do
+      assert Commands.snapshot_dps(nil) == nil
+      assert Commands.snapshot_dps(%{}) == nil
+      assert Commands.snapshot_dps(%{99 => 1}) == nil
+      assert Commands.snapshot_dps(:junk) == nil
+    end
   end
 end
