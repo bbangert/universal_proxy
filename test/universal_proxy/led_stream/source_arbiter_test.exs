@@ -667,11 +667,22 @@ defmodule UniversalProxy.LedStream.SourceArbiterTest do
   defp admit(a, :e131, ip, cid, seq, now),
     do: SourceArbiter.admit_e131(a, ip, pkt(cid: cid, seq: seq, priority: 200), now)
 
+  test "the smallest max_ips still lets a newcomer take over after silence" do
+    {:took_over, a} = SourceArbiter.admit_ddp(arb(max_ips: 2), @ip_a, 0)
+    {:accept, a} = SourceArbiter.admit_ddp(a, @ip_a, 1_000)
+    assert {:took_over, a} = SourceArbiter.admit_ddp(a, @ip_b, 3_000)
+    assert SourceArbiter.active(a) == {@ip_b, :ddp}
+  end
+
   test "validates options" do
     assert {:error, {:bad_option, :takeover_ms}} = SourceArbiter.new(takeover_ms: 0)
     assert {:error, {:bad_option, :takeover_packets}} = SourceArbiter.new(takeover_packets: 0)
     assert {:error, {:bad_option, :rate}} = SourceArbiter.new(rate: 0)
     assert {:error, {:bad_option, :max_ips}} = SourceArbiter.new(max_ips: 0)
+    # The active source's IP keeps its bucket: with one slot nobody else
+    # could ever be tracked, so no takeover after silence.
+    assert {:error, {:bad_option, :max_ips}} = SourceArbiter.new(max_ips: 1)
+    assert {:error, {:bad_option, :max_ips}} = SourceArbiter.new(max_ips: :many)
     assert {:error, {:bad_option, :global_rate}} = SourceArbiter.new(global_rate: 0)
     assert {:error, {:bad_option, :global_burst}} = SourceArbiter.new(global_burst: -1)
     assert {:error, {:bad_option, :terminate_packets}} = SourceArbiter.new(terminate_packets: 0)

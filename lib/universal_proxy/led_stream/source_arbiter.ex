@@ -158,14 +158,16 @@ defmodule UniversalProxy.LedStream.SourceArbiter do
   An arbiter. `opts`: `takeover_ms` (default 2 000), `takeover_packets`
   (5), `terminate_packets` (2), `terminate_window_ms` (1 000),
   `max_universes` (64), `universe_idle_ms` (2 000), `rate`, `burst`,
-  `max_ips` (per-IP limit, see `RateLimit.new/1`), `global_rate`,
+  `max_ips` (per-IP limit, see `RateLimit.new/1`; `max_ips` at least 2,
+  since the active source's IP keeps its slot), `global_rate`,
   `global_burst`, `ceiling_rate`, `ceiling_burst` (default the sums of
   the global and per-IP rates and bursts). `{:error, {:bad_option,
   key}}` on a bad value.
   """
   @spec new(keyword()) :: {:ok, t()} | {:error, {:bad_option, atom()}}
   def new(opts \\ []) when is_list(opts) do
-    with {:ok, limiter} <- limiter(opts, rate: :rate, burst: :burst, max_keys: :max_ips),
+    with {:ok, _} <- int_opt(opts, :max_ips, 64, 2, nil),
+         {:ok, limiter} <- limiter(opts, rate: :rate, burst: :burst, max_keys: :max_ips),
          {:ok, global} <-
            single(opts, :global_rate, :global_burst, 1_000, 200),
          {:ok, ceiling} <-
