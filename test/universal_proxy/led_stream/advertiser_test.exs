@@ -5,7 +5,7 @@ defmodule UniversalProxy.LedStream.AdvertiserTest do
   @moduletag :capture_log
   @moduletag :tmp_dir
 
-  alias UniversalProxy.LedStream.{Advertiser, Store}
+  alias UniversalProxy.LedStream.{Advertiser, ReceiversStub, Store}
 
   # Reports every call to the test (`:test_pid`); the add answers
   # `:add_result` (default `:ok`); with `:block_goodbye` set the goodbye
@@ -89,7 +89,8 @@ defmodule UniversalProxy.LedStream.AdvertiserTest do
         id: :store
       )
 
-    %{store: store, pubsub: pubsub, table: spawn_table()}
+    receivers = start_supervised!(ReceiversStub, id: :receivers)
+    %{store: store, pubsub: pubsub, table: spawn_table(), receivers: receivers}
   end
 
   # Timers reported to the test instead of armed: the test fires them.
@@ -108,6 +109,7 @@ defmodule UniversalProxy.LedStream.AdvertiserTest do
     defaults = [
       name: nil,
       store: ctx.store,
+      receivers: ctx.receivers,
       pubsub: ctx.pubsub,
       mdns_module: FakeMdns,
       config_fun: fn -> @config end,
@@ -219,77 +221,88 @@ defmodule UniversalProxy.LedStream.AdvertiserTest do
     end
   end
 
-  describe "settings reads" do
-    test "an unreadable Store is retried with backoff; nothing advertised meanwhile", ctx do
+  describe "the face's state: settings and the DDP receiver, rechecked" do
+    test "an unreadable Store is down: cleanup, then a recheck every :recheck_ms", ctx do
       store = :"led_adv_missing_#{System.unique_integer([:positive])}"
-      adv = start_advertiser!(ctx, store: store, settings_retry_ms: 10, max_settings_retry_ms: 20)
-
-      assert_receive {:timer, {:read_settings, _} = r1, 10}, 1_000
+      adv = start_off!(ctx, store: store, recheck_ms: 50)
+      assert_receive {:timer, {:recheck, _} = r1, 50}, 1_000
       send(adv, r1)
-      assert_receive {:timer, {:read_settings, _} = r2, 20}, 1_000
-      send(adv, r2)
-      assert_receive {:timer, {:read_settings, _}, 20}, 1_000
+      assert_receive {:timer, {:recheck, _}, 50}, 1_000
       sync(adv)
       refute_received {:mdns, _, _}
 
-      # The Store comes up under that name: its change notice reads again.
+      # The Store comes up under that name: its change notice checks again.
       true = Process.register(ctx.store, store)
       put(ctx, @on)
       assert calls(3) == @register
     end
 
-    test "notices during a failure don't climb the backoff faster than the retries", ctx do
-      store = :"led_adv_missing_#{System.unique_integer([:positive])}"
-      adv = start_advertiser!(ctx, store: store, settings_retry_ms: 10, max_settings_retry_ms: 80)
-      assert_receive {:timer, {:read_settings, _} = r1, 10}, 1_000
+    # The controller answers 404 for unreadable settings: so is the
+    # advertisement withdrawn, and back with the next good read.
+    test "registered, then the settings unreadable: withdrawn at once, back on a good read",
+         ctx do
+      stub = stub_store!({:ok, Map.merge(Store.defaults(), @on)})
+      adv = start_advertiser!(ctx, store: stub)
+      assert calls(3) == @register
 
-      for _ <- 1..3 do
-        Phoenix.PubSub.broadcast(
-          ctx.pubsub,
-          Store.topic(),
-          {:led_stream_store, :settings_changed}
-        )
-      end
+      :ok = StubStore.set(stub, {:error, :timeout})
+      send(adv, {:led_stream_store, :settings_changed})
+      assert calls(2) == @withdraw
 
+      :ok = StubStore.set(stub, {:ok, Map.merge(Store.defaults(), @on)})
+      send(adv, {:led_stream_store, :settings_changed})
+      assert calls(3) == @register
+    end
+
+    # The receivers' supervisor gave up (settings still on), or the
+    # socket isn't bound: found on the next recheck, either way.
+    test "the DDP receiver gone or unbound: withdrawn on the recheck, back when it is", ctx do
+      put(ctx, @on)
+      adv = start_advertiser!(ctx)
+      assert calls(3) == @register
+      assert_receive {:timer, {:recheck, _} = r1, 5_000}, 1_000
+
+      :ok = ReceiversStub.set_port(ctx.receivers, nil)
+      send(adv, r1)
+      assert calls(2) == @withdraw
+      assert_receive {:timer, {:recheck, _} = r2, 5_000}, 1_000
+
+      :ok = ReceiversStub.set_port(ctx.receivers, :none)
+      send(adv, r2)
+      assert_receive {:timer, {:recheck, _} = r3, 5_000}, 1_000
+      sync(adv)
+      refute_received {:mdns, _, _}
+
+      :ok = ReceiversStub.set_port(ctx.receivers, 4048)
+      send(adv, r3)
+      assert calls(3) == @register
+    end
+
+    test "no receivers manager running: down", ctx do
+      put(ctx, @on)
+      start_off!(ctx, receivers: :no_such_manager)
+    end
+
+    test "a notice checks without arming another recheck; a stale recheck does nothing",
+         ctx do
+      stub = stub_store!({:ok, Store.defaults()})
+      adv = start_off!(ctx, store: stub)
+      assert_receive :fetched, 1_000
+      assert_receive {:timer, {:recheck, _} = r1, 5_000}, 1_000
+
+      send(adv, {:led_stream_store, :settings_changed})
+      assert_receive :fetched, 1_000
       sync(adv)
       refute_received {:timer, _, _}
 
       send(adv, r1)
-      assert_receive {:timer, {:read_settings, _}, 20}, 1_000
-    end
-
-    test "a superseded retry doesn't read", ctx do
-      stub = stub_store!({:error, :unavailable})
-      adv = start_advertiser!(ctx, store: stub)
       assert_receive :fetched, 1_000
-      assert_receive {:timer, {:read_settings, _} = stale, 1_000}, 1_000
+      assert_receive {:timer, {:recheck, _}, 5_000}, 1_000
 
-      # The notice's read succeeds and supersedes the pending retry.
-      :ok = StubStore.set(stub, {:ok, Map.merge(Store.defaults(), @on)})
-      send(adv, {:led_stream_store, :settings_changed})
-      assert_receive :fetched, 1_000
-      assert calls(3) == @register
-
-      :ok = StubStore.set(stub, {:ok, Store.defaults()})
-      send(adv, stale)
+      # r1 is spent: sent again it reads nothing.
+      send(adv, r1)
       sync(adv)
       refute_received :fetched
-      refute_received {:mdns, _, _}
-    end
-
-    test "a read retry firing while off changes nothing", ctx do
-      stub = stub_store!({:ok, Store.defaults()})
-      adv = start_off!(ctx, store: stub)
-      assert_receive :fetched, 1_000
-
-      :ok = StubStore.set(stub, {:error, :timeout})
-      send(adv, {:led_stream_store, :settings_changed})
-      assert_receive {:timer, {:read_settings, _} = retry, 1_000}, 1_000
-
-      :ok = StubStore.set(stub, {:ok, Store.defaults()})
-      send(adv, retry)
-      assert_receive :fetched, 1_000
-      sync(adv)
       refute_received {:mdns, _, _}
     end
   end
@@ -446,10 +459,8 @@ defmodule UniversalProxy.LedStream.AdvertiserTest do
       assert calls(2) == @withdraw
     end
 
-    test "never registered (settings unread): nothing to withdraw", ctx do
-      store = :"led_adv_missing_#{System.unique_integer([:positive])}"
-      start_advertiser!(ctx, id: :advertiser, store: store)
-      assert_receive {:timer, {:read_settings, _}, _}, 1_000
+    test "never registered: nothing to withdraw", ctx do
+      start_off!(ctx, id: :advertiser)
 
       :ok = stop_supervised(:advertiser)
       refute_received {:mdns, _, _}
@@ -474,6 +485,8 @@ defmodule UniversalProxy.LedStream.AdvertiserTest do
       stub = stub_store!({:ok, Store.defaults()})
       adv = start_off!(ctx, store: stub, pubsub: ctx.pubsub)
       assert_receive :fetched, 1_000
+
+      assert_receive {:timer, {:recheck, _}, _}, 1_000
 
       send(adv, :resubscribe)
       sync(adv)

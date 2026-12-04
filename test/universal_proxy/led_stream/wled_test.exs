@@ -2,8 +2,9 @@ defmodule UniversalProxy.LedStream.WledTest do
   use ExUnit.Case, async: true
 
   @moduletag :tmp_dir
+  @moduletag :capture_log
 
-  alias UniversalProxy.LedStream.{Store, Wled}
+  alias UniversalProxy.LedStream.{ReceiversStub, Store, Wled}
 
   defp device(settings \\ %{}) do
     %{
@@ -106,7 +107,19 @@ defmodule UniversalProxy.LedStream.WledTest do
     assert Wled.state_written() == %{success: true}
   end
 
-  describe "device/1" do
+  test "mac_hex refuses what isn't a real MAC" do
+    assert Wled.mac_hex("00:00:00:00:00:00") == ""
+    assert Wled.mac_hex("not-a-mac") == ""
+    assert Wled.mac_hex("b8:27:eb:07:50") == ""
+  end
+
+  test "identity/0 reads one config snapshot: name and MAC, or nils" do
+    assert %{name: name, mac: mac} = Wled.identity()
+    assert is_binary(name) or is_nil(name)
+    assert is_binary(mac) or is_nil(mac)
+  end
+
+  describe "device/1: up only with readable settings and a bound DDP receiver" do
     setup %{tmp_dir: tmp_dir} do
       pubsub = :"wled_dev_pubsub_#{System.unique_integer([:positive])}"
       start_supervised!({Phoenix.PubSub, name: pubsub})
@@ -120,42 +133,99 @@ defmodule UniversalProxy.LedStream.WledTest do
            pubsub: pubsub}
         )
 
-      %{store: store}
+      :ok = Store.put_settings(%{enabled?: true, protocols: [:ddp], pixel_map: @map}, store)
+      receivers = start_supervised!(ReceiversStub)
+
+      opts = [
+        store: store,
+        receivers: receivers,
+        config_fun: fn -> %{name: "node-a", mac: "b8:27:eb:07:50:7f"} end
+      ]
+
+      %{store: store, receivers: receivers, opts: opts}
     end
 
-    test "reads the given Store and the injected identity", %{store: store} do
-      :ok = Store.put_settings(%{enabled?: true, pixel_map: @map}, store)
-
-      assert %{name: "node-a", mac: "b827eb07507f", settings: %{enabled?: true} = settings} =
-               Wled.device(
-                 store: store,
-                 config_fun: fn -> %{name: "node-a", mac: "b8:27:eb:07:50:7f"} end
-               )
+    test "reads the given Store and the injected identity", ctx do
+      assert {:ok, %{name: "node-a", mac: "b827eb07507f", settings: settings}} =
+               Wled.device(ctx.opts)
 
       assert Wled.led_count(settings) == 3
     end
 
-    test "no node name or MAC: WLED-safe fallbacks", %{store: store} do
-      assert %{name: "universal-proxy", mac: ""} =
-               Wled.device(store: store, config_fun: fn -> %{name: nil, mac: nil} end)
+    test "no node name or MAC: WLED-safe fallbacks", ctx do
+      opts = Keyword.put(ctx.opts, :config_fun, fn -> %{name: nil, mac: nil} end)
+      assert {:ok, %{name: "universal-proxy", mac: ""}} = Wled.device(opts)
     end
 
-    test "a down Store reads as the defaults" do
-      assert %{settings: settings} =
-               Wled.device(store: :no_such_store, config_fun: fn -> %{name: "n", mac: nil} end)
-
-      assert settings == Store.defaults()
+    test "settings off or E1.31 only: down", ctx do
+      :ok = Store.put_settings(%{protocols: [:e131]}, ctx.store)
+      assert Wled.device(ctx.opts) == :down
+      :ok = Store.put_settings(%{protocols: [:ddp], enabled?: false}, ctx.store)
+      assert Wled.device(ctx.opts) == :down
     end
 
-    test "a wedged Store reads as the defaults after `:timeout`", %{store: store} do
-      :ok = Store.put_settings(%{enabled?: true}, store)
-      :ok = :sys.suspend(store)
+    test "unreadable settings (Store down or wedged): down", ctx do
+      assert Wled.device(Keyword.put(ctx.opts, :store, :no_such_store)) == :down
 
-      device =
-        Wled.device(store: store, timeout: 50, config_fun: fn -> %{name: "n", mac: nil} end)
+      :ok = :sys.suspend(ctx.store)
+      down = Wled.device(Keyword.put(ctx.opts, :deadline_ms, 50))
+      :ok = :sys.resume(ctx.store)
+      assert down == :down
+    end
 
-      :ok = :sys.resume(store)
-      assert device.settings == Store.defaults()
+    # The receivers' supervisor gave up, or the socket isn't bound (yet).
+    test "no DDP receiver listening: down", ctx do
+      :ok = ReceiversStub.set_port(ctx.receivers, nil)
+      assert Wled.device(ctx.opts) == :down
+      :ok = ReceiversStub.set_port(ctx.receivers, :none)
+      assert Wled.device(ctx.opts) == :down
+      assert Wled.device(Keyword.put(ctx.opts, :receivers, :no_such_manager)) == :down
+
+      :ok = ReceiversStub.set_port(ctx.receivers, 4048)
+      assert {:ok, _} = Wled.device(ctx.opts)
+    end
+
+    test "one deadline covers the identity too: a wedged config read is down", ctx do
+      opts =
+        Keyword.merge(ctx.opts,
+          deadline_ms: 50,
+          config_fun: fn -> receive(do: (:never -> %{name: "x", mac: nil})) end
+        )
+
+      assert Wled.device(opts) == :down
+    end
+
+    test "a raising identity read is down, not a crash", ctx do
+      opts = Keyword.put(ctx.opts, :config_fun, fn -> raise "no config" end)
+      assert Wled.device(opts) == :down
+    end
+  end
+
+  describe "check/1 (the advertiser's view)" do
+    setup %{tmp_dir: tmp_dir} do
+      pubsub = :"wled_chk_pubsub_#{System.unique_integer([:positive])}"
+      start_supervised!({Phoenix.PubSub, name: pubsub})
+
+      store =
+        start_supervised!(
+          {Store,
+           name: nil,
+           table: :"wled_chk_#{System.unique_integer([:positive])}",
+           dets_path: Path.join(tmp_dir, "led.dets"),
+           pubsub: pubsub}
+        )
+
+      %{store: store, receivers: start_supervised!(ReceiversStub)}
+    end
+
+    test "says why it is down", ctx do
+      opts = [store: ctx.store, receivers: ctx.receivers]
+      assert Wled.check(opts) == {:down, :off}
+      :ok = Store.put_settings(%{enabled?: true}, ctx.store)
+      assert {:ok, %{enabled?: true}} = Wled.check(opts)
+      :ok = ReceiversStub.set_port(ctx.receivers, nil)
+      assert Wled.check(opts) == {:down, :not_listening}
+      assert Wled.check(Keyword.put(opts, :store, :no_such_store)) == {:down, :unreadable}
     end
   end
 end

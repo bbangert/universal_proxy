@@ -4,8 +4,9 @@ defmodule UniversalProxyWeb.WledController do
   moduledoc says which client reads what): `GET /json/info`,
   `GET /json/cfg`, `GET /json/state`, and `POST /json/state`, which
   answers `{"success": true}` and changes nothing. There is deliberately
-  no bare `/json`. While the face is down (`Wled.available?/1`: no DDP
-  receiver running, or the settings unreadable) every route answers 404.
+  no bare `/json`. While the face is down (`Wled.device/1`: no DDP
+  receiver listening, or it can't be told within the request's deadline)
+  every route answers 404.
 
   Always JSON, whatever the request's `Accept` header: stream clients
   send none, `*/*` or something odd, and a 406 would lose them.
@@ -24,12 +25,9 @@ defmodule UniversalProxyWeb.WledController do
   def update_state(conn, _params), do: serve(conn, fn _device -> Wled.state_written() end)
 
   defp serve(conn, build) do
-    device = Wled.device(Map.get(conn.private, :led_stream_wled, []))
-
-    if Wled.available?(device.settings) do
-      json(conn, build.(device))
-    else
-      conn |> put_status(:not_found) |> json(%{errors: %{detail: "Not Found"}})
+    case Wled.device(Map.get(conn.private, :led_stream_wled, [])) do
+      {:ok, device} -> json(conn, build.(device))
+      :down -> conn |> put_status(:not_found) |> json(%{errors: %{detail: "Not Found"}})
     end
   end
 end

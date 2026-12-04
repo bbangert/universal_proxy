@@ -5,7 +5,7 @@ defmodule UniversalProxyWeb.WledControllerTest do
 
   @moduletag :tmp_dir
 
-  alias UniversalProxy.LedStream.{Store, Wled}
+  alias UniversalProxy.LedStream.{ReceiversStub, Store}
 
   @endpoint UniversalProxyWeb.Endpoint
 
@@ -33,11 +33,16 @@ defmodule UniversalProxyWeb.WledControllerTest do
         store
       )
 
-    %{store: store}
+    %{store: store, receivers: start_supervised!(ReceiversStub)}
   end
 
   defp conn(ctx, opts \\ []) do
-    face = Keyword.merge([store: ctx.store, config_fun: fn -> @identity end], opts)
+    face =
+      Keyword.merge(
+        [store: ctx.store, receivers: ctx.receivers, config_fun: fn -> @identity end],
+        opts
+      )
+
     put_private(build_conn(), :led_stream_wled, face)
   end
 
@@ -161,17 +166,27 @@ defmodule UniversalProxyWeb.WledControllerTest do
       assert ctx |> conn(store: :no_such_store) |> get("/json/info") |> json_response(404)
     end
 
-    test "a wedged Store doesn't hold the request past the face's timeout", ctx do
+    test "a wedged Store doesn't hold the request past the face's deadline", ctx do
       :ok = :sys.suspend(ctx.store)
-      conn = ctx |> conn(timeout: 50) |> get("/json/info")
+      conn = ctx |> conn(deadline_ms: 50) |> get("/json/info")
       :ok = :sys.resume(ctx.store)
       assert conn.status == 404
     end
-  end
 
-  test "the default identity reads the live device" do
-    assert %{name: name, mac: mac} = Wled.device(store: :no_such_store)
-    assert is_binary(name) and name != ""
-    assert mac == "" or Regex.match?(~r/^[0-9a-f]{12}$/, mac)
+    test "a wedged identity read doesn't either", ctx do
+      wedged = fn -> receive(do: (:never -> @identity)) end
+      conn = ctx |> conn(deadline_ms: 50, config_fun: wedged) |> get("/json/info")
+      assert conn.status == 404
+    end
+
+    # Settings still enabled, but the receivers gave up or aren't bound.
+    test "no DDP receiver listening", ctx do
+      for port <- [nil, :none] do
+        :ok = ReceiversStub.set_port(ctx.receivers, port)
+        assert ctx |> conn() |> get("/json/info") |> json_response(404)
+      end
+
+      assert ctx |> conn(receivers: :no_such_manager) |> get("/json/info") |> json_response(404)
+    end
   end
 end

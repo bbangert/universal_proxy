@@ -3,23 +3,26 @@ defmodule UniversalProxy.LedStream.Advertiser do
   Owns the `_wled._tcp` mDNS advertisement of the WLED face
   (`UniversalProxy.LedStream.Wled`): port 80 (the web UI's, which serves
   `/json/*`), TXT `mac=<12 hex digits>` as WLED's own, under the ESPHome
-  node name. Registered only while the face is up (`Wled.available?/1`:
-  the receivers enabled with DDP among their protocols). Last in
+  node name. Registered only while the face is up (`Wled.check/1`: the
+  settings readable, the receivers enabled with DDP among their
+  protocols, the DDP receiver's socket bound), the same rule the
+  controller answers 404 by. Last in
   `UniversalProxy.LedStream.Supervisor`, under a give-up of its own, so
   it can never restart or stop the Hub or the receivers.
 
-  **Settings.** Read (`Store.fetch_settings/2`) at start and on every
-  `{:led_stream_store, :settings_changed}`, like
-  `UniversalProxy.LedStream.Receivers.Manager`: a failed read changes
-  nothing (none at start: nothing is advertised) and arms one retry
-  (`:settings_retry_ms` 1 s, doubling per failed retry to
-  `:max_settings_retry_ms` 30 s; a notice meanwhile reads but arms no
-  second timer). A subscription that can't be made (PubSub not running)
-  is retried every `:resubscribe_ms` (1 s), then the settings read again.
+  **Checks.** `Wled.check/1` (each call `:timeout`, 1 s, at most) runs
+  at start, on every `{:led_stream_store, :settings_changed}`, and every
+  `:recheck_ms` (5 s): that slow recheck is how the advertiser learns
+  that the DDP receiver lost its socket or its supervisor gave up (no
+  event says so), and how it comes back after either, or after the
+  Store recovers. Unreadable settings are down at once, as in the
+  controller (see `Wled`'s "Only while DDP runs"). A subscription that
+  can't be made (PubSub not running) is retried every `:resubscribe_ms`
+  (1 s), then checked again.
   Unlike the Manager this process traps exits (to say goodbye on
   shutdown), so the link a subscription makes to the PubSub registry
   doesn't take it down when the registry restarts: the `{:EXIT, ...}`
-  drops the subscription, which is made again (and the settings re-read)
+  drops the subscription, which is made again (and checked)
   the same way, without withdrawing the advertisement in between.
 
   **mDNS** (as `UniversalProxy.ESPHome.ZWaveProxy.Advertiser`, every call
@@ -27,7 +30,7 @@ defmodule UniversalProxy.LedStream.Advertiser do
   our id first (a predecessor killed before `terminate/2`; MdnsLite keeps
   whole maps in a set, so a differing one would duplicate), adds and
   announces; a failed add is retried with backoff (`:retry_ms` 5 s,
-  doubling to `:max_retry_ms` 60 s). A first read that finds the face
+  doubling to `:max_retry_ms` 60 s). A first check that finds the face
   down withdraws once anyway, for the same predecessor. While registered
   the MdnsLite table owner is monitored: if it restarts, the dynamic
   service is gone, so it is registered again (and retried if the table
@@ -35,12 +38,13 @@ defmodule UniversalProxy.LedStream.Advertiser do
   removing, since removing strips the service the goodbye is built from.
   `terminate/2` withdraws within `:withdraw_timeout_ms` (5 s) at most, so
   a wedged MdnsLite can't stall the subtree's shutdown; an entry left
-  behind is removed by the next advertiser's first read.
+  behind is removed by the next advertiser's first check.
 
   The node name is read at each registration: a rename shows at the next
   one (a toggle or a restart).
 
-  Options: `:name`, `:store`, `:pubsub`, `:mdns_module` (default
+  Options: `:name`, `:store`, `:receivers` (the receivers' manager, see
+  `Wled.check/1`), `:pubsub`, `:mdns_module` (default
   `MdnsLite`), `:config_fun` (yields `%{name: name | nil, mac: mac | nil}`,
   default `Wled.identity/0`), `:table_fun` (the pid holding MdnsLite's
   dynamic services, or nil), `:port` (80), `:send_after`
@@ -48,13 +52,15 @@ defmodule UniversalProxy.LedStream.Advertiser do
   """
 
   # The supervisor's shutdown budget: a handler in flight can spend a
-  # settings read (5 s) and three MdnsLite calls (remove, add, announce:
-  # 15 s), then terminate/2 its bounded withdrawal (5 s): 25 s.
+  # check (Store 1 s, receivers' manager 1 s and a receiver 1 s), the
+  # identity read (ConfigStore 5 s) and three MdnsLite calls (remove, add,
+  # announce: 15 s), then terminate/2 its bounded withdrawal (5 s): 28 s.
   use GenServer, shutdown: 30_000
 
   require Logger
 
   alias UniversalProxy.ESPHome.MdnsAdapter
+  alias UniversalProxy.LedStream.Receivers.Manager
   alias UniversalProxy.LedStream.{Store, Wled}
   alias UniversalProxy.SafeMdns
 
@@ -101,7 +107,11 @@ defmodule UniversalProxy.LedStream.Advertiser do
     Process.flag(:trap_exit, true)
 
     state = %{
-      store: Keyword.get(opts, :store, Store),
+      check_opts: [
+        store: Keyword.get(opts, :store, Store),
+        receivers: Keyword.get(opts, :receivers, Manager),
+        timeout: Keyword.get(opts, :timeout, 1_000)
+      ],
       pubsub: Keyword.get(opts, :pubsub, UniversalProxy.PubSub),
       mdns: Keyword.get(opts, :mdns_module, MdnsLite),
       config_fun: Keyword.get(opts, :config_fun, &Wled.identity/0),
@@ -110,15 +120,14 @@ defmodule UniversalProxy.LedStream.Advertiser do
       send_after: Keyword.get(opts, :send_after, &Process.send_after/3),
       retry_ms: Keyword.get(opts, :retry_ms, 5_000),
       max_retry_ms: Keyword.get(opts, :max_retry_ms, 60_000),
-      settings_retry_ms: Keyword.get(opts, :settings_retry_ms, 1_000),
-      max_settings_retry_ms: Keyword.get(opts, :max_settings_retry_ms, 30_000),
+      recheck_ms: Keyword.get(opts, :recheck_ms, 5_000),
       resubscribe_ms: Keyword.get(opts, :resubscribe_ms, 1_000),
       withdraw_timeout_ms: Keyword.get(opts, :withdraw_timeout_ms, 5_000),
       subscribed?: false,
       resubscribe_pending?: false,
-      settings_failures: 0,
-      settings_retry: nil,
-      # nil until the first good read, then whether the face is up.
+      recheck: nil,
+      last_down: nil,
+      # nil until the first check, then whether the face is up.
       wanted?: nil,
       registered?: false,
       failures: 0,
@@ -130,14 +139,14 @@ defmodule UniversalProxy.LedStream.Advertiser do
   end
 
   @impl GenServer
-  def handle_continue(:start, state), do: {:noreply, state |> subscribe() |> read_settings()}
+  def handle_continue(:start, state),
+    do: {:noreply, state |> subscribe() |> check() |> schedule_recheck()}
 
   @impl GenServer
-  def handle_info({:led_stream_store, :settings_changed}, state),
-    do: {:noreply, read_settings(state)}
+  def handle_info({:led_stream_store, :settings_changed}, state), do: {:noreply, check(state)}
 
-  def handle_info({:read_settings, ref}, %{settings_retry: ref} = state),
-    do: {:noreply, read_settings(%{state | settings_retry: nil})}
+  def handle_info({:recheck, ref}, %{recheck: ref} = state),
+    do: {:noreply, state |> check() |> schedule_recheck()}
 
   def handle_info({:retry, ref}, %{retry: ref} = state),
     do: {:noreply, register(%{state | retry: nil})}
@@ -147,7 +156,7 @@ defmodule UniversalProxy.LedStream.Advertiser do
 
   def handle_info(:resubscribe, state) do
     case subscribe(%{state | resubscribe_pending?: false}) do
-      %{subscribed?: true, settings_retry: nil} = state -> {:noreply, read_settings(state)}
+      %{subscribed?: true} = state -> {:noreply, check(state)}
       state -> {:noreply, state}
     end
   end
@@ -191,35 +200,29 @@ defmodule UniversalProxy.LedStream.Advertiser do
     :ok
   end
 
-  # -- Settings --
+  # -- Checks --
 
-  defp read_settings(state) do
-    case Store.fetch_settings(state.store) do
-      {:ok, settings} ->
-        state = %{state | settings_failures: 0, settings_retry: nil}
-        apply_wanted(state, Wled.available?(settings))
+  defp check(state) do
+    case Wled.check(state.check_opts) do
+      {:ok, _settings} ->
+        apply_wanted(%{state | last_down: nil}, true)
 
-      {:error, reason} ->
-        if state.settings_failures == 0,
+      {:down, why} ->
+        if why != state.last_down,
           do:
-            Logger.warning(
-              "LedStream.Advertiser: can't read the settings (#{inspect(reason)}); retrying"
+            Logger.log(
+              if(why == :unreadable, do: :warning, else: :debug),
+              "LedStream.Advertiser: WLED face down (#{why})"
             )
 
-        if state.settings_retry, do: state, else: schedule_read(state)
+        apply_wanted(%{state | last_down: why}, false)
     end
   end
 
-  defp schedule_read(state) do
-    delay =
-      min(
-        state.max_settings_retry_ms,
-        state.settings_retry_ms * Integer.pow(2, min(state.settings_failures, 16))
-      )
-
+  defp schedule_recheck(state) do
     ref = make_ref()
-    state.send_after.(self(), {:read_settings, ref}, delay)
-    %{state | settings_failures: state.settings_failures + 1, settings_retry: ref}
+    state.send_after.(self(), {:recheck, ref}, state.recheck_ms)
+    %{state | recheck: ref}
   end
 
   defp apply_wanted(%{wanted?: wanted} = state, wanted), do: state

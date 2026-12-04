@@ -7,14 +7,21 @@ defmodule UniversalProxy.LedStream.Wled do
   receivers. The JSON builders are pure; `device/1` gathers what they
   read.
 
-  **Only while DDP runs** (`available?/1`: receivers enabled, DDP among
-  their protocols). The WLED clients below always stream DDP to a device
+  **Only while DDP runs** (`check/1`: the settings readable, the
+  receivers enabled with DDP among their protocols, and the DDP
+  receiver's socket bound). The WLED clients below always stream DDP to a device
   that reports a DDP-capable build, and nothing in WLED's API steers them
   to E1.31; a pre-DDP build makes LedFx pick WLED's own realtime UDP
-  (port 21324), which isn't served. So with the receivers off, or E1.31
-  alone, the face is down: not advertised, and every route answers 404,
-  which those clients report rather than streaming into the void. An
-  E1.31 sender is pointed at the device directly instead.
+  (port 21324), which isn't served. So with the receivers off, E1.31
+  alone, the settings unreadable, or no DDP socket bound (the receivers
+  gave up, or it is still retrying its bind), the face is down: not
+  advertised (`UniversalProxy.LedStream.Advertiser`), and every route
+  answers 404, which those clients report rather than streaming into the
+  void. An E1.31 sender is pointed at the device directly instead.
+  Unreadable settings count as down at once (not after some failures):
+  the Store is a local process, so a failed read means it is degraded or
+  wedged, not a passing network blip, and each transition is a single
+  goodbye or announcement.
 
   **What reads what.**
 
@@ -53,8 +60,9 @@ defmodule UniversalProxy.LedStream.Wled do
   mirroring) is one LED and one one-LED segment.
   """
 
-  alias UniversalProxy.Audio.Input.DeviceInfo
-  alias UniversalProxy.LedStream.{PixelMap, Store}
+  alias UniversalProxy.ESPHome.ConfigStore
+  alias UniversalProxy.LedStream.{PixelMap, Receivers, Store}
+  alias UniversalProxy.LedStream.Receivers.Manager
 
   @ver "0.15.0"
   @vid 2_412_100
@@ -67,43 +75,110 @@ defmodule UniversalProxy.LedStream.Wled do
   @typedoc "What the builders read: node name, WLED-style MAC (12 hex digits or \"\"), settings."
   @type device :: %{name: String.t(), mac: String.t(), settings: map()}
 
+  @typedoc "Why the face is down."
+  @type down :: :unreadable | :off | :not_listening
+
   @doc """
-  The live device: the node name and MAC from `:config_fun` (default
-  `identity/0`) and the Store settings, the defaults when the Store
-  (`:store`) is down or doesn't answer within `:timeout` (500 ms).
+  The live device for one request, or `:down` (`check/1`; see "Only while
+  DDP runs"). The identity (`:config_fun`, default `identity/0`), the
+  settings and the receivers' state are gathered under one deadline
+  (`:deadline_ms`, 500 ms): whatever can't be had by then, or raises, is
+  `:down`, so a wedged ConfigStore, Store or receiver can't hold a
+  request. Other `opts` go to `check/1`.
   """
-  @spec device(keyword()) :: device()
+  @spec device(keyword()) :: {:ok, device()} | :down
   def device(opts \\ []) do
-    identity = Keyword.get(opts, :config_fun, &identity/0).()
+    deadline = Keyword.get(opts, :deadline_ms, @read_timeout)
+    opts = Keyword.put_new(opts, :timeout, deadline)
 
-    settings =
-      case Store.fetch_settings(
-             Keyword.get(opts, :store, Store),
-             Keyword.get(opts, :timeout, @read_timeout)
-           ) do
-        {:ok, settings} -> settings
-        {:error, _} -> Store.defaults()
-      end
+    # Unlinked: a crash in it is just `:down`, never the caller's exit.
+    task = Task.Supervisor.async_nolink(UniversalProxy.TaskSupervisor, fn -> gather(opts) end)
 
-    %{
-      name: Map.get(identity, :name) || "universal-proxy",
-      mac: mac_hex(Map.get(identity, :mac)),
-      settings: settings
-    }
+    case Task.yield(task, deadline) || Task.shutdown(task, :brutal_kill) do
+      {:ok, result} -> result
+      _late_or_crashed -> :down
+    end
+  catch
+    # The task supervisor isn't running.
+    :exit, _ -> :down
   end
 
-  @doc "The device's ESPHome node name and MAC (each `nil` when unknown)."
-  @spec identity() :: %{name: String.t() | nil, mac: String.t() | nil}
-  def identity, do: %{name: DeviceInfo.node_name(), mac: DeviceInfo.mac_address()}
+  defp gather(opts) do
+    case check(opts) do
+      {:ok, settings} ->
+        identity = Keyword.get(opts, :config_fun, &identity/0).()
 
-  @doc "Whether the face is up: the receivers enabled with DDP among their protocols."
+        {:ok,
+         %{
+           name: Map.get(identity, :name) || "universal-proxy",
+           mac: mac_hex(Map.get(identity, :mac)),
+           settings: settings
+         }}
+
+      {:down, _why} ->
+        :down
+    end
+  end
+
+  @doc """
+  Whether the face is up: the settings readable (`:store`) and
+  `available?/1`, and the DDP receiver's socket bound
+  (`UniversalProxy.LedStream.Receivers.status/2` of `:receivers`): a
+  receiver still retrying its bind, or receivers whose supervisor gave
+  up, are `:not_listening`. Each call waits `:timeout` (500 ms) at most.
+  """
+  @spec check(keyword()) :: {:ok, map()} | {:down, down()}
+  def check(opts \\ []) do
+    timeout = Keyword.get(opts, :timeout, @read_timeout)
+
+    with {:ok, settings} <- read_settings(Keyword.get(opts, :store, Store), timeout),
+         :ok <- if(available?(settings), do: :ok, else: {:down, :off}),
+         :ok <- listening(Keyword.get(opts, :receivers, Manager), timeout) do
+      {:ok, settings}
+    end
+  end
+
+  defp read_settings(store, timeout) do
+    case Store.fetch_settings(store, timeout) do
+      {:ok, settings} -> {:ok, settings}
+      {:error, _} -> {:down, :unreadable}
+    end
+  end
+
+  defp listening(receivers, timeout) do
+    case Receivers.status(receivers, timeout) do
+      {:ok, %{receivers: %{ddp: {:ok, %{port: port}}}}} when is_integer(port) -> :ok
+      _ -> {:down, :not_listening}
+    end
+  end
+
+  @doc """
+  The device's ESPHome node name and MAC (each `nil` when unknown), from
+  one `ConfigStore` snapshot; the MAC falls back to the detected one.
+  """
+  @spec identity() :: %{name: String.t() | nil, mac: String.t() | nil}
+  def identity do
+    config = ConfigStore.current()
+    mac = Map.get(config, :mac_address) || Espex.DeviceConfig.detect_mac_address()
+    %{name: Map.get(config, :name), mac: mac}
+  rescue
+    _ -> %{name: nil, mac: nil}
+  catch
+    :exit, _ -> %{name: nil, mac: nil}
+  end
+
+  @doc "Whether the settings want the face: the receivers enabled with DDP among their protocols."
   @spec available?(map()) :: boolean()
   def available?(settings),
     do: Map.get(settings, :enabled?) == true and :ddp in List.wrap(Map.get(settings, :protocols))
 
-  @doc ~S|A MAC the way WLED writes it (`"aabbccddeeff"`), or `""` for none.|
+  @doc ~S|A MAC the way WLED writes it (`"aabbccddeeff"`), or `""` for none (or all zeros).|
   @spec mac_hex(String.t() | nil) :: String.t()
-  def mac_hex(mac) when is_binary(mac), do: mac |> String.replace(":", "") |> String.downcase()
+  def mac_hex(mac) when is_binary(mac) do
+    hex = mac |> String.trim() |> String.replace(":", "") |> String.downcase()
+    if hex != "000000000000" and Regex.match?(~r/^[0-9a-f]{12}$/, hex), do: hex, else: ""
+  end
+
   def mac_hex(_none), do: ""
 
   @doc "The LED count clients see: the mapped pixels (1 when mirroring or unreadable)."
