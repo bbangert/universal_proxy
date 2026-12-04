@@ -19,6 +19,13 @@ defmodule UniversalProxy.LedStream.SourceFilterTest do
     refute SourceFilter.allowed?(filter, {0, 0, 0, 0, 0, 0, 0, 1})
   end
 
+  test "IPv4-mapped IPv6 sources match the IPv4 entries" do
+    {:ok, filter} = SourceFilter.new(["192.168.1.0/24"])
+    assert SourceFilter.allowed?(filter, {0, 0, 0, 0, 0, 0xFFFF, 0xC0A8, 0x0105})
+    refute SourceFilter.allowed?(filter, {0, 0, 0, 0, 0, 0xFFFF, 0xC0A8, 0x0205})
+    refute SourceFilter.allowed?(filter, {0, 0, 0, 0, 0, 0, 0xC0A8, 0x0105})
+  end
+
   test "/0 allows everything, host bits in a prefix are ignored" do
     {:ok, filter} = SourceFilter.new(["1.2.3.4/0"])
     assert SourceFilter.allowed?(filter, {8, 8, 8, 8})
@@ -76,7 +83,8 @@ defmodule UniversalProxy.LedStream.SourceFilterTest do
     too_many = for i <- 1..(SourceFilter.max_entries() + 1), do: "10.0.0.#{i}"
     assert SourceFilter.new(too_many) == {:error, :too_many}
     assert SourceFilter.new([~c"10.0.0.1"]) == {:error, {:bad_source, ~c"10.0.0.1"}}
-    assert SourceFilter.new(["10.0.0.1" | "10.0.0.2"]) == {:error, :too_many}
+    improper = ["10.0.0.1" | "10.0.0.2"]
+    assert SourceFilter.new(improper) == {:error, {:bad_source, improper}}
   end
 
   property "new/1 never raises, whatever it is given" do

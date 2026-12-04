@@ -11,9 +11,9 @@ defmodule UniversalProxy.LedStream.E131.Sequence do
 
   Run it only on packets the source arbiter already admitted, keyed with
   the sender's IP as well as its CID (`SourceArbiter.admit_e131/4` does
-  both): a CID is visible to every listener, so a spoofer sending the
-  active CID ahead of the real sequence could otherwise make the real
-  packets look out of order.
+  both): a CID is visible to every listener, so another sender reusing
+  the active CID (a cloned controller config) could otherwise make the
+  real packets look out of order.
 
   Bounded: at most `max_keys` sources are remembered; a new one past
   that forgets the least recently accepted. `forget/2` drops a source

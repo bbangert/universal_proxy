@@ -8,24 +8,25 @@ defmodule UniversalProxy.LedStream.SourceArbiter do
   source). `admit_ddp/3` and `admit_e131/4` run, in this order:
 
     1. a per-IP limit (`rate`/`burst`, default 250/s, burst 100). The
-       active source's IP keeps its bucket: a flood of new (spoofed)
-       addresses never evicts it, so it can't be reset to a fresh burst
-       (see `UniversalProxy.LedStream.RateLimit` for the bound on
-       evictions);
+       active source's IP keeps its bucket: many other senders appearing
+       never evict it (see `UniversalProxy.LedStream.RateLimit` for the
+       bound on evictions);
     2. a global packet-rate limit (`global_rate`/`global_burst`, default
-       1 000/s, burst 200: spoofed source addresses each get a fresh
-       per-IP bucket, this bounds them all), spent only by packets that
-       passed their own IP's limit, and never by the active source (same
-       IP and protocol, and same CID for E1.31): one host flooding, or
-       many spoofed ones, can't starve the stream already running;
+       1 000/s, burst 200) over all the senders together, spent only by
+       packets that passed their own IP's limit, and never by the active
+       source (same IP and protocol, and same CID for E1.31): another
+       device flooding by mistake can't starve the stream already
+       running;
     3. a hard ceiling every admitted packet spends, the active source's
        included (`ceiling_rate`/`ceiling_burst`, default the global plus
        the per-IP figures: 1 250/s, burst 300). Nothing bypasses it, so
-       whatever the mix of sources, takeovers and spoofing, at most
+       whatever the mix of senders and takeovers, at most
        `ceiling_burst + ceiling_rate * t` packets get past the limits in
-       any `t` seconds. With the defaults it never holds back an active
-       source within its own per-IP limit: the others can spend at most
-       the global share of it;
+       any `t` seconds. With the defaults it doesn't hold back a steady
+       active source within its own per-IP limit (the others can spend
+       at most the global share of it); just after the active source
+       changes, the new one can be held back briefly, by up to its
+       burst, while the others' traffic uses the shared ceiling;
     4. arbitration:
        * with no active source, the sender becomes the active one;
        * the active source's packets are accepted (and keep it alive);
@@ -36,7 +37,7 @@ defmodule UniversalProxy.LedStream.SourceArbiter do
        * an E1.31 source with a higher priority (0..200)
          takes over from another E1.31 source only after
          `takeover_packets` (default 5) consecutive higher-priority
-         packets, so one stray packet can't hijack the stream. The
+         packets, so one stray packet can't take the stream. The
          count restarts on a packet from a different challenger, and on
          the challenger's own packet that doesn't outrank the active
          source; a packet out of order against the challenger's own
@@ -47,8 +48,10 @@ defmodule UniversalProxy.LedStream.SourceArbiter do
        * everything else is refused (`:not_active`);
     5. for E1.31, the per-source sequence check
        (`UniversalProxy.LedStream.E131.Sequence`, keyed `{ip, cid,
-       universe}`), only now that the packet is admitted, so a spoofer
-       can't push the real source's sequence ahead. A stream that has just
+       universe}`), only now that the packet is admitted, so another
+       sender reusing the CID can't push the real source's sequence
+       ahead. It remembers twice `max_universes` keys, so the active
+       source's universes all fit. A stream that has just
        become active (`:took_over`) starts with fresh sequence state for
        its IP and CID. An out-of-order
        packet is refused with no other effect: it neither refreshes the
@@ -63,7 +66,7 @@ defmodule UniversalProxy.LedStream.SourceArbiter do
   number is not older than the last one accepted for the universe: the
   same number again counts too, since some senders repeat one number on
   all three (data packets still need a newer number, so a replayed data
-  packet is refused). One forged packet therefore ends nothing. The
+  packet is refused). One stray terminated packet ends nothing. The
   stream ends (`:terminated`) only when every universe the source sent
   has been retired (`{:reject, :partial_terminate}` before that). A
   terminated packet never takes over a stream.
@@ -80,8 +83,13 @@ defmodule UniversalProxy.LedStream.SourceArbiter do
   Results: `:took_over` (accepted, and the active source just changed:
   reset the `FrameBuffer`), `:accept`, `:terminated` (the active source
   ended its stream: tell the session, reset the buffer), or `{:reject,
-  reason}`. E1.31 priority is unauthenticated: any LAN host can claim
-  200, so `takeover_packets` and silence are the only defences; the
+  reason}`.
+
+  Scope: these limits protect the stream against accidents on a trusted
+  LAN: a device flooding by mistake, a misconfigured or duplicated
+  controller, a stray packet. DDP and E1.31 carry no authentication, so
+  a LAN host deliberately sending or spoofing lighting packets can
+  always take or stop the stream; that is out of scope, and the
   receivers are opt-in for that reason. Pure data: no process, time
   comes in as integer milliseconds from a monotonic clock.
   """
@@ -184,7 +192,8 @@ defmodule UniversalProxy.LedStream.SourceArbiter do
          terminate_packets: terminates,
          terminate_window_ms: window,
          max_universes: universes,
-         universe_idle_ms: idle
+         universe_idle_ms: idle,
+         sequence: Sequence.new(universes * 2)
        }}
     end
   end

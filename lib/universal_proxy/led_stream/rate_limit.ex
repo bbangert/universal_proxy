@@ -1,9 +1,9 @@
 defmodule UniversalProxy.LedStream.RateLimit do
   @moduledoc """
   A token bucket per key (a source IP): each key may send `rate`
-  packets per second on average, in bursts of up to `burst`. The LED
-  stream listeners are unauthenticated UDP, so this caps what any one
-  host can make the receiver parse and forward.
+  packets per second on average, in bursts of up to `burst`. It caps
+  what one misbehaving sender on the LAN (a flood by mistake, a
+  misconfigured controller) can make the receiver parse and forward.
 
   Tokens are kept in thousandths so the arithmetic stays in integers.
   Time comes in as integer milliseconds from a monotonic clock; a step
@@ -15,12 +15,12 @@ defmodule UniversalProxy.LedStream.RateLimit do
   active source's IP, so a flood of new addresses can't reset its
   bucket). Evictions are themselves rate limited, to `max_keys` per
   second (burst `max_keys`): a new key that finds the table full and
-  that budget spent is refused (`:limited`) without a bucket. So a host
-  rotating spoofed source addresses pays the `O(max_keys)` scan at most
-  `max_keys` times a second, however fast it sends. A new key starts
-  with a full burst, so such a host is not held back per address: pair
-  a per-IP limiter with a global one (a single key) to bound the total
-  load. Pure data: no process.
+  that budget spent is refused (`:limited`) without a bucket, so the
+  `O(max_keys)` scan runs at most `max_keys` times a second however
+  many senders appear. While that budget is spent, a sender not yet in
+  the table is refused too. A new key starts with a full burst, so
+  pair a per-IP limiter with a global one (a single key) to bound the
+  total load. Pure data: no process.
   """
 
   @type t :: %__MODULE__{

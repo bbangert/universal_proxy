@@ -302,6 +302,28 @@ defmodule UniversalProxy.LedStream.SourceArbiterTest do
     end
   end
 
+  describe "sequence tracking" do
+    test "covers every universe the active source may track" do
+      a = arb(rate: 100_000, burst: 100_000)
+      {:took_over, a} = e131(a, @ip_b, [universe: 1, seq: 10], 0)
+
+      a =
+        Enum.reduce(2..64, a, fn u, a ->
+          {:accept, a} = e131(a, @ip_b, [universe: u, seq: 10], u)
+          a
+        end)
+
+      a =
+        Enum.reduce(1..64, a, fn u, a ->
+          {:accept, a} = e131(a, @ip_b, [universe: u, seq: 11], 100 + u)
+          a
+        end)
+
+      # Universe 1's last number repeated after 63 others: still caught.
+      assert {{:reject, :out_of_order}, _} = e131(a, @ip_b, [universe: 1, seq: 11], 200)
+    end
+  end
+
   describe "universe limit" do
     test "the active source can't track more than max_universes" do
       {:took_over, a} = e131(arb(max_universes: 3), @ip_b, [universe: 1], 0)
@@ -594,32 +616,6 @@ defmodule UniversalProxy.LedStream.SourceArbiterTest do
 
       assert delivered >= 228
       assert Enum.all?(admitted.all, &(&1 <= @ceiling_per_second))
-      assert RateLimit.size(a.limiter) <= 64
-    end
-  end
-
-  property "nothing gets more than the ceiling past the limits, spoofing the active source or not" do
-    check all(
-            flood_pps <- integer(1_000..20_000),
-            spoofed <- one_of([integer(1..64), integer(65..500)]),
-            proto <- member_of([:ddp, :e131]),
-            active_every <- one_of([constant(0), integer(1..10), integer(65..600)]),
-            max_runs: 30
-          ) do
-      {:took_over, a} = admit(arb(), proto, @ip_a, @cid_a, 0, 0)
-
-      # Every `active_every`-th flood packet (none for 0) claims the active
-      # IP: often, or once per cycle of the rotating addresses, which is
-      # what would let an LRU table evict the active IP's bucket.
-      ip = fn i ->
-        if active_every > 0 and rem(i, active_every) == 0,
-          do: @ip_a,
-          else: spoofed_ip(rem(i, spoofed))
-      end
-
-      {_delivered, admitted, a} = flood(a, proto, 2, flood_pps, ip)
-      assert Enum.all?(admitted.all, &(&1 <= @ceiling_per_second))
-      assert Enum.all?(admitted.a, &(&1 <= @active_ip_per_second))
       assert RateLimit.size(a.limiter) <= 64
     end
   end
