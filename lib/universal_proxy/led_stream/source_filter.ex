@@ -65,7 +65,7 @@ defmodule UniversalProxy.LedStream.SourceFilter do
       end
 
     with true <- is_binary(address),
-         {:ok, {a, b, c, d}} <- :inet.parse_strict_address(String.to_charlist(address)),
+         {:ok, {a, b, c, d}} <- :inet.parse_strict_address(:binary.bin_to_list(address)),
          true <- String.match?(prefix, ~r/\A[0-9]{1,2}\z/),
          {bits, ""} when bits in 0..32 <- Integer.parse(prefix) do
       mask = bnot(0xFFFFFFFF >>> bits) &&& 0xFFFFFFFF

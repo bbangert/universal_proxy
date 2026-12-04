@@ -43,6 +43,23 @@ defmodule UniversalProxy.LedStream.StoreTest do
       assert {:ok, %{enabled?: true}} = Store.fetch_settings(store)
     end
 
+    test "a wedged store times out", %{opts: opts} do
+      store = start(opts)
+      :ok = :sys.suspend(store)
+      assert Store.fetch_settings(store) == {:error, :timeout}
+      :ok = :sys.resume(store)
+      assert {:ok, _} = Store.fetch_settings(store)
+    end
+
+    test "an allowlist entry that isn't UTF-8 is refused, not crashed on", %{opts: opts} do
+      store = start(opts)
+
+      assert {:error, {:bad_setting, :allowed_sources}} =
+               Store.put_settings(%{allowed_sources: [<<255>>]}, store)
+
+      assert {:ok, %{allowed_sources: []}} = Store.fetch_settings(store)
+    end
+
     test "a degraded store is unavailable, not the defaults", %{opts: opts, tmp_dir: tmp_dir} do
       blocker = Path.join(tmp_dir, "not_a_dir")
       File.write!(blocker, "")
@@ -94,6 +111,12 @@ defmodule UniversalProxy.LedStream.StoreTest do
     :ok = :dets.insert(table, {:settings, %{delay_ms: 120, silence_ms: 1, nope: 3}})
     assert %{delay_ms: 120, silence_ms: 2_500} = settings = Store.settings(store)
     refute Map.has_key?(settings, :nope)
+    # Settings stored before allowed_sources existed allow every source.
+    assert settings.allowed_sources == []
+
+    :ok = :dets.insert(table, {:settings, %{allowed_sources: [<<255>>], delay_ms: 7}})
+    assert %{allowed_sources: [], delay_ms: 7} = Store.settings(store)
+    assert {:ok, %{allowed_sources: []}} = Store.fetch_settings(store)
 
     :ok = :dets.insert(table, {:settings, [:not, :a, :map]})
     assert Store.settings(store) == Store.defaults()

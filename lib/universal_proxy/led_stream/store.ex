@@ -60,14 +60,14 @@ defmodule UniversalProxy.LedStream.Store do
   settings back to the defaults; any other failure
   (a read-only or missing `/data`) leaves the Store running without a
   table, retrying the open with a backoff (1 s, doubling to 60 s).
-  Meanwhile settings read as the defaults, the snapshot as
-  `{:error, :unavailable}` (never "none": a stream reading it then
-  starts no session) and writes fail.
+  Meanwhile `settings/1` reads the defaults, `fetch_settings/1` and the
+  snapshot `{:error, :unavailable}` (never "none": a stream reading it
+  then starts no session) and writes fail.
 
   The files are `/data/led_stream.dets` and `/data/led_stream.snapshot.*`
   on a device, under `_build/` on the host. Every public function is also safe while the Store
-  process is down (CLAUDE.md `catch :exit` idiom): reads return the
-  defaults or `{:error, :unavailable}`, writes `{:error, :unavailable}`
+  process is down (CLAUDE.md `catch :exit` idiom): `settings/1` returns
+  the defaults, the other reads and the writes `{:error, :unavailable}`
   (or `{:error, :timeout}` for a wedged store, which may still write).
 
   The time of the last restore the Hub issued (`note_restore/2`) is kept
@@ -117,7 +117,12 @@ defmodule UniversalProxy.LedStream.Store do
 
   @typedoc "An operation for `request/2`."
   @type operation ::
-          {:put_snapshot, term()} | :clear_snapshot | :snapshot | :settings | :recovery
+          {:put_snapshot, term()}
+          | :clear_snapshot
+          | :snapshot
+          | :settings
+          | :fetch_settings
+          | :recovery
 
   # -- Client API --
 

@@ -1,5 +1,6 @@
 defmodule UniversalProxy.LedStream.SourceFilterTest do
   use ExUnit.Case, async: true
+  use ExUnitProperties
 
   alias UniversalProxy.LedStream.SourceFilter
 
@@ -25,8 +26,37 @@ defmodule UniversalProxy.LedStream.SourceFilterTest do
     assert SourceFilter.allowed?(filter, {192, 168, 1, 1})
   end
 
+  test "prefix boundaries: /31, /32, /0; host bits set" do
+    {:ok, f31} = SourceFilter.new(["10.0.0.4/31"])
+    assert SourceFilter.allowed?(f31, {10, 0, 0, 4})
+    assert SourceFilter.allowed?(f31, {10, 0, 0, 5})
+    refute SourceFilter.allowed?(f31, {10, 0, 0, 6})
+    refute SourceFilter.allowed?(f31, {10, 0, 0, 3})
+
+    {:ok, f32} = SourceFilter.new(["10.0.0.5/32"])
+    assert SourceFilter.allowed?(f32, {10, 0, 0, 5})
+    refute SourceFilter.allowed?(f32, {10, 0, 0, 4})
+
+    {:ok, f0} = SourceFilter.new(["0.0.0.0/0"])
+    assert SourceFilter.allowed?(f0, {255, 255, 255, 255})
+    assert SourceFilter.allowed?(f0, {0, 0, 0, 0})
+
+    {:ok, host_bits} = SourceFilter.new(["10.0.0.5/31"])
+    assert SourceFilter.allowed?(host_bits, {10, 0, 0, 4})
+  end
+
   test "refuses anything else" do
     for bad <- [
+          "10.0.0.1/",
+          "10.0.0.1 ",
+          " 10.0.0.1",
+          "10.0.0.1/08x",
+          "10.0.0.1/1/",
+          <<255>>,
+          <<"10.0.0.", 255>>,
+          "10.0.0.1/" <> <<255>>,
+          "10.0.0.1" <> <<0>>,
+          "１０.0.0.1",
           "192.168.1",
           "192.168.1.300",
           "10.0.0.0/33",
@@ -45,5 +75,22 @@ defmodule UniversalProxy.LedStream.SourceFilterTest do
 
     too_many = for i <- 1..(SourceFilter.max_entries() + 1), do: "10.0.0.#{i}"
     assert SourceFilter.new(too_many) == {:error, :too_many}
+    assert SourceFilter.new([~c"10.0.0.1"]) == {:error, {:bad_source, ~c"10.0.0.1"}}
+    assert SourceFilter.new(["10.0.0.1" | "10.0.0.2"]) == {:error, :too_many}
+  end
+
+  property "new/1 never raises, whatever it is given" do
+    check all(
+            term <-
+              one_of([
+                term(),
+                list_of(binary(max_length: 24), max_length: 40),
+                list_of(string(:printable, max_length: 24), max_length: 4),
+                list_of(term(), max_length: 4)
+              ])
+          ) do
+      assert match?({:ok, _}, SourceFilter.new(term)) or
+               match?({:error, _}, SourceFilter.new(term))
+    end
   end
 end
