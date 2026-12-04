@@ -577,12 +577,11 @@ defmodule UniversalProxy.LedStream.AdvertiserTest do
       assert Process.alive?(adv)
       refute_received {:mdns, _, _}
 
-      # Phoenix.PubSub's own supervisor restarts the registry: wait for it
-      # before firing the retry, so the subscription lands in the new one.
-      await_registry(ctx.pubsub, registry)
-      send(adv, :resubscribe)
-      sync(adv)
-      assert Enum.any?(Registry.lookup(ctx.pubsub, Store.topic()), &match?({^adv, _}, &1))
+      # Phoenix.PubSub's own supervisor restarts the registry, maybe more
+      # than once (a new one can die starting while the old partitions are
+      # still going down). Each retry the advertiser asked for is fired
+      # until its subscription is in a registry that answers.
+      await_subscribed(adv, ctx.pubsub)
 
       put(ctx, %{enabled?: false})
       assert calls(2) == @withdraw
@@ -595,30 +594,38 @@ defmodule UniversalProxy.LedStream.AdvertiserTest do
     pid
   end
 
-  # Polls (5 ms apart, 5 s at most: no message signals it) until `name` is
-  # a process other than `old` whose partitions answer.
-  defp await_registry(name, old, deadline \\ System.monotonic_time(:millisecond) + 5_000) do
-    pid = Process.whereis(name)
+  # Fires the advertiser's retries (its timers are the test's) until it
+  # is subscribed in the running registry: polled 5 ms apart, 5 s at most,
+  # as no message signals the registry being back. While the registry is
+  # down or restarting, a lookup raises ArgumentError: not yet.
+  defp await_subscribed(adv, pubsub, deadline \\ System.monotonic_time(:millisecond) + 5_000) do
+    send(adv, :resubscribe)
+    sync(adv)
 
     cond do
-      is_pid(pid) and pid != old and registry_up?(name) ->
+      subscribed?(pubsub, adv) ->
         :ok
 
       System.monotonic_time(:millisecond) > deadline ->
-        flunk("PubSub registry never came back")
+        flunk("the advertiser never resubscribed")
 
       true ->
         receive do
         after
-          5 -> await_registry(name, old, deadline)
+          5 -> await_subscribed(adv, pubsub, deadline)
         end
     end
   end
 
-  defp registry_up?(name) do
-    _ = Registry.lookup(name, Store.topic())
-    true
+  # The registry's supervisor answers only once all its partitions have
+  # started (one dying mid-start never does), so a subscription then
+  # found is in a registry that stays.
+  defp subscribed?(pubsub, pid) do
+    _ = Supervisor.count_children(pubsub)
+    pubsub |> Registry.lookup(Store.topic()) |> Enum.any?(&match?({^pid, _}, &1))
   rescue
     ArgumentError -> false
+  catch
+    :exit, _ -> false
   end
 end
