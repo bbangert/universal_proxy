@@ -16,12 +16,13 @@ defmodule UniversalProxy.LedStream.PixelMap do
       (every bulb, one frame per colour: the highest-rate mode); listed
       dests each get pixel 0 (one frame each).
 
-  A dest may appear only once. Dests that overlap (a bulb in two mapped
+  A dest may appear only once (a bulb's MAC however it is written, as
+  `Inventory.normalize_mac/1` reads it). Dests that overlap (a bulb in two mapped
   groups, a group and `:broadcast`) are allowed, but whichever frame
   airs last wins on the shared bulbs. Pure: no process.
   """
 
-  alias UniversalProxy.TuyaBeaconMesh.Lights
+  alias UniversalProxy.TuyaBeaconMesh.{Inventory, Lights}
 
   @max_pixels 255
 
@@ -121,8 +122,8 @@ defmodule UniversalProxy.LedStream.PixelMap do
     |> Enum.reduce_while(MapSet.new(), fn {dest, i}, seen ->
       cond do
         not valid_dest?(dest) -> {:halt, {:error, {:bad_dest, i}}}
-        MapSet.member?(seen, dest) -> {:halt, {:error, {:duplicate_dest, i}}}
-        true -> {:cont, MapSet.put(seen, dest)}
+        MapSet.member?(seen, identity(dest)) -> {:halt, {:error, {:duplicate_dest, i}}}
+        true -> {:cont, MapSet.put(seen, identity(dest))}
       end
     end)
     |> case do
@@ -130,4 +131,14 @@ defmodule UniversalProxy.LedStream.PixelMap do
       _seen -> :ok
     end
   end
+
+  # A bulb's MAC in any form the mesh resolves it by is one bulb.
+  defp identity({:node, who} = dest) do
+    case Inventory.normalize_mac(who) do
+      {:ok, mac} -> {:node, mac}
+      :error -> dest
+    end
+  end
+
+  defp identity(dest), do: dest
 end

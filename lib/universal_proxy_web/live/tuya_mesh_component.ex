@@ -112,6 +112,15 @@ defmodule UniversalProxyWeb.TuyaMeshComponent do
   shown. `now` comes from the `:clock` attr (a 0-arity fun returning a
   `DateTime`, the parent's), read on the first update and on each status
   update.
+
+  ## LED stream
+
+  Below the card, `UniversalProxyWeb.LedStreamComponent` (id
+  `"led-stream"`) shows the LED stream's settings and live state, given
+  the status's bulbs and groups for its pixel-map editor. Mesh edits that
+  could widen what a running stream drives (an upload, a group created,
+  renamed or given a member) are refused with `:led_stream_active` while
+  a stream holds bulbs; that is said in the upload or group error.
   """
 
   use UniversalProxyWeb, :live_component
@@ -121,6 +130,7 @@ defmodule UniversalProxyWeb.TuyaMeshComponent do
 
   alias UniversalProxy.TuyaMesh
   alias UniversalProxy.TuyaMesh.Redact
+  alias UniversalProxyWeb.LedStreamComponent
 
   # Inventory.decode/1 refuses anything larger.
   @max_file_size 65_536
@@ -1061,6 +1071,13 @@ defmodule UniversalProxyWeb.TuyaMeshComponent do
       </.card>
 
       <.help />
+
+      <.live_component
+        module={LedStreamComponent}
+        id="led-stream"
+        bulbs={@status.bulbs}
+        groups={@status.groups}
+      />
 
       <.confirm_upload_modal
         :if={@pending && @pending.mode == :review}

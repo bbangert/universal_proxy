@@ -192,12 +192,14 @@ defmodule UniversalProxyWeb.Components.UI do
   attr(:help, :string, default: nil)
   attr(:error, :string, default: nil)
   attr(:class, :string, default: nil)
+  attr(:for, :string, default: nil, doc: "the id of the input the label names")
+  attr(:rest, :global)
   slot(:inner_block, required: true)
 
   def field(assigns) do
     ~H"""
-    <div class={["flex flex-col gap-1.5", @class]}>
-      <label :if={@label} class="text-sm font-medium text-fg-2">{@label}</label>
+    <div class={["flex flex-col gap-1.5", @class]} {@rest}>
+      <label :if={@label} for={@for} class="text-sm font-medium text-fg-2">{@label}</label>
       {render_slot(@inner_block)}
       <div :if={@error} class="text-xs text-danger">{@error}</div>
       <div :if={@help && !@error} class="text-xs text-fg-3">{@help}</div>

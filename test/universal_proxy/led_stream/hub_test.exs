@@ -1550,6 +1550,16 @@ defmodule UniversalProxy.LedStream.HubTest do
       assert_receive {:backend, {:send, _, _, 500, _, _, _}}, 1_000
     end
 
+    test "status reports the shortest spacing of two sends", ctx do
+      # The scheduler's total interval, or the window when longer: one
+      # frame is in flight until it has aired for its whole window.
+      assert %{send_interval_ms: 200} =
+               ctx |> start_hub(scheduler_opts: [total_interval_ms: 200]) |> sync()
+
+      :ok = Store.put_settings(%{window_ms: 500}, ctx.store)
+      assert %{send_interval_ms: 500} = ctx |> start_hub() |> sync()
+    end
+
     test "bad session or scheduler options fall back to the defaults", ctx do
       log =
         capture_log(fn ->

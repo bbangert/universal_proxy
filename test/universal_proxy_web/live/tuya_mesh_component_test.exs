@@ -124,6 +124,25 @@ defmodule UniversalProxyWeb.TuyaMeshComponentTest do
     end
   end
 
+  defmodule HoldingCommander do
+    @moduledoc "Stands in for the Commander while an LED stream holds bulbs (`led_holding?/1`)."
+    use GenServer
+
+    def start_link(_opts),
+      do: GenServer.start_link(__MODULE__, nil, name: UniversalProxy.TuyaMesh.Commander)
+
+    def child_spec(opts), do: %{id: __MODULE__, start: {__MODULE__, :start_link, [opts]}}
+
+    @impl GenServer
+    def init(nil), do: {:ok, nil}
+
+    @impl GenServer
+    def handle_call(:led_holding?, _from, state), do: {:reply, true, state}
+    # Nothing else is asked of it here; anything else is answered as by a
+    # Commander that isn't running.
+    def handle_call(_request, _from, state), do: {:reply, {:error, :not_running}, state}
+  end
+
   setup %{tmp_dir: tmp_dir} do
     n = System.unique_integer([:positive])
 
@@ -1445,6 +1464,60 @@ defmodule UniversalProxyWeb.TuyaMeshComponentTest do
       click(view, "#tuya-group-1 button[phx-click=edit_members]")
       view |> group_form(%{members: [@mac3]}) |> render_submit()
       assert changes() == []
+    end
+
+    # While an LED stream holds bulbs the facade refuses edits that could
+    # widen a streamed dest with `{:error, :led_stream_active}`.
+    defp hold_led_stream(conn) do
+      start_lights()
+      start_supervised!(HoldingCommander)
+      mount_tab(conn)
+    end
+
+    @held "An LED stream is using the bulbs. Try again once it has ended."
+
+    test "led_stream_active: a new group is refused in its form", %{conn: conn} do
+      view = hold_led_stream(conn)
+
+      open_new_group(view)
+      html = view |> group_form(%{name: "porch", members: [@mac2]}) |> render_submit()
+
+      assert html =~ @held
+      assert has_element?(view, "#tuya-group-form")
+      refute Enum.any?(changes(), &match?({:create_group, _, _}, &1))
+    end
+
+    test "led_stream_active: a rename is refused in its form", %{conn: conn} do
+      view = hold_led_stream(conn)
+
+      click(view, "#tuya-group-1 button[phx-click=rename_group]")
+
+      assert view |> group_form(%{name: "garden"}) |> render_submit() =~ @held
+      assert has_element?(view, "#tuya-group-form")
+      assert changes() == []
+    end
+
+    test "led_stream_active: an added member is refused, a removal still goes through",
+         %{conn: conn} do
+      view = hold_led_stream(conn)
+
+      click(view, "#tuya-group-1 button[phx-click=edit_members]")
+      html = view |> group_form(%{members: [@mac2]}) |> render_submit()
+      assert changes() == [{:remove_member, 1, @mac3}]
+      refute html =~ @held
+
+      click(view, "#tuya-group-1 button[phx-click=edit_members]")
+      html = view |> group_form(%{members: [@mac2, @mac3]}) |> render_submit()
+      assert html =~ "post spot 1: " <> @held
+      assert changes() == []
+    end
+
+    test "led_stream_active: an upload is refused", %{conn: conn} do
+      view = hold_led_stream(conn)
+
+      html = submit_upload(view, KeyLeak.json())
+
+      assert html =~ "An LED stream is using the bulbs. Upload the dump once it has ended."
     end
 
     test "a refused member change keeps the form, retrying only what failed", %{conn: conn} do
