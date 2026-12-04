@@ -186,11 +186,14 @@ defmodule UniversalProxy.TuyaMesh do
   Creates a group of `members` (MACs or labels) and returns its local id.
   Errors include `{:error, :bad_group_name | :duplicate_group_name |
   :unknown_bulb | :no_free_group_id | {:group_slots_full, mac} |
-  :persist_failed | :not_running}`.
+  :persist_failed | :not_running | :led_stream_active}` (while an LED
+  stream holds bulbs: a group created under a streamed group's old name
+  would widen that dest).
   """
   @spec create_group(String.t(), [String.t()], keyword()) :: {:ok, 1..254} | {:error, term()}
-  def create_group(name, members, opts \\ []),
-    do: Lights.create_group(name, members, lights(opts))
+  def create_group(name, members, opts \\ []) do
+    with :ok <- no_led_stream(opts), do: Lights.create_group(name, members, lights(opts))
+  end
 
   @doc """
   Adds a bulb to a group (name or local id); re-sends the join for a
@@ -265,8 +268,11 @@ defmodule UniversalProxy.TuyaMesh do
   # An LED stream streams to the bulbs its snapshot took, by dest (a
   # group's members, a name, a label, every bulb): an edit that could
   # make a dest reach another bulb (a member added, a group renamed, a
-  # new inventory) would stream to a bulb nothing restores. Those wait
-  # for the stream to end; edits that only narrow a dest don't.
+  # new inventory, a group created under a streamed group's old name)
+  # would stream to a bulb nothing restores. Those wait for the stream to
+  # end; edits that only narrow a dest don't. The Hub reports its bulbs
+  # held once its snapshot is taken: an edit in the milliseconds between
+  # the back end reading a dest's members and that report still passes.
   defp no_led_stream(opts) do
     if Commander.led_holding?(Keyword.get(opts, :commander, Commander)),
       do: {:error, :led_stream_active},

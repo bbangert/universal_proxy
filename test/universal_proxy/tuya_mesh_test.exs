@@ -291,6 +291,8 @@ defmodule UniversalProxy.TuyaMeshTest do
       assert {:error, :led_stream_active} = TuyaMesh.add_member(1, "path light 2", held)
       assert {:error, :led_stream_active} = TuyaMesh.rename_group(1, "garden", held)
       assert {:error, :led_stream_active} = TuyaMesh.upload(json(), held)
+      # A streamed group deleted and created again under its name.
+      assert {:error, :led_stream_active} = TuyaMesh.create_group("porch", ["path light 2"], held)
       assert {:error, :no_inventory} = Store.load(ctx.store)
 
       # Narrowing ones go through (to Lights, not running here).
@@ -300,6 +302,7 @@ defmodule UniversalProxy.TuyaMeshTest do
       # Nothing held, or no Commander: as usual.
       free = Keyword.put(opts, :commander, start_supervised!({Holding, false}, id: :free))
       assert {:error, :not_running} = TuyaMesh.add_member(1, "path light 2", free)
+      assert {:error, :not_running} = TuyaMesh.create_group("porch", ["path light 2"], free)
       gone = Keyword.put(opts, :commander, :"tuya_facade_commander_#{ctx.n}")
       assert {:error, :not_running} = TuyaMesh.rename_group(1, "garden", gone)
       assert {:ok, :new_mesh} = TuyaMesh.upload(json(), gone)
