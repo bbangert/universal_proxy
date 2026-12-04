@@ -194,8 +194,8 @@ defmodule UniversalProxy.TuyaMesh.Commander do
 
   An LED stream Hub drives bulbs in music mode (DP2 3, colours on DP13)
   outside this process, so their views here keep the pre-stream state. It
-  reports which bulbs it holds with `streaming/2` (`held`: in a stream or
-  awaiting its restore; `streaming`: streaming now, pushed with the
+  reports which bulbs it holds with `streaming/2` (`held`: in a stream's
+  snapshot, from when it was taken until its restore; `streaming`: streaming now, pushed with the
   effect "Streaming"), along with its pid (`:owner`) and how to ask it to
   let bulbs go (`:release`); the views are what its `led_snapshot/3`
   reads. This module knows the Hub only through that report.
@@ -300,7 +300,7 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   @type release :: ([String.t()], reply_to() -> any())
 
   @doc """
-  Whether an LED stream holds any bulb (streaming or restoring them);
+  Whether an LED stream holds any bulb (from its snapshot to its restore);
   `false` when the Commander isn't running (CLAUDE.md `catch :exit`).
   """
   @spec led_holding?(GenServer.server()) :: boolean()

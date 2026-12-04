@@ -128,7 +128,9 @@ defmodule UniversalProxy.LedStream.Hub do
   restore as stale and answers it without sending, so HA's state
   stands.
 
-  The bulbs held (`held`: in the snapshot while streaming or restoring)
+  The bulbs held (`held`: in the snapshot, from the moment it is taken
+  (while it is persisted, before the first music frame) through the
+  restore)
   and streaming (`streaming`: the active dests' bulbs while streaming)
   go to `Backend.streaming/2` when they change: at once when a bulb
   joins either list, else at most once per `:overlay_interval_ms`
@@ -1230,7 +1232,7 @@ defmodule UniversalProxy.LedStream.Hub do
 
   defp wanted_overlay(session) do
     case {Session.phase(session), Session.snapshot(session)} do
-      {phase, %{bulbs: bulbs, dests: dests}} when phase in [:streaming, :restoring] ->
+      {phase, %{bulbs: bulbs, dests: dests}} when phase in [:entering, :streaming, :restoring] ->
         held = bulbs |> Map.keys() |> Enum.sort()
 
         streaming =

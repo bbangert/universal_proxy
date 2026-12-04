@@ -1310,6 +1310,26 @@ defmodule UniversalProxy.LedStream.HubTest do
       refute_received {:backend, :keepalive}
     end
 
+    # From the snapshot on, so mesh edits that would widen a dest are
+    # refused (and HA commands released) before the first music frame.
+    test "the snapshot's bulbs are held while it is persisted; an entry that fails lets them go",
+         ctx do
+      hub = start_hub(ctx, store_timeout_ms: 500)
+      assert_receive {:backend, {:streaming, %{held: []}}}, 1_000
+      frame(hub, red_green())
+      assert_receive {:backend, {:snapshot, _, {^hub, tag}}}, 1_000
+      :ok = :sys.suspend(ctx.store)
+      send(hub, {tag, {:ok, @snapshot}})
+      Hub.status(hub)
+      assert_received {:backend, {:streaming, %{streaming: [], held: ["A", "B", "C"]}}}
+
+      advance(ctx, 1_000)
+      wake(hub)
+      assert %{phase: :idle} = Hub.status(hub)
+      assert_received {:backend, {:streaming, %{streaming: [], held: []}}}
+      :ok = :sys.resume(ctx.store)
+    end
+
     test "a shrinking overlay waits out the interval; a held one is refreshed every 5 s", ctx do
       hub = start_hub(ctx)
       settled(ctx, hub)
