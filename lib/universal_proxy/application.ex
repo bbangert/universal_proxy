@@ -133,7 +133,16 @@ defmodule UniversalProxy.Application do
         # (see UniversalProxy.Bluetooth @moduledoc).
         UniversalProxy.Bluetooth,
         # Espex-backed ESPHome Native API server with our hardware adapters
-        UniversalProxy.ESPHome.Supervisor
+        UniversalProxy.ESPHome.Supervisor,
+        # LED stream (Store, Hub, receivers): AFTER ESPHome.Supervisor, so
+        # the mesh Commander is up for a boot-time restore of an unfinished
+        # stream and for HA overrides. Outside the mesh subtree, which
+        # restarts far more often. BT targets only (`:ignore` elsewhere).
+        UniversalProxy.LedStream.Supervisor,
+        # Starts the LED stream subtree again, after a backoff, if it ever
+        # gives up (it is `:temporary`). After it: `:ignore` when it isn't
+        # running, and stopped first on shutdown.
+        UniversalProxy.LedStream.Guard
       ]
 
     # See https://hexdocs.pm/elixir/Supervisor.html

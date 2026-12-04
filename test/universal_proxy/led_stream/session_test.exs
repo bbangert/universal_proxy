@@ -800,16 +800,67 @@ defmodule UniversalProxy.LedStream.SessionTest do
   test "salvage_snapshot/1 keeps the valid bulbs and dests" do
     term = %{
       bulbs: %{"m1" => :s1, :m2 => :s2, "m3" => nil},
-      dests: %{@g => ["m1", :m2], {:zone, 1} => ["m3"], @n4 => "m3"}
+      dests: %{@n4 => ["m3"], {:zone, 1} => ["m3"], {:node, "m5"} => "m3"}
     }
 
     assert {:ok, snap, dropped} = Session.salvage_snapshot(term)
-    assert snap == %{bulbs: %{"m1" => :s1, "m3" => nil}, dests: %{@g => ["m1"]}}
+    assert snap == %{bulbs: %{"m1" => :s1, "m3" => nil}, dests: %{@n4 => ["m3"]}}
     assert Session.valid_snapshot?(snap)
     assert dropped.bulbs == [:m2]
-    assert Enum.sort(dropped.dests) == Enum.sort([{:zone, 1}, @n4])
+    assert Enum.sort(dropped.dests) == Enum.sort([{:zone, 1}, {:node, "m5"}])
     assert Session.salvage_snapshot(:garbage) == :error
     assert Session.salvage_snapshot(%{bulbs: [], dests: %{}}) == :error
+  end
+
+  # A dest's member that isn't a MAC is a bulb nothing can restore: the
+  # dest is dropped whole, never streamed with its membership cut down.
+  test "salvage_snapshot/1 drops a dest with a member that isn't a MAC" do
+    term = %{bulbs: %{"m1" => :s1, :m2 => :s2}, dests: %{@g => ["m1", :m2], @n4 => ["m1"]}}
+
+    assert {:ok, snap, dropped} = Session.salvage_snapshot(term)
+    assert snap == %{bulbs: %{"m1" => :s1}, dests: %{@n4 => ["m1"]}}
+    assert dropped == %{bulbs: [:m2], dests: [@g]}
+
+    # Nor does an improper member list crash either check.
+    improper = %{bulbs: %{"m1" => :s1}, dests: %{@g => ["m1" | :m2]}}
+    refute Session.valid_snapshot?(improper)
+    assert {:ok, %{dests: %{}}, %{dests: [@g]}} = Session.salvage_snapshot(improper)
+  end
+
+  test "a salvaged snapshot never streams a dest it dropped; its bulbs are restored" do
+    term = %{bulbs: %{"m1" => :s1, "m2" => :s2, :m3 => :s3}, dests: %{@g => ["m1", "m2", :m3]}}
+    {:ok, snap, _dropped} = Session.salvage_snapshot(term)
+    {:ok, s, [{:restore, id, ^snap}]} = Session.recover(snap, [@g, @n4], 0, mesh_up?: true)
+
+    {s, effects} = Session.handle(s, {:frame, [{@g, @red}]}, 10)
+    assert Session.active_dests(s) == []
+    refute Enum.any?(effects, &match?({:put, _}, &1))
+    assert {:cancel_restore, id} in effects
+
+    assert [{:restore_released, _, %{"m1" => :s1, "m2" => :s2}}] =
+             Enum.filter(effects, &match?({:restore_released, _, _}, &1))
+  end
+
+  test "carry_over/2 keeps an idle session's hold-off, not its held frame" do
+    {:ok, old} = Session.new([@g], mesh_up?: true)
+    {:ok, new} = Session.new([@n4], mesh_up?: true, silence_ms: 9_000)
+
+    old = %{
+      old
+      | retry_at: 5_000,
+        holdoff: 4_000,
+        entered_at: 100,
+        ended_at: 1_000,
+        last_restore_at: 900,
+        deferred: {1_000, [{@g, @red}]}
+    }
+
+    carried = Session.carry_over(new, old)
+    assert Session.holdoff_until(carried, 1_000) == Session.holdoff_until(old, 1_000)
+
+    assert %{retry_at: 5_000, holdoff: 4_000, entered_at: 100, ended_at: 1_000} = carried
+    assert %{last_restore_at: 900, deferred: nil, silence_ms: 9_000} = carried
+    assert Session.carry_over(new, %{old | phase: :streaming}) == new
   end
 
   test "valid_snapshot?/1" do

@@ -270,6 +270,28 @@ defmodule UniversalProxy.LedStream.Session do
     end
   end
 
+  @doc """
+  An idle session `new` (new dests or options) that keeps the hold-off
+  of the idle session `old` it replaces: when the next entry may start,
+  the churn that doubles it, and when the last restore was issued. A
+  frame held from the hold-off is not kept: it was mapped for `old`'s
+  dests (the stream's next frame is held again). Either one not idle:
+  `new` as it is.
+  """
+  @spec carry_over(t(), t()) :: t()
+  def carry_over(%__MODULE__{phase: :idle} = new, %__MODULE__{phase: :idle} = old) do
+    %{
+      new
+      | retry_at: old.retry_at,
+        holdoff: old.holdoff,
+        entered_at: old.entered_at,
+        ended_at: old.ended_at,
+        last_restore_at: old.last_restore_at
+    }
+  end
+
+  def carry_over(%__MODULE__{} = new, %__MODULE__{}), do: new
+
   @doc "The current phase."
   @spec phase(t()) :: phase()
   def phase(%__MODULE__{phase: phase}), do: phase
@@ -354,18 +376,20 @@ defmodule UniversalProxy.LedStream.Session do
   @spec valid_snapshot?(term()) :: boolean()
   def valid_snapshot?(%{bulbs: bulbs, dests: dests}) when is_map(bulbs) and is_map(dests) do
     Enum.all?(bulbs, fn {mac, _state} -> is_binary(mac) end) and
-      Enum.all?(dests, fn {dest, macs} ->
-        valid_dest?(dest) and is_list(macs) and Enum.all?(macs, &is_binary/1)
-      end)
+      Enum.all?(dests, fn {dest, macs} -> valid_dest?(dest) and macs?(macs) end)
   end
 
   def valid_snapshot?(_term), do: false
 
   @doc """
   The usable part of a stored term that fails `valid_snapshot?/1`: the
-  bulbs keyed by a MAC string and the dests that are valid, each with its
-  MAC strings. Restoring those is safe (a bulb no dest reaches any more is
-  still restored, as a released one). `{:ok, snapshot, dropped}`, where
+  bulbs keyed by a MAC string and the dests that are valid with only MAC
+  strings for members. A dest with any other member is dropped whole:
+  that member is a bulb nothing can restore, and streaming the dest
+  again would put it in music mode with no snapshot. Restoring the rest
+  is safe (a bulb no dest reaches any more is still restored, and never
+  streamed: a resumed stream restores it as a released one).
+  `{:ok, snapshot, dropped}`, where
   `dropped` lists what was left out (`%{bulbs: [key], dests: [dest]}`),
   or `:error` for a term with no `bulbs`/`dests` maps at all.
   """
@@ -375,9 +399,9 @@ defmodule UniversalProxy.LedStream.Session do
     {good_bulbs, bad_bulbs} = Enum.split_with(bulbs, fn {mac, _state} -> is_binary(mac) end)
 
     {good_dests, bad_dests} =
-      Enum.split_with(dests, fn {dest, macs} -> valid_dest?(dest) and is_list(macs) end)
+      Enum.split_with(dests, fn {dest, macs} -> valid_dest?(dest) and macs?(macs) end)
 
-    dests = Map.new(good_dests, fn {dest, macs} -> {dest, Enum.filter(macs, &is_binary/1)} end)
+    dests = Map.new(good_dests)
 
     dropped = %{
       bulbs: Enum.map(bad_bulbs, &elem(&1, 0)),
@@ -388,6 +412,11 @@ defmodule UniversalProxy.LedStream.Session do
   end
 
   def salvage_snapshot(_term), do: :error
+
+  # A proper list of MAC strings (a stored term may be anything).
+  defp macs?([]), do: true
+  defp macs?([mac | rest]) when is_binary(mac), do: macs?(rest)
+  defp macs?(_other), do: false
 
   defp valid_dest?(:broadcast), do: true
   defp valid_dest?({:node, who}), do: is_binary(who)
