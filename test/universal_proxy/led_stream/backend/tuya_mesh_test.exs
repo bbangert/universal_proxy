@@ -108,7 +108,21 @@ defmodule UniversalProxy.LedStream.Backend.TuyaMeshTest do
     sup = start_supervised!({Task.Supervisor, []}, id: :tasks)
     resolver = start_supervised!({FakeProc, test: test, reply: resolver_reply}, id: :resolver)
     commander = start_supervised!({FakeProc, test: test, reply: commander_reply}, id: :commander)
-    [resolver: resolver, commander: commander, task_supervisor: sup, presence: :no_presence]
+    # Lights' groups: no bulb holds a group it isn't a member of.
+    views = for g <- @status.groups, do: Map.put(g, :holders, g.members)
+
+    lights =
+      start_supervised!({FakeProc, test: test, reply: fn :groups -> {:ok, %{groups: views}} end},
+        id: :lights
+      )
+
+    [
+      resolver: resolver,
+      commander: commander,
+      lights: lights,
+      task_supervisor: sup,
+      presence: :no_presence
+    ]
   end
 
   @a "DC23530FB34A"
@@ -162,6 +176,48 @@ defmodule UniversalProxy.LedStream.Backend.TuyaMeshTest do
     config2 = Keyword.put(config, :commander, :no_commander)
     assert :ok = TuyaMesh.snapshot([{:node, @a}], {self(), tag}, config2)
     assert_receive {^tag, {:error, :unavailable}}, 1_000
+  end
+
+  # A bulb removed from a group whose leave isn't confirmed may still
+  # take its frames: it is snapshotted with the group (Lights' holders).
+  test "a group dest's snapshot takes every bulb that may hold the group" do
+    test = self()
+
+    config =
+      fakes(fn :status -> @status end, fn {:led_snapshot, macs} -> Map.new(macs, &{&1, nil}) end)
+
+    groups = fn :groups ->
+      send(test, :groups_read)
+
+      {:ok,
+       %{
+         groups: [
+           %{local_id: 1, name: "path and post", members: [@a, @b], holders: [@a, @b, @c]},
+           %{local_id: 2, name: "empty", members: [], holders: [@c]}
+         ],
+         slots: %{}
+       }}
+    end
+
+    lights = start_supervised!({FakeProc, test: test, reply: groups}, id: :groups_lights)
+    config = Keyword.put(config, :lights, lights)
+
+    tag = make_ref()
+    dests = [{:group, "path and post"}, {:group, 2}]
+    assert :ok = TuyaMesh.snapshot(dests, {self(), tag}, config)
+    assert_receive {^tag, {:ok, %{bulbs: bulbs, dests: by_dest}}}, 1_000
+    assert by_dest == %{{:group, "path and post"} => [@a, @b, @c], {:group, 2} => [@c]}
+    assert bulbs |> Map.keys() |> Enum.sort() == Enum.sort([@a, @b, @c])
+    assert_received :groups_read
+
+    # No group dest: Lights isn't asked. A group dest with no Lights: no
+    # snapshot (the session tries again).
+    no_lights = Keyword.put(config, :lights, :no_lights)
+    assert :ok = TuyaMesh.snapshot([{:node, @a}, :broadcast], {self(), tag}, no_lights)
+    assert_receive {^tag, {:ok, %{dests: %{:broadcast => [_, _, _]}}}}, 1_000
+    assert :ok = TuyaMesh.snapshot([{:group, 1}], {self(), tag}, no_lights)
+    assert_receive {^tag, {:error, :not_running}}, 1_000
+    refute_received :groups_read
   end
 
   @tag :capture_log

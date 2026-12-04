@@ -9,8 +9,9 @@ defmodule UniversalProxy.LedStream.Backend.TuyaMesh do
       (`UniversalProxy.TuyaMesh.topic/0`): available while the mesh runs,
       Lights runs and the radio is ready.
     * **Snapshots** read the Resolver's status (which bulbs a dest
-      reaches: a bulb itself, a group its members, `:broadcast` every
-      bulb) and what the Commander still owes each bulb, else its kept
+      reaches: a bulb itself, a group its members and any other bulb
+      `Lights.groups/1` says may still hold it (a leave not yet
+      confirmed), `:broadcast` every bulb) and what the Commander still owes each bulb, else its kept
       state (`Commander.led_snapshot/3`, which also marks the bulbs as
       taken by a stream: an HA command from then on makes their restore
       stale), else the DPs Lights last heard from it (in the same
@@ -220,7 +221,7 @@ defmodule UniversalProxy.LedStream.Backend.TuyaMesh do
 
   defp macs_of({:group, id_or_name}, _bulbs, groups) do
     case Enum.find(groups, &(&1.local_id == id_or_name or Map.get(&1, :name) == id_or_name)) do
-      %{members: members} -> members
+      %{members: members} = group -> Enum.uniq(members ++ Map.get(group, :holders, []))
       nil -> []
     end
   end
@@ -229,6 +230,7 @@ defmodule UniversalProxy.LedStream.Backend.TuyaMesh do
 
   defp build_snapshot(dests, config) do
     with {:ok, status} <- status(config),
+         {:ok, status} <- with_holders(status, dests, config),
          by_dest = resolve_dests(dests, status),
          macs = by_dest |> Map.values() |> List.flatten() |> Enum.uniq(),
          true <- macs != [] || {:error, :no_bulbs},
@@ -241,6 +243,26 @@ defmodule UniversalProxy.LedStream.Backend.TuyaMesh do
         end)
 
       {:ok, %{bulbs: bulbs, dests: by_dest}}
+    end
+  end
+
+  # A bulb taken out of a group may hold it until its leave is confirmed,
+  # so it still takes the group's frames: every group dest reaches the
+  # bulbs Lights says may hold it (`holders`), not only its members. No
+  # Lights to ask: no snapshot (the session tries again).
+  defp with_holders(status, dests, config) do
+    if Enum.any?(dests, &match?({:group, _}, &1)) do
+      with {:ok, %{groups: views}} <- Lights.groups(server: lights(config)) do
+        holders = Map.new(views, &{&1.local_id, &1.holders})
+
+        groups =
+          for group <- Map.get(status, :groups, []),
+              do: Map.put(group, :holders, Map.get(holders, group.local_id, []))
+
+        {:ok, Map.put(status, :groups, groups)}
+      end
+    else
+      {:ok, status}
     end
   end
 

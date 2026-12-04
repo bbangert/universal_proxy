@@ -72,6 +72,9 @@ defmodule UniversalProxy.LedStream.HubCommanderTest do
       {:reply, status, s}
     end
 
+    def handle_call(:groups, _from, s),
+      do: {:reply, {:ok, %{groups: [%{local_id: 1, holders: s.macs}]}}, s}
+
     def handle_call({:macs, macs}, _from, s), do: {:reply, :ok, %{s | macs: macs}}
 
     def handle_call({:stream, dest, _dps, _window_ms, {pid, ref}}, _from, s) do
