@@ -940,6 +940,26 @@ defmodule UniversalProxy.LedStream.ReceiverTest do
       :ok = GenServer.stop(e131)
       assert_receive :hub_terminated, 1_000
     end
+
+    test "a frame still waiting when the other protocol takes over is discarded", ctx do
+      claim = Claim.new()
+      {ddp, _} = start(ctx, :ddp, claim: claim)
+      {e131, _} = start(ctx, :e131, claim: claim)
+      inject(ddp, @loopback, Ddp.build(@red))
+      assert_receive {:hub_frame, @red}, 1_000
+
+      # DDP's next frame is waiting for its flush (the receiver held up
+      # past takeover_ms) when E1.31 takes the claim and delivers.
+      _ = :sys.replace_state(ddp, &%{&1 | pending: @blue, flush?: true})
+      advance(ctx, 2_000)
+      inject(e131, @loopback, e131(@green, seq: 1))
+      assert_receive {:hub_frame, @green}, 1_000
+
+      send(ddp, :flush)
+      assert %{dropped: 1, frames: 1} = counters(ddp)
+      refute_received {:hub_frame, @blue}
+      assert Claim.owner(claim) == :e131
+    end
   end
 
   # -- helpers --

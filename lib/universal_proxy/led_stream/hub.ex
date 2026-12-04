@@ -171,14 +171,16 @@ defmodule UniversalProxy.LedStream.Hub do
 
   ## Known limits
 
-  Two orderings are not fenced; each costs at most a moment of light,
-  and fencing them would need sequence numbers or acknowledgements
-  across processes for it:
+  Two orderings are not fully fenced; each costs at most a moment of
+  light:
 
     * A stream end (`terminated/1`) takes the frame waiting in the slot
-      first, as one sent before it. A frame written after the end but
-      before the Hub got to it is taken the same way, so the stream ends
-      anyway; its next frame (streams are continuous) resumes it.
+      first, as one sent before it. The receiver ending the stream waits
+      for the Hub to handle it before freeing the claim, so the other
+      protocol's first frame comes after; only when the Hub doesn't
+      answer within 500 ms can that frame be taken as the old stream's
+      and the new stream end at once. Its next frame (streams are
+      continuous) resumes it.
     * A frame resuming a stream in its restore grace cancels the restore
       by message (`Backend.cancel_restore/2`): restore frames the back
       end already queued can still air after the first resumed frame and
@@ -263,9 +265,18 @@ defmodule UniversalProxy.LedStream.Hub do
     ArgumentError -> :dropped
   end
 
-  @doc "The active source ended its stream (E1.31 stream terminated). Never blocks."
-  @spec terminated(GenServer.server()) :: :ok
-  def terminated(server \\ __MODULE__), do: GenServer.cast(server, :terminated)
+  @doc """
+  The active source ended its stream (E1.31 stream terminated). Returns
+  once the Hub has handled it, so a receiver frees the claim only after
+  (see "Known limits"); waits at most `timeout` ms (500), and is `:ok`
+  for a Hub that is down or doesn't answer in time.
+  """
+  @spec terminated(GenServer.server(), timeout()) :: :ok
+  def terminated(server \\ __MODULE__, timeout \\ 500) do
+    GenServer.call(server, :terminated, timeout)
+  catch
+    :exit, _ -> :ok
+  end
 
   @doc """
   An HA command for `macs` wins over the stream (`Session.release/3`).
@@ -364,14 +375,8 @@ defmodule UniversalProxy.LedStream.Hub do
     {:noreply, finish(state, now)}
   end
 
-  # A frame still waiting goes first: it came before the stream ended.
-  @impl GenServer
-  def handle_cast(:terminated, state) do
-    state = take_frame(state)
-    {:noreply, if(state.recovered?, do: run(state, [:terminated]), else: state)}
-  end
-
   # Nothing is held before recovery (no overlay was sent yet).
+  @impl GenServer
   def handle_cast({:release, _macs, {pid, tag}}, %{recovered?: false} = state) do
     send(pid, {tag, {:ok, %{}}})
     {:noreply, state}
@@ -386,7 +391,13 @@ defmodule UniversalProxy.LedStream.Hub do
     {:noreply, finish(%{state | release_replies: replies}, now)}
   end
 
+  # A frame still waiting goes first: it came before the stream ended.
   @impl GenServer
+  def handle_call(:terminated, _from, state) do
+    state = take_frame(state)
+    {:reply, :ok, if(state.recovered?, do: run(state, [:terminated]), else: state)}
+  end
+
   def handle_call(:status, _from, state) do
     now = now(state)
 

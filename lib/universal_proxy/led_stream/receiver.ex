@@ -125,10 +125,11 @@ defmodule UniversalProxy.LedStream.Receiver do
 
   The receiver traps exits, so a stop (the setting going off, a settings
   change, a shutdown) or a crash runs `terminate/2`: when this receiver
-  holds the claim it tells the Hub the stream ended, then releases the
-  claim, so the bulbs are restored at once instead of after the Hub's
-  silence timeout (and the other protocol can't take the claim before
-  the Hub is told). A receiver killed outright skips that; the Manager,
+  holds the claim it tells the Hub the stream ended and, once the Hub
+  has handled that (at most 500 ms), releases the claim, so the bulbs
+  are restored at once instead of after the Hub's silence timeout (and
+  the other protocol's first frame can't be taken as the end of this
+  stream). A receiver killed outright skips that; the Manager,
   which monitors it, does the same on its DOWN.
 
   Options: `:protocol` (required), `:port` (4048 / 5568; 0 picks one),
@@ -234,7 +235,8 @@ defmodule UniversalProxy.LedStream.Receiver do
   `received`, then where each packet went (`filtered` by the allowlist,
   `malformed`, `unsupported`, `ignored` as useless, `rate_limited`,
   `not_active`, `out_of_order`, `universe_limit`, or `accepted`),
-  `frames` the Hub took and `dropped` ones it didn't (not running),
+  `frames` the Hub took and `dropped` ones it didn't (not running) or
+  this receiver no longer held the claim for when they were due,
   `terminated` streams, `errors` (raised and caught), `socket_errors`
   (receive errors and lost sockets), `bind_failures`, `join_failures`. `{:error, :not_running}` when it is
   down, `{:error, :timeout}` when it doesn't answer in time (wedged, not
@@ -631,7 +633,16 @@ defmodule UniversalProxy.LedStream.Receiver do
 
   defp flush(%{pending: nil} = state), do: %{state | flush?: false}
 
-  defp flush(%{hub: {hub, server}} = state) do
+  # The claim was checked when the frame was admitted; a receiver held up
+  # past `takeover_ms` since may have lost it, and its frame must not
+  # overwrite the other protocol's.
+  defp flush(%{protocol: protocol} = state) do
+    if Claim.owner(state.claim) == protocol,
+      do: hand_over(state),
+      else: count(%{state | pending: nil, flush?: false}, :dropped)
+  end
+
+  defp hand_over(%{hub: {hub, server}} = state) do
     rgb = state.pending
     state = %{state | pending: nil, flush?: false}
 
@@ -655,9 +666,10 @@ defmodule UniversalProxy.LedStream.Receiver do
   end
 
   # Tells the Hub the stream ended, if this receiver was feeding it:
-  # while still holding the claim, so the other protocol can't have
-  # started a stream the cast would end. The claim is freed even if the
-  # Hub module raises.
+  # while still holding the claim, and frees it once the Hub has handled
+  # that (`Hub.terminated/1` waits up to 500 ms), so the other protocol's
+  # first frame can't be taken as this stream's. The claim is freed even
+  # if the Hub module raises.
   defp end_stream(%{hub: {hub, server}} = state) do
     if Claim.owner(state.claim) == state.protocol do
       try do

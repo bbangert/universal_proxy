@@ -627,6 +627,31 @@ defmodule UniversalProxy.LedStream.HubTest do
       assert music_mode?(dps)
     end
 
+    # A receiver frees the claim once terminated/1 returns: the other
+    # protocol's first frame, written right after, starts a new stream
+    # rather than being taken as the end of the old one.
+    test "the end of a stream is handled by the time terminated/1 returns", ctx do
+      hub = start_hub(ctx)
+      first = enter(ctx, hub)
+      air(ctx, hub, first)
+      :ok = :sys.suspend(hub)
+      ending = Task.async(fn -> Hub.terminated(hub) end)
+      refute Task.yield(ending, 100)
+      :ok = :sys.resume(hub)
+      assert :ok = Task.await(ending)
+      frame(hub, <<0, 0, 255, 0, 0, 255>>)
+      assert %{phase: :streaming, stats: %{frames_in: 2}} = sync(hub)
+    end
+
+    test "a Hub that doesn't answer in time ends the call all the same", ctx do
+      hub = start_hub(ctx)
+      :ok = :sys.suspend(hub)
+      assert :ok = Hub.terminated(hub, 10)
+      :ok = :sys.resume(hub)
+      assert %{phase: :idle} = sync(hub)
+      assert :ok = Hub.terminated(:no_such_hub)
+    end
+
     test "a frame queued before the termination is processed before it", ctx do
       hub = start_hub(ctx)
       settled(ctx, hub)
