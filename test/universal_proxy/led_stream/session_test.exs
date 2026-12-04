@@ -219,6 +219,26 @@ defmodule UniversalProxy.LedStream.SessionTest do
       assert Session.snapshot(s) == @snap
     end
 
+    # The mesh (its groups) may change while it is down: a snapshot that
+    # was waiting on it is only restored, and the next frame after that
+    # snapshots afresh.
+    test "a stream that ended with the mesh down, or lost it in the grace, is only restored" do
+      {s, _} = Session.handle(streaming(), :mesh_down, 0)
+      {s, _} = Session.handle(s, :terminated, 0)
+      {s, _} = Session.handle(s, :mesh_up, 100)
+      assert {s, []} = Session.handle(s, {:frame, [{@g, @red}]}, 200)
+      assert Session.phase(s) == :restoring
+
+      {s, _} = Session.handle(streaming(), :terminated, 0)
+      {s, _} = Session.handle(s, :mesh_down, 100)
+      {s, _} = Session.handle(s, :mesh_up, 200)
+      assert {s, []} = Session.handle(s, {:frame, [{@g, @red}]}, 300)
+      assert Session.phase(s) == :restoring
+      assert {s, [{:restore, id, @snap}]} = Session.handle(s, :tick, 5_000)
+      assert {s, [:clear_snapshot]} = Session.handle(s, {:restore_confirmed, id}, 5_100)
+      assert {_, [{:snapshot, _, _}]} = Session.handle(s, {:frame, [{@g, @red}]}, 7_100)
+    end
+
     test "a terminated/data toggler gets at most one restore per restore_interval_ms" do
       s = streaming()
 

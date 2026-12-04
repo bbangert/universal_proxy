@@ -60,7 +60,9 @@ defmodule UniversalProxy.LedStream.Session do
       persisted snapshot) enters `:restoring` and only restores: frames
       never resume `:streaming` against that snapshot (a group's members
       may have changed since), and the first frame after the restore
-      snapshots afresh.
+      snapshots afresh. So does a stream that ended with the mesh down,
+      or whose mesh went down before its restore was confirmed (a mesh
+      cleared and uploaded again may group the bulbs differently).
     * The stream ends on `:terminated` (the caller decides when a source
       has terminated: see `SourceArbiter`) or when no frame arrived for
       `silence_ms` (default 2 500). The restore then waits
@@ -174,7 +176,7 @@ defmodule UniversalProxy.LedStream.Session do
           entered_at: integer() | nil,
           ended_at: integer() | nil,
           deferred: nil | {[{dest(), rgb()}], integer()},
-          recovered?: boolean(),
+          restore_only?: boolean(),
           next_id: id()
         }
 
@@ -202,7 +204,7 @@ defmodule UniversalProxy.LedStream.Session do
             entered_at: nil,
             ended_at: nil,
             deferred: nil,
-            recovered?: false,
+            restore_only?: false,
             next_id: 1
 
   @timers [
@@ -269,7 +271,7 @@ defmodule UniversalProxy.LedStream.Session do
       else
         last = Keyword.get(opts, :last_restore_at)
         s = %{s | last_restore_at: if(is_integer(last), do: min(last, now))}
-        s = put_snapshot(%{s | phase: :restoring, recovered?: true}, snapshot)
+        s = put_snapshot(%{s | phase: :restoring, restore_only?: true}, snapshot)
         {s, effects} = begin_restore(s, now, spaced(s, now), [])
         {:ok, s, effects}
       end
@@ -676,10 +678,12 @@ defmodule UniversalProxy.LedStream.Session do
   defp restoring(%{restore: %{id: id} = restore} = s, {:restore_failed, id, _reason}, now),
     do: {%{s | restore: %{restore | id: nil, issued?: false, not_before: retry_at(s, now)}}, []}
 
+  # A recovered snapshot, or one the mesh went down under (its groups may
+  # have changed meanwhile), is restored, never resumed.
+  defp restoring(%{restore_only?: true} = s, {:frame, _mapped}, _now), do: {s, []}
+
   # Bulbs no active dest covers (the rest of a group released while
   # restoring) get their own restore: streaming won't touch them again.
-  # A recovered snapshot is restored, never resumed.
-  defp restoring(%{recovered?: true} = s, {:frame, _mapped}, _now), do: {s, []}
 
   defp restoring(%{restore: restore} = s, {:frame, mapped}, now) do
     cancel = if restore.issued?, do: [{:cancel_restore, restore.id}], else: []
@@ -718,6 +722,7 @@ defmodule UniversalProxy.LedStream.Session do
   end
 
   defp mesh(%{phase: :restoring} = s, :up, now), do: maybe_issue(s, now, [])
+  defp mesh(%{phase: :restoring} = s, :down, _now), do: {%{s | restore_only?: true}, []}
   defp mesh(%{phase: :idle} = s, :down, _now), do: {%{s | deferred: nil}, []}
   defp mesh(s, _change, _now), do: {s, []}
 
@@ -750,7 +755,15 @@ defmodule UniversalProxy.LedStream.Session do
   defp end_stream(s, now) do
     not_before = spaced(s, now + s.restore_grace_ms)
     effects = [:stop_sending | cancel_side(s)]
-    s = %{s | phase: :restoring, side: [], side_hold: hold_side(s, now)}
+
+    s = %{
+      s
+      | phase: :restoring,
+        side: [],
+        side_hold: hold_side(s, now),
+        restore_only?: s.restore_only? or not s.mesh_up?
+    }
+
     begin_restore(s, now, not_before, effects)
   end
 
@@ -900,7 +913,7 @@ defmodule UniversalProxy.LedStream.Session do
         persist: nil,
         side: [],
         side_hold: %{},
-        recovered?: false
+        restore_only?: false
     }
 
   # A persist after a failed one keeps its backoff.
