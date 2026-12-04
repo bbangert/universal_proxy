@@ -320,10 +320,13 @@ defmodule UniversalProxy.LedStream.Store do
   def handle_call(:settings, _from, state), do: {:reply, read_settings(state.table), state}
 
   def handle_call(:fetch_settings, _from, state),
-    do: {:reply, {:ok, read_settings(state.table)}, state}
+    do: {:reply, lookup_settings(state.table), state}
 
+  # Merged onto what is stored: a failed read refuses the write rather
+  # than overwriting the stored settings with the defaults.
   def handle_call({:put_settings, changes}, _from, state) do
-    with {:ok, merged} <- validate(changes, read_settings(state.table)),
+    with {:ok, stored} <- lookup_settings(state.table),
+         {:ok, merged} <- validate(changes, stored),
          :ok <- write(state.table, {@settings_key, merged}) do
       broadcast(state.pubsub)
       {:reply, :ok, state}
@@ -570,9 +573,17 @@ defmodule UniversalProxy.LedStream.Store do
     :file.close(io)
   end
 
-  # Unknown or invalid stored keys (an older or newer build) fall back to
-  # their defaults one by one.
   defp read_settings(table) do
+    case lookup_settings(table) do
+      {:ok, settings} -> settings
+      {:error, :unavailable} -> @defaults
+    end
+  end
+
+  # Unknown or invalid stored keys (an older or newer build) fall back to
+  # their defaults one by one; a lookup error (I/O on the open table) is
+  # `{:error, :unavailable}`.
+  defp lookup_settings(table) do
     case :dets.lookup(table, @settings_key) do
       [{@settings_key, stored}] when is_map(stored) ->
         kept =
@@ -581,10 +592,14 @@ defmodule UniversalProxy.LedStream.Store do
               valid?(key, value),
               do: {key, value}
 
-        Map.merge(@defaults, Map.new(kept))
+        {:ok, Map.merge(@defaults, Map.new(kept))}
 
-      _none_or_unreadable ->
-        @defaults
+      {:error, reason} ->
+        Logger.error("LedStream.Store: can't read the settings: #{inspect(reason)}")
+        {:error, :unavailable}
+
+      _none_or_not_a_map ->
+        {:ok, @defaults}
     end
   end
 

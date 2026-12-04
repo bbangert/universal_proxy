@@ -60,6 +60,23 @@ defmodule UniversalProxy.LedStream.StoreTest do
       assert {:ok, %{allowed_sources: []}} = Store.fetch_settings(store)
     end
 
+    test "a lookup error on the open table is unavailable; settings/1 reads the defaults",
+         %{opts: opts} do
+      store = start(opts)
+      :ok = Store.put_settings(%{enabled?: true}, store)
+
+      # Overwritten in place under the open table: the next lookup fails.
+      path = opts[:dets_path]
+      junk = :binary.copy(<<0xAB>>, File.stat!(path).size)
+      {:ok, io} = :file.open(to_charlist(path), [:read, :write, :binary, :raw])
+      :ok = :file.pwrite(io, 0, junk)
+      :ok = :file.close(io)
+
+      assert Store.fetch_settings(store) == {:error, :unavailable}
+      assert Store.settings(store) == Store.defaults()
+      assert Store.put_settings(%{delay_ms: 5}, store) == {:error, :unavailable}
+    end
+
     test "a degraded store is unavailable, not the defaults", %{opts: opts, tmp_dir: tmp_dir} do
       blocker = Path.join(tmp_dir, "not_a_dir")
       File.write!(blocker, "")
