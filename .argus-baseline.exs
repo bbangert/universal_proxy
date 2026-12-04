@@ -341,5 +341,15 @@
       "UniversalProxy.LedStream.Backend.TuyaMesh.restore/3 runs again and again: each run monitors a process and records it in UniversalProxy.LedStream.Backend.TuyaMesh. Another of UniversalProxy.LedStream.Backend.TuyaMesh's callbacks drops that record while the process may still be alive (a delete, an unsubscribe, a reset) and does not demonitor it. The monitor outlives the entry it stood for: when the same process registers again it is monitored again, and the old monitors pile up until it exits.",
     reason:
       "False positive: the back end is a stateless callback module run in the Hub's process; restore/3 returns its monitor on the Commander to the Hub, which keeps it in its restores map and demonitors it (with :flush) wherever that entry is dropped: on the answer, a cancel, a timeout, a rebuild, or the monitor's own DOWN. The record cancel_restore/2 drops is the Commander's reply_to, which never held the monitor. Restore ids are fresh per session (Session.take_id/1), so no entry is overwritten. hub_test 'no restore leaves its monitor behind' checks the Hub's monitors through answer, timeout and cancel."
+  },
+  %{
+    analysis: "shutdown",
+    file: "lib/universal_proxy/led_stream/receivers/manager.ex",
+    title: "terminate/2 does work a supervisor shutdown will skip",
+    at_label: "a supervisor shutdown skips this",
+    detail:
+      "UniversalProxy.LedStream.Receivers.Manager does not trap exits, so a GenServer shutdown from its supervisor kills it outright and terminate/2 never runs. UniversalProxy.LedStream.Receivers.Manager.note_crash/2 calls :atomics.add_get/3, which the effect model cannot classify — so this cannot say WHAT is skipped, only that terminate/2 does more than log and none of it will happen on the normal stop path. If that call releases a lease, closes a session or flushes a buffer, it is silently not happening in production.",
+    reason:
+      "False positive: terminate/2 only records a crash (crash?/1 is false for :normal, :shutdown and {:shutdown, _}) in the restart-budget ring the Receivers supervisor owns, to log the crash that spends that budget. On the shutdown path the finding says is skipped there is nothing to record; no lease, session or buffer is involved (the receivers end their own streams in their terminate/2, and they trap exits). Not trapping exits is deliberate: a PubSub registry restart must take the manager down through its subscription link (see the Manager moduledoc)."
   }
 ]

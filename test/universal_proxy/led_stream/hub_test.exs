@@ -461,9 +461,9 @@ defmodule UniversalProxy.LedStream.HubTest do
       assert %{stats: %{frames_in: 1, coalesced: 299}} = sync(hub)
 
       # No Hub by that name: dropped.
-      assert Hub.frame(red_green(), :no_such_hub) == :ok
+      assert Hub.frame(red_green(), :no_such_hub) == :dropped
       GenServer.stop(hub)
-      assert Hub.frame(red_green(), name) == :ok
+      assert Hub.frame(red_green(), name) == :dropped
       assert Hub.status(hub) == nil
     end
   end
@@ -625,6 +625,31 @@ defmodule UniversalProxy.LedStream.HubTest do
       refute_received {:backend, {:snapshot, _, _}}
       assert_receive {:backend, {:send, _, dps, _, _, _, _}}, 1_000
       assert music_mode?(dps)
+    end
+
+    # A receiver frees the claim once terminated/1 returns: the other
+    # protocol's first frame, written right after, starts a new stream
+    # rather than being taken as the end of the old one.
+    test "the end of a stream is handled by the time terminated/1 returns", ctx do
+      hub = start_hub(ctx)
+      first = enter(ctx, hub)
+      air(ctx, hub, first)
+      :ok = :sys.suspend(hub)
+      ending = Task.async(fn -> Hub.terminated(hub) end)
+      refute Task.yield(ending, 100)
+      :ok = :sys.resume(hub)
+      assert :ok = Task.await(ending)
+      frame(hub, <<0, 0, 255, 0, 0, 255>>)
+      assert %{phase: :streaming, stats: %{frames_in: 2}} = sync(hub)
+    end
+
+    test "a Hub that doesn't answer in time ends the call all the same", ctx do
+      hub = start_hub(ctx)
+      :ok = :sys.suspend(hub)
+      assert :ok = Hub.terminated(hub, 10)
+      :ok = :sys.resume(hub)
+      assert %{phase: :idle} = sync(hub)
+      assert :ok = Hub.terminated(:no_such_hub)
     end
 
     test "a frame queued before the termination is processed before it", ctx do
@@ -1370,6 +1395,31 @@ defmodule UniversalProxy.LedStream.HubTest do
 
       send(hub, {tag, :ok})
       assert %{phase: :idle, in_flight: nil} = sync(hub)
+      advance(ctx, 10_000)
+      frame(hub, red_green())
+      assert_receive {:backend, {:snapshot, [:broadcast], _}}, 1_000
+    end
+
+    # A receiver restarted for a new pixel count ends the stream, and a
+    # continuous sender's next frame would land in the grace.
+    test "a stream ended with a change waiting is restored, not resumed", ctx do
+      hub = start_hub(ctx)
+      first = enter(ctx, hub)
+      air(ctx, hub, first)
+      :ok = Store.put_settings(%{pixel_map: %{mode: :mirror, pixels: []}}, ctx.store)
+      sync(hub)
+      Hub.terminated(hub)
+      sync(hub)
+
+      frame(hub, <<0, 0, 255, 0, 0, 255>>)
+      assert %{phase: :restoring, stats: %{ignored: 1}} = sync(hub)
+      flush_backend()
+      advance(ctx, 1_000)
+      wake(hub)
+      assert_receive {:backend, {:restore, _snapshot, {^hub, tag}}}, 1_000
+
+      send(hub, {tag, :ok})
+      assert %{phase: :idle} = sync(hub)
       advance(ctx, 10_000)
       frame(hub, red_green())
       assert_receive {:backend, {:snapshot, [:broadcast], _}}, 1_000

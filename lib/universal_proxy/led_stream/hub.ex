@@ -153,7 +153,12 @@ defmodule UniversalProxy.LedStream.Hub do
   so a read that fails or times out is read again `:store_retry_ms`
   later, doubling up to a minute, until the settings are in. The new session keeps the hold-off
   of the one that ended (`Session.carry_over/2`), so a change never
-  lets a source that churns snapshot again sooner.
+  lets a source that churns snapshot again sooner. A frame that arrives
+  during the restore grace while a change is waiting is ignored rather
+  than resuming the stream: a receiver restarted for a new pixel count
+  ends its stream, and a continuous sender would otherwise keep the
+  session on the old map indefinitely. The restore runs, the change
+  applies, and the next frame starts a session on the new map.
 
   ## Shutdown
 
@@ -166,14 +171,16 @@ defmodule UniversalProxy.LedStream.Hub do
 
   ## Known limits
 
-  Two orderings are not fenced; each costs at most a moment of light,
-  and fencing them would need sequence numbers or acknowledgements
-  across processes for it:
+  Two orderings are not fully fenced; each costs at most a moment of
+  light:
 
     * A stream end (`terminated/1`) takes the frame waiting in the slot
-      first, as one sent before it. A frame written after the end but
-      before the Hub got to it is taken the same way, so the stream ends
-      anyway; its next frame (streams are continuous) resumes it.
+      first, as one sent before it. The receiver ending the stream waits
+      for the Hub to handle it before freeing the claim, so the other
+      protocol's first frame comes after; only when the Hub doesn't
+      answer within 500 ms can that frame be taken as the old stream's
+      and the new stream end at once. Its next frame (streams are
+      continuous) resumes it.
     * A frame resuming a stream in its restore grace cancels the restore
       by message (`Backend.cancel_restore/2`): restore frames the back
       end already queued can still air after the first resumed frame and
@@ -235,10 +242,10 @@ defmodule UniversalProxy.LedStream.Hub do
   @doc """
   One RGB frame (`r, g, b` per pixel) from a receiver. Never blocks and
   never touches the Hub process: the frame replaces any not yet taken
-  (see "Never blocking"); dropped while the Hub isn't running. `server`
-  is the Hub's registered name: an unnamed Hub takes no frames.
+  (see "Never blocking"). `:dropped` while the Hub isn't running.
+  `server` is the Hub's registered name: an unnamed Hub takes no frames.
   """
-  @spec frame(binary(), atom()) :: :ok
+  @spec frame(binary(), atom()) :: :ok | :dropped
   def frame(rgb, server \\ __MODULE__) when is_binary(rgb) and is_atom(server) do
     case :ets.lookup(server, :intake) do
       [{:intake, pid, slot}] ->
@@ -251,16 +258,25 @@ defmodule UniversalProxy.LedStream.Hub do
         :ok
 
       [] ->
-        :ok
+        :dropped
     end
   rescue
     # No Hub by that name (its table goes with it).
-    ArgumentError -> :ok
+    ArgumentError -> :dropped
   end
 
-  @doc "The active source ended its stream (E1.31 stream terminated). Never blocks."
-  @spec terminated(GenServer.server()) :: :ok
-  def terminated(server \\ __MODULE__), do: GenServer.cast(server, :terminated)
+  @doc """
+  The active source ended its stream (E1.31 stream terminated). Returns
+  once the Hub has handled it, so a receiver frees the claim only after
+  (see "Known limits"); waits at most `timeout` ms (500), and is `:ok`
+  for a Hub that is down or doesn't answer in time.
+  """
+  @spec terminated(GenServer.server(), timeout()) :: :ok
+  def terminated(server \\ __MODULE__, timeout \\ 500) do
+    GenServer.call(server, :terminated, timeout)
+  catch
+    :exit, _ -> :ok
+  end
 
   @doc """
   An HA command for `macs` wins over the stream (`Session.release/3`).
@@ -359,14 +375,8 @@ defmodule UniversalProxy.LedStream.Hub do
     {:noreply, finish(state, now)}
   end
 
-  # A frame still waiting goes first: it came before the stream ended.
-  @impl GenServer
-  def handle_cast(:terminated, state) do
-    state = take_frame(state)
-    {:noreply, if(state.recovered?, do: run(state, [:terminated]), else: state)}
-  end
-
   # Nothing is held before recovery (no overlay was sent yet).
+  @impl GenServer
   def handle_cast({:release, _macs, {pid, tag}}, %{recovered?: false} = state) do
     send(pid, {tag, {:ok, %{}}})
     {:noreply, state}
@@ -381,7 +391,13 @@ defmodule UniversalProxy.LedStream.Hub do
     {:noreply, finish(%{state | release_replies: replies}, now)}
   end
 
+  # A frame still waiting goes first: it came before the stream ended.
   @impl GenServer
+  def handle_call(:terminated, _from, state) do
+    state = take_frame(state)
+    {:reply, :ok, if(state.recovered?, do: run(state, [:terminated]), else: state)}
+  end
+
   def handle_call(:status, _from, state) do
     now = now(state)
 
@@ -770,13 +786,20 @@ defmodule UniversalProxy.LedStream.Hub do
          [{:frame, rgb}] <- :ets.take(state.intake, :frame) do
       state = update_in(state.stats.frames_in, &(&1 + 1))
 
-      if state.recovered?,
+      if state.recovered? and not settings_waiting?(state),
         do: run(state, [{:frame, PixelMap.map(state.pixel_map, rgb)}]),
         else: update_in(state.stats.ignored, &(&1 + 1))
     else
       _nothing -> state
     end
   end
+
+  # A stream that ended with a change waiting finishes its restore rather
+  # than resuming on the old map, so the change gets its idle moment.
+  defp settings_waiting?(%{pending_settings: %{}} = state),
+    do: Session.phase(state.session) == :restoring
+
+  defp settings_waiting?(_state), do: false
 
   # The frame slot: a table named after the Hub, which `frame/2` finds by
   # that name and which dies with the Hub (nothing global outlives it).

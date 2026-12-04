@@ -359,6 +359,8 @@ defmodule UniversalProxy.LedStream.HubCommanderTest do
     Agent.update(ctx.lights, &%{&1 | refuse?: true})
     Hub.terminated(hub)
     wait_until(fn -> LedOverride.restore_askers(led(ctx)) != [] end)
+    # The Commander is trying the restore: Lights refused it.
+    wait_until(fn -> Agent.get(ctx.lights, & &1.refused) != [] end)
 
     # What the Hub is told, in order.
     1 = :erlang.trace(hub, true, [:receive])
@@ -376,8 +378,6 @@ defmodule UniversalProxy.LedStream.HubCommanderTest do
 
     wait_until(fn -> Store.snapshot(ctx.store) == {:ok, nil} end)
     assert %{phase: :idle} = Hub.status(hub)
-    # The Commander was trying all along: Lights refused it.
-    assert Agent.get(ctx.lights, & &1.refused) != []
 
     Agent.update(ctx.lights, &%{&1 | refuse?: false})
     settled(ctx)
