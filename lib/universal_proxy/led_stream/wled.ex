@@ -123,7 +123,8 @@ defmodule UniversalProxy.LedStream.Wled do
   @doc """
   Whether the face is up: the settings readable (`:store`) and
   `available?/1`, and the DDP receiver's socket bound
-  (`UniversalProxy.LedStream.Receivers.status/2` of `:receivers`): a
+  (`UniversalProxy.LedStream.Receivers.ready?/3` of `:receivers`, which
+  asks the DDP receiver alone): a
   receiver still retrying its bind, or receivers whose supervisor gave
   up, are `:not_listening`. Each call waits `:timeout` (500 ms) at most.
   """
@@ -145,11 +146,10 @@ defmodule UniversalProxy.LedStream.Wled do
     end
   end
 
+  # Only the DDP receiver is asked: a stalled E1.31 one beside it would
+  # otherwise hold the request past its deadline.
   defp listening(receivers, timeout) do
-    case Receivers.status(receivers, timeout) do
-      {:ok, %{receivers: %{ddp: {:ok, %{port: port}}}}} when is_integer(port) -> :ok
-      _ -> {:down, :not_listening}
-    end
+    if Receivers.ready?(:ddp, receivers, timeout), do: :ok, else: {:down, :not_listening}
   end
 
   @doc """

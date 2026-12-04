@@ -358,6 +358,29 @@ defmodule UniversalProxy.LedStream.ReceiversTest do
     assert Manager.status(:no_such_manager) == {:error, :not_running}
   end
 
+  # The WLED face asks this inside a 500 ms request deadline: only the
+  # one receiver is asked, so a stalled E1.31 one can't hold DDP up.
+  test "ready?/3 asks only the one receiver whether its socket is bound", ctx do
+    {_sup, manager} = start_receivers(ctx)
+    refute Receivers.ready?(:ddp, manager)
+
+    settings(ctx, manager, %{enabled?: true})
+    %{e131: e131} = Manager.receivers(manager)
+    :ok = :sys.suspend(e131)
+
+    {us, ready?} = :timer.tc(fn -> Receivers.ready?(:ddp, manager, 200) end)
+    :ok = :sys.resume(e131)
+    assert ready?
+    assert us < 200_000
+
+    assert Receivers.ready?(:e131, manager)
+
+    :ok = :sys.suspend(manager)
+    refute Receivers.ready?(:ddp, manager, 50)
+    :ok = :sys.resume(manager)
+    refute Receivers.ready?(:ddp, :no_such_manager)
+  end
+
   test "unknown monitors and stale restarts change nothing", ctx do
     {_sup, manager} = start_receivers(ctx)
     settings(ctx, manager, %{enabled?: true, protocols: [:ddp]})

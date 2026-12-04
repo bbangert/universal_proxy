@@ -185,6 +185,20 @@ defmodule UniversalProxy.LedStream.WledTest do
       assert {:ok, _} = Wled.device(ctx.opts)
     end
 
+    # Only the DDP receiver is asked: a stalled E1.31 one beside it
+    # (Receiver.status/1 waits 1 s) mustn't push past the deadline.
+    test "a stalled E1.31 receiver beside a healthy DDP one: still up", ctx do
+      e131 = start_supervised!({Agent, fn -> nil end}, id: :e131)
+      :ok = :sys.suspend(e131)
+
+      receivers =
+        start_supervised!({ReceiversStub, others: %{e131: e131}}, id: :with_e131)
+
+      result = Wled.device(Keyword.put(ctx.opts, :receivers, receivers))
+      :ok = :sys.resume(e131)
+      assert {:ok, %{name: "node-a"}} = result
+    end
+
     test "one deadline covers the identity too: a wedged config read is down", ctx do
       opts =
         Keyword.merge(ctx.opts,
@@ -226,6 +240,22 @@ defmodule UniversalProxy.LedStream.WledTest do
       :ok = ReceiversStub.set_port(ctx.receivers, nil)
       assert Wled.check(opts) == {:down, :not_listening}
       assert Wled.check(Keyword.put(opts, :store, :no_such_store)) == {:down, :unreadable}
+    end
+
+    # The advertiser's check: a stalled E1.31 receiver neither downs the
+    # face nor holds the check past its timeout.
+    test "a stalled E1.31 receiver doesn't hold the check up", ctx do
+      :ok = Store.put_settings(%{enabled?: true}, ctx.store)
+      e131 = start_supervised!({Agent, fn -> nil end}, id: :e131)
+      :ok = :sys.suspend(e131)
+      receivers = start_supervised!({ReceiversStub, others: %{e131: e131}}, id: :with_e131)
+
+      {us, result} =
+        :timer.tc(fn -> Wled.check(store: ctx.store, receivers: receivers, timeout: 200) end)
+
+      :ok = :sys.resume(e131)
+      assert {:ok, %{enabled?: true}} = result
+      assert us < 600_000
     end
   end
 end
