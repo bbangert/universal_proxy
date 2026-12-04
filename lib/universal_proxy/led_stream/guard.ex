@@ -24,10 +24,12 @@ defmodule UniversalProxy.LedStream.Guard do
   start order: the Guard first while the subtree is the one started at
   boot, but a subtree the Guard started sits after it and stops first.
   A subtree stopping with `:shutdown` (so stopped by its supervisor, or
-  by itself once its restart budget is spent, which OTP reports at error
-  level) is therefore logged at info; any other reason at error. Either
-  way the restart is scheduled; at shutdown the Guard is gone before it
-  is due.
+  by itself once its restart budget is spent) is therefore logged at
+  info; any other reason at error. OTP's report of a spent budget is a
+  SASL supervisor report, which Elixir's default Logger drops, so what
+  shows at error level for a give-up is the crashes of the children
+  that led up to it. Either way the restart is scheduled; at shutdown
+  the Guard is gone before it is due.
 
   `opts` (tests): `:name`, `:watch` (the subtree's name), `:supervisor`,
   `:child_spec`, `:enabled`, `:min_backoff_ms`, `:max_backoff_ms`,
