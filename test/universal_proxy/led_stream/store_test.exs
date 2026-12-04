@@ -24,6 +24,68 @@ defmodule UniversalProxy.LedStream.StoreTest do
 
   defp start(opts), do: start_supervised!({Store, opts})
 
+  test "allowed_sources holds a validated allowlist", %{opts: opts} do
+    store = start(opts)
+    assert %{allowed_sources: []} = Store.settings(store)
+
+    assert {:error, {:bad_setting, :allowed_sources}} =
+             Store.put_settings(%{allowed_sources: ["10.0.0.0/33"]}, store)
+
+    assert :ok = Store.put_settings(%{allowed_sources: ["10.0.0.0/8", "192.168.1.5"]}, store)
+    assert %{allowed_sources: ["10.0.0.0/8", "192.168.1.5"]} = Store.settings(store)
+  end
+
+  describe "fetch_settings/1" do
+    test "answers the settings, or tells why it can't", %{opts: opts} do
+      store = start(opts)
+      assert Store.fetch_settings(store) == {:ok, Store.defaults()}
+      :ok = Store.put_settings(%{enabled?: true}, store)
+      assert {:ok, %{enabled?: true}} = Store.fetch_settings(store)
+    end
+
+    test "a wedged store times out", %{opts: opts} do
+      store = start(opts)
+      :ok = :sys.suspend(store)
+      assert Store.fetch_settings(store) == {:error, :timeout}
+      :ok = :sys.resume(store)
+      assert {:ok, _} = Store.fetch_settings(store)
+    end
+
+    test "an allowlist entry that isn't UTF-8 is refused, not crashed on", %{opts: opts} do
+      store = start(opts)
+
+      assert {:error, {:bad_setting, :allowed_sources}} =
+               Store.put_settings(%{allowed_sources: [<<255>>]}, store)
+
+      assert {:ok, %{allowed_sources: []}} = Store.fetch_settings(store)
+    end
+
+    test "a lookup error on the open table is unavailable; settings/1 reads the defaults",
+         %{opts: opts} do
+      store = start(opts)
+      :ok = Store.put_settings(%{enabled?: true}, store)
+
+      # Overwritten in place under the open table: the next lookup fails.
+      path = opts[:dets_path]
+      junk = :binary.copy(<<0xAB>>, File.stat!(path).size)
+      {:ok, io} = :file.open(to_charlist(path), [:read, :write, :binary, :raw])
+      :ok = :file.pwrite(io, 0, junk)
+      :ok = :file.close(io)
+
+      assert Store.fetch_settings(store) == {:error, :unavailable}
+      assert Store.settings(store) == Store.defaults()
+      assert Store.put_settings(%{delay_ms: 5}, store) == {:error, :unavailable}
+    end
+
+    test "a degraded store is unavailable, not the defaults", %{opts: opts, tmp_dir: tmp_dir} do
+      blocker = Path.join(tmp_dir, "not_a_dir")
+      File.write!(blocker, "")
+      store = start(Keyword.put(opts, :dets_path, Path.join(blocker, "led.dets")))
+      assert Store.settings(store) == Store.defaults()
+      assert Store.fetch_settings(store) == {:error, :unavailable}
+    end
+  end
+
   test "defaults until something is written", %{opts: opts} do
     store = start(opts)
     assert Store.settings(store) == Store.defaults()
@@ -66,6 +128,12 @@ defmodule UniversalProxy.LedStream.StoreTest do
     :ok = :dets.insert(table, {:settings, %{delay_ms: 120, silence_ms: 1, nope: 3}})
     assert %{delay_ms: 120, silence_ms: 2_500} = settings = Store.settings(store)
     refute Map.has_key?(settings, :nope)
+    # Settings stored before allowed_sources existed allow every source.
+    assert settings.allowed_sources == []
+
+    :ok = :dets.insert(table, {:settings, %{allowed_sources: [<<255>>], delay_ms: 7}})
+    assert %{allowed_sources: [], delay_ms: 7} = Store.settings(store)
+    assert {:ok, %{allowed_sources: []}} = Store.fetch_settings(store)
 
     :ok = :dets.insert(table, {:settings, [:not, :a, :map]})
     assert Store.settings(store) == Store.defaults()
@@ -106,6 +174,7 @@ defmodule UniversalProxy.LedStream.StoreTest do
     assert_receive {:DOWN, ^ref, _, _, _}, 1_000
 
     assert Store.settings(pid) == Store.defaults()
+    assert Store.fetch_settings(pid) == {:error, :unavailable}
     assert Store.snapshot(pid) == {:error, :unavailable}
     assert Store.recovery(pid) == {:error, :unavailable}
     assert {:error, :unavailable} = Store.put_snapshot(%{}, pid)

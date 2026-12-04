@@ -21,6 +21,15 @@ defmodule UniversalProxy.LedStream.E131.SequenceTest do
     assert {:ok, _} = Sequence.check(t, @key, 101)
   end
 
+  test "repeat: true accepts the last number again, nothing older" do
+    {:ok, t} = Sequence.check(Sequence.new(), @key, 100)
+    assert {:ok, t} = Sequence.check(t, @key, 100, repeat: true)
+    assert {:ok, t} = Sequence.check(t, @key, 100, repeat: true)
+    assert {:out_of_order, _} = Sequence.check(t, @key, 99, repeat: true)
+    assert {:out_of_order, _} = Sequence.check(t, @key, 100)
+    assert {:ok, _} = Sequence.check(t, @key, 101, repeat: true)
+  end
+
   test "0 after 0 is accepted (senders that never number packets)" do
     {:ok, t} = Sequence.check(Sequence.new(), @key, 0)
     assert {:ok, t} = Sequence.check(t, @key, 0)

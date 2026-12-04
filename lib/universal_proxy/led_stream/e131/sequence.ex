@@ -11,9 +11,9 @@ defmodule UniversalProxy.LedStream.E131.Sequence do
 
   Run it only on packets the source arbiter already admitted, keyed with
   the sender's IP as well as its CID (`SourceArbiter.admit_e131/4` does
-  both): a CID is visible to every listener, so a spoofer sending the
-  active CID ahead of the real sequence could otherwise make the real
-  packets look out of order.
+  both): a CID is visible to every listener, so another sender reusing
+  the active CID (a cloned controller config) could otherwise make the
+  real packets look out of order.
 
   Bounded: at most `max_keys` sources are remembered; a new one past
   that forgets the least recently accepted. `forget/2` drops a source
@@ -41,12 +41,20 @@ defmodule UniversalProxy.LedStream.E131.Sequence do
   @doc """
   Checks `seq` for `key`: `{:ok, tracker}` (recorded) or
   `{:out_of_order, tracker}` (unchanged; drop the packet).
+
+  `repeat: true` also accepts the last accepted number again (not an
+  older one): for stream-terminated packets, which some senders repeat
+  under one sequence number. Data packets are checked without it.
   """
-  @spec check(t(), key(), byte()) :: {:ok | :out_of_order, t()}
-  def check(%__MODULE__{last: last} = t, key, seq) when seq in 0..255 do
+  @spec check(t(), key(), byte(), keyword()) :: {:ok | :out_of_order, t()}
+  def check(%__MODULE__{last: last} = t, key, seq, opts \\ []) when seq in 0..255 do
     case Map.fetch(last, key) do
       {:ok, {prev, _tick}} ->
-        if out_of_order?(prev, seq), do: {:out_of_order, t}, else: {:ok, record(t, key, seq)}
+        repeat? = Keyword.get(opts, :repeat, false) and seq == prev
+
+        if out_of_order?(prev, seq) and not repeat?,
+          do: {:out_of_order, t},
+          else: {:ok, record(t, key, seq)}
 
       :error ->
         {:ok, t |> make_room() |> record(key, seq)}

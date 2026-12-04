@@ -40,7 +40,10 @@ defmodule UniversalProxy.LedStream.Store do
     * `silence_ms` (2 500, 500..60 000): the stream ends after this long
       without a frame;
     * `window_ms` (`nil`, or 20..3 000): overrides the scheduler's frame
-      window.
+      window;
+    * `allowed_sources` (`[]`): the receivers' source allowlist, IPv4
+      addresses and CIDR prefixes as strings (`"192.168.1.0/24"`, at most
+      32, see `UniversalProxy.LedStream.SourceFilter`); empty = any host.
 
   `put_settings/2` validates and merges a partial map, writes it and
   broadcasts `{:led_stream_store, :settings_changed}` on `topic/0`.
@@ -57,14 +60,14 @@ defmodule UniversalProxy.LedStream.Store do
   settings back to the defaults; any other failure
   (a read-only or missing `/data`) leaves the Store running without a
   table, retrying the open with a backoff (1 s, doubling to 60 s).
-  Meanwhile settings read as the defaults, the snapshot as
-  `{:error, :unavailable}` (never "none": a stream reading it then
-  starts no session) and writes fail.
+  Meanwhile `settings/1` reads the defaults, `fetch_settings/1` and the
+  snapshot `{:error, :unavailable}` (never "none": a stream reading it
+  then starts no session) and writes fail.
 
   The files are `/data/led_stream.dets` and `/data/led_stream.snapshot.*`
   on a device, under `_build/` on the host. Every public function is also safe while the Store
-  process is down (CLAUDE.md `catch :exit` idiom): reads return the
-  defaults or `{:error, :unavailable}`, writes `{:error, :unavailable}`
+  process is down (CLAUDE.md `catch :exit` idiom): `settings/1` returns
+  the defaults, the other reads and the writes `{:error, :unavailable}`
   (or `{:error, :timeout}` for a wedged store, which may still write).
 
   The time of the last restore the Hub issued (`note_restore/2`) is kept
@@ -76,7 +79,7 @@ defmodule UniversalProxy.LedStream.Store do
 
   require Logger
 
-  alias UniversalProxy.LedStream.{PixelMap, Playout}
+  alias UniversalProxy.LedStream.{PixelMap, Playout, SourceFilter}
 
   @topic "led_stream:store"
   @settings_key :settings
@@ -91,7 +94,8 @@ defmodule UniversalProxy.LedStream.Store do
     pixel_map: %{mode: :mirror, pixels: []},
     delay_ms: 0,
     silence_ms: 2_500,
-    window_ms: nil
+    window_ms: nil,
+    allowed_sources: []
   }
 
   @type settings :: %{
@@ -100,7 +104,8 @@ defmodule UniversalProxy.LedStream.Store do
           pixel_map: PixelMap.config(),
           delay_ms: non_neg_integer(),
           silence_ms: pos_integer(),
-          window_ms: 20..3000 | nil
+          window_ms: 20..3000 | nil,
+          allowed_sources: [String.t()]
         }
 
   @typedoc "What `recovery/1` (or a `:recovery` request) answers on success."
@@ -112,7 +117,12 @@ defmodule UniversalProxy.LedStream.Store do
 
   @typedoc "An operation for `request/2`."
   @type operation ::
-          {:put_snapshot, term()} | :clear_snapshot | :snapshot | :settings | :recovery
+          {:put_snapshot, term()}
+          | :clear_snapshot
+          | :snapshot
+          | :settings
+          | :fetch_settings
+          | :recovery
 
   # -- Client API --
 
@@ -215,6 +225,15 @@ defmodule UniversalProxy.LedStream.Store do
     do: GenServer.cast(server, {:note_restore, at})
 
   @doc """
+  The settings, telling a failed read from the defaults:
+  `{:error, :unavailable}` while the store is down or degraded,
+  `{:error, :timeout}` when it doesn't answer in time.
+  """
+  @spec fetch_settings(GenServer.server()) ::
+          {:ok, settings()} | {:error, :unavailable | :timeout}
+  def fetch_settings(server \\ __MODULE__), do: call(server, :fetch_settings)
+
+  @doc """
   Validates `changes` against the settings keys; `{:ok, merged}` over
   `base` or `{:error, {:bad_setting, key}}`.
   """
@@ -236,6 +255,7 @@ defmodule UniversalProxy.LedStream.Store do
   defp valid?(:delay_ms, v), do: is_integer(v) and v in 0..Playout.max_delay_ms()
   defp valid?(:silence_ms, v), do: is_integer(v) and v in 500..60_000
   defp valid?(:window_ms, v), do: is_nil(v) or (is_integer(v) and v in 20..3000)
+  defp valid?(:allowed_sources, v), do: match?({:ok, _}, SourceFilter.new(v))
   defp valid?(_key, _v), do: false
 
   # A timed-out write may still land (the CLAUDE.md wedged-vs-off split).
@@ -299,8 +319,14 @@ defmodule UniversalProxy.LedStream.Store do
 
   def handle_call(:settings, _from, state), do: {:reply, read_settings(state.table), state}
 
+  def handle_call(:fetch_settings, _from, state),
+    do: {:reply, lookup_settings(state.table), state}
+
+  # Merged onto what is stored: a failed read refuses the write rather
+  # than overwriting the stored settings with the defaults.
   def handle_call({:put_settings, changes}, _from, state) do
-    with {:ok, merged} <- validate(changes, read_settings(state.table)),
+    with {:ok, stored} <- lookup_settings(state.table),
+         {:ok, merged} <- validate(changes, stored),
          :ok <- write(state.table, {@settings_key, merged}) do
       broadcast(state.pubsub)
       {:reply, :ok, state}
@@ -547,9 +573,17 @@ defmodule UniversalProxy.LedStream.Store do
     :file.close(io)
   end
 
-  # Unknown or invalid stored keys (an older or newer build) fall back to
-  # their defaults one by one.
   defp read_settings(table) do
+    case lookup_settings(table) do
+      {:ok, settings} -> settings
+      {:error, :unavailable} -> @defaults
+    end
+  end
+
+  # Unknown or invalid stored keys (an older or newer build) fall back to
+  # their defaults one by one; a lookup error (I/O on the open table) is
+  # `{:error, :unavailable}`.
+  defp lookup_settings(table) do
     case :dets.lookup(table, @settings_key) do
       [{@settings_key, stored}] when is_map(stored) ->
         kept =
@@ -558,10 +592,14 @@ defmodule UniversalProxy.LedStream.Store do
               valid?(key, value),
               do: {key, value}
 
-        Map.merge(@defaults, Map.new(kept))
+        {:ok, Map.merge(@defaults, Map.new(kept))}
 
-      _none_or_unreadable ->
-        @defaults
+      {:error, reason} ->
+        Logger.error("LedStream.Store: can't read the settings: #{inspect(reason)}")
+        {:error, :unavailable}
+
+      _none_or_not_a_map ->
+        {:ok, @defaults}
     end
   end
 
