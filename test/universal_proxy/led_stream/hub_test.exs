@@ -517,6 +517,42 @@ defmodule UniversalProxy.LedStream.HubTest do
       assert {@snapshot, _tag} = restoring(ctx, hub)
     end
 
+    # The back end's monitor goes with the restore it stood for, however
+    # that ends: answered, timed out, cancelled by a resuming frame.
+    test "no restore leaves its monitor behind", ctx do
+      restorer = spawn(fn -> Process.sleep(:infinity) end)
+      on_exit(fn -> Process.exit(restorer, :kill) end)
+      Agent.update(ctx.agent, &Map.put(&1, :restorer, restorer))
+
+      watching = fn hub ->
+        {:monitors, ms} = Process.info(hub, :monitors)
+        ms
+      end
+
+      hub = start_hub(ctx, restore_timeout_ms: 10_000, session_opts: [retry_ms: 2_000])
+      enter(ctx, hub)
+      {_, tag} = restoring(ctx, hub)
+      assert {:process, restorer} in watching.(hub)
+
+      # Failed, retried, timed out, retried, then a frame resumes the stream.
+      send(hub, {tag, {:error, {:failed, ["B"]}}})
+      sync(hub)
+      refute {:process, restorer} in watching.(hub)
+      advance(ctx, 5_000)
+      wake(hub)
+      assert_receive {:backend, {:restore, _, _}}, 1_000
+      advance(ctx, 10_000)
+      wake(hub)
+      refute {:process, restorer} in watching.(hub)
+      advance(ctx, 5_000)
+      wake(hub)
+      assert_receive {:backend, {:restore, _, _}}, 1_000
+      assert Enum.count(watching.(hub), &(&1 == {:process, restorer})) == 1
+      frame(hub, red_green())
+      assert %{phase: :streaming} = sync(hub)
+      refute {:process, restorer} in watching.(hub)
+    end
+
     test "a failed restore is retried; a timed-out or malformed one too", ctx do
       hub = start_hub(ctx, restore_timeout_ms: 10_000, session_opts: [retry_ms: 2_000])
       enter(ctx, hub)
