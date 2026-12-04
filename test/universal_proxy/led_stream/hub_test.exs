@@ -1071,13 +1071,17 @@ defmodule UniversalProxy.LedStream.HubTest do
       assert_receive {:backend, {:restore, @snapshot, {^hub2, tag}}}, 1_000
       assert %{phase: :restoring} = sync(hub2)
 
-      # A frame before the confirmation resumes the stream on the old snapshot.
+      # A frame before the confirmation never resumes the old snapshot
+      # (the mesh may have changed meanwhile): it is restored first.
       frame(hub2, red_green())
-      assert_receive {:backend, {:cancel_restore, {^hub2, ^tag}}}, 1_000
+      assert %{phase: :restoring} = sync(hub2)
+      refute_received {:backend, {:cancel_restore, _}}
+      refute_received {:backend, {:send, _, _, _, _, _, _}}
       refute_received {:backend, {:snapshot, _, _}}
-      assert_receive {:backend, {:send, _, dps, _, _, _, _}}, 1_000
-      assert music_mode?(dps)
-      assert Store.snapshot(ctx.store) == {:ok, @snapshot}
+
+      send(hub2, {tag, :ok})
+      assert %{phase: :idle} = sync(hub2)
+      assert Store.snapshot(ctx.store) == {:ok, nil}
     end
 
     test "a restarted Hub keeps the restore spacing of the one before", ctx do
@@ -1145,7 +1149,7 @@ defmodule UniversalProxy.LedStream.HubTest do
       assert log =~ "dests: [:bogus]"
     end
 
-    test "a salvaged snapshot never streams a group missing members; the rest is restored",
+    test "a salvaged snapshot drops a group missing members; the rest is restored",
          ctx do
       stored = %{
         bulbs: %{"A" => @state_a, "B" => @state_b, 7 => @state_c},
@@ -1164,14 +1168,9 @@ defmodule UniversalProxy.LedStream.HubTest do
                    dests: %{@node => ["A"]}
                  }
 
-          # A resumed stream addresses only what the snapshot fully holds;
-          # B, whose group lost a member, is restored on its own.
           frame(hub, red_green())
-          assert %{phase: :streaming, active_dests: [@node]} = sync(hub)
-          assert_receive {:backend, {:restore, %{bulbs: %{"B" => @state_b} = side}, _}}, 1_000
-          assert map_size(side) == 1
-          assert_receive {:backend, {:send, @node, _, _, _, _, _}}, 1_000
-          refute_received {:backend, {:send, @group, _, _, _, _, _}}
+          assert %{phase: :restoring} = sync(hub)
+          refute_received {:backend, {:send, _, _, _, _, _, _}}
         end)
 
       assert log =~ "[error]"

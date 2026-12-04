@@ -570,25 +570,14 @@ defmodule UniversalProxy.LedStream.SessionTest do
       assert {_, [:clear_snapshot]} = Session.handle(s, {:restore_confirmed, 1}, 20)
     end
 
-    test "restores at once with the mesh up; frames resume streaming on the snapshot" do
-      assert {:ok, s, [{:restore, 1, @snap}]} = Session.recover(@snap, [@g], 0, mesh_up?: true)
+    test "restores at once with the mesh up; frames never resume it; then a fresh session" do
+      assert {:ok, s, [{:restore, 1, @snap}]} =
+               Session.recover(@snap, [@g, @n4], 0, mesh_up?: true)
 
-      assert {s, [{:cancel_restore, 1}, {:start_sending, [@g, @n4]}, {:put, [{@g, @red}]}]} =
-               Session.handle(s, {:frame, [{@g, @red}]}, 0)
-
-      assert Session.snapshot(s) == @snap
-    end
-
-    test "dests missing from the snapshot are not streamed" do
-      snap = %{@snap | bulbs: Map.delete(@snap.bulbs, "m2")}
-      {:ok, s, _} = Session.recover(snap, [@g, @n4], 0, mesh_up?: true)
-
-      # m1 and m3 (a released group's rest, never confirmed restored)
-      # aren't streamed: they get their own restore.
-      assert {_, [{:cancel_restore, 1}, {:start_sending, [@n4]}, {:restore_released, 2, rest}]} =
-               Session.handle(s, {:frame, [{@g, @red}]}, 0)
-
-      assert Map.keys(rest) == ["m1", "m3"]
+      assert {s, []} = Session.handle(s, {:frame, [{@g, @red}]}, 0)
+      assert Session.phase(s) == :restoring
+      assert {s, [:clear_snapshot]} = Session.handle(s, {:restore_confirmed, 1}, 10)
+      assert {_, [{:snapshot, _, [@g, @n4]}]} = Session.handle(s, {:frame, [{@g, @red}]}, 2_010)
     end
 
     test "a restore issued by an earlier session spaces the recovered one" do
@@ -830,15 +819,10 @@ defmodule UniversalProxy.LedStream.SessionTest do
   test "a salvaged snapshot never streams a dest it dropped; its bulbs are restored" do
     term = %{bulbs: %{"m1" => :s1, "m2" => :s2, :m3 => :s3}, dests: %{@g => ["m1", "m2", :m3]}}
     {:ok, snap, _dropped} = Session.salvage_snapshot(term)
-    {:ok, s, [{:restore, id, ^snap}]} = Session.recover(snap, [@g, @n4], 0, mesh_up?: true)
-
-    {s, effects} = Session.handle(s, {:frame, [{@g, @red}]}, 10)
+    assert snap.bulbs == %{"m1" => :s1, "m2" => :s2}
+    {:ok, s, [{:restore, _id, ^snap}]} = Session.recover(snap, [@g, @n4], 0, mesh_up?: true)
     assert Session.active_dests(s) == []
-    refute Enum.any?(effects, &match?({:put, _}, &1))
-    assert {:cancel_restore, id} in effects
-
-    assert [{:restore_released, _, %{"m1" => :s1, "m2" => :s2}}] =
-             Enum.filter(effects, &match?({:restore_released, _, _}, &1))
+    assert {_, []} = Session.handle(s, {:frame, [{@g, @red}]}, 10)
   end
 
   test "carry_over/2 keeps an idle session's hold-off, not its held frame" do

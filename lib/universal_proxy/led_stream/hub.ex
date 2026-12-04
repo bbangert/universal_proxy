@@ -68,20 +68,20 @@ defmodule UniversalProxy.LedStream.Hub do
   at error level: its valid bulbs are still restored
   (`Session.salvage_snapshot/1`) and what was left out is logged (a bulb
   not keyed by a MAC can't be restored; a dest with such a member is
-  dropped, so a resumed stream never addresses it and its other bulbs
-  are restored); a term with nothing usable is logged in full and
+  dropped, and its other bulbs are restored); a term with nothing usable is logged in full and
   cleared.
 
   A snapshot found means the previous Hub (or the device) died
   mid-stream: the session starts in `:restoring` with it
   (`Session.recover/4`, spaced `restore_interval_ms` after the last
   restore), restores once the mesh is available and clears it after the
-  restore is confirmed. It never snapshots again: frames that arrive
-  first resume streaming against that snapshot, provided it was taken
-  for the current pixel map (the same dests); one taken for another map
-  (changed while that stream ran) is only restored, and the next
-  session snapshots the new map. Nor does it read the
-  back end's snapshot: for the Tuya back end that read marks the bulbs
+  restore is confirmed. Frames that arrive meanwhile never resume
+  streaming against that snapshot: the pixel map, or the mesh behind a
+  dest (a group's members, edited while no Hub held them), may have
+  changed since it was taken. It is only restored, and the first frame
+  after that starts a new session with a fresh snapshot (a crash
+  mid-stream costs one restore). Nor does it read the back end's
+  snapshot: for the Tuya back end that read marks the bulbs
   as newly taken by a stream (`Commander.led_snapshot/3`), which would
   let this restore overwrite an HA command received while no Hub ran.
   As it is, the Commander acknowledges the restore of such a bulb
@@ -628,7 +628,7 @@ defmodule UniversalProxy.LedStream.Hub do
     state = %{build(state, settings) | recovered?: true, recovery_req: nil, recovery_tries: 0}
 
     case usable_snapshot(snapshot) do
-      {:ok, usable} -> recover(state, usable, same_map?(state, snapshot), read, now)
+      {:ok, usable} -> recover(state, usable, read, now)
       :none -> nothing_held(state, now)
       :unusable -> state |> clear_now(now) |> nothing_held(now)
     end
@@ -649,13 +649,13 @@ defmodule UniversalProxy.LedStream.Hub do
 
   # A snapshot left behind by a stream that never restored: restore it
   # (and never snapshot again, see "Start and boot recovery").
-  defp recover(state, snapshot, resume?, read, now) do
+  defp recover(state, snapshot, read, now) do
     dests = PixelMap.dests(state.pixel_map)
 
     opts =
       [mesh_up?: state.mesh_up?] ++
         state.live_session_opts ++
-        [last_restore_at: read[:last_restore_at], resume?: resume?]
+        [last_restore_at: read[:last_restore_at]]
 
     case Session.recover(snapshot, dests, now, opts) do
       {:ok, session, effects} ->
@@ -675,15 +675,6 @@ defmodule UniversalProxy.LedStream.Hub do
         state |> clear_now(now) |> nothing_held(now)
     end
   end
-
-  # Whether the stored snapshot was taken for the current pixel map (its
-  # dests as stored, before any salvage): only then may frames resume
-  # it. A map changed meanwhile would stream dests the snapshot doesn't
-  # hold, or hold dests it no longer streams.
-  defp same_map?(state, %{dests: dests}) when is_map(dests),
-    do: MapSet.new(Map.keys(dests)) == MapSet.new(PixelMap.dests(state.pixel_map))
-
-  defp same_map?(_state, _term), do: false
 
   # A stored term from another build: restore what can be (see the
   # moduledoc); what can't be is logged, never silently dropped.

@@ -8,7 +8,8 @@ defmodule UniversalProxy.LedStream.Session do
         │                 ▼  no new entry for retry_ms)                │ E1.31 terminated,
         └──restore confirmed── :restoring ◄────────────────────────────┘ or silence_ms
                                │   ▲
-                               └───┘ a frame resumes :streaming (same snapshot)
+                               └───┘ a frame resumes :streaming (same snapshot;
+                                     never one from recover/4)
 
   `handle/3` takes an event and `now` (integer ms, monotonic) and
   returns the new session and a list of **effects** for the caller (the
@@ -56,9 +57,10 @@ defmodule UniversalProxy.LedStream.Session do
     * The snapshot is persisted before the first music frame, cleared
       only after the restore is confirmed (or when entry fails, before
       anything was sent). `recover/4` (boot, or the Hub restarting with a
-      persisted snapshot) enters `:restoring` and never snapshots again,
-      so frames that arrive first resume `:streaming` against the
-      original snapshot.
+      persisted snapshot) enters `:restoring` and only restores: frames
+      never resume `:streaming` against that snapshot (a group's members
+      may have changed since), and the first frame after the restore
+      snapshots afresh.
     * The stream ends on `:terminated` (the caller decides when a source
       has terminated: see `SourceArbiter`) or when no frame arrived for
       `silence_ms` (default 2 500). The restore then waits
@@ -172,7 +174,7 @@ defmodule UniversalProxy.LedStream.Session do
           entered_at: integer() | nil,
           ended_at: integer() | nil,
           deferred: nil | {[{dest(), rgb()}], integer()},
-          resume?: boolean(),
+          recovered?: boolean(),
           next_id: id()
         }
 
@@ -200,7 +202,7 @@ defmodule UniversalProxy.LedStream.Session do
             entered_at: nil,
             ended_at: nil,
             deferred: nil,
-            resume?: true,
+            recovered?: false,
             next_id: 1
 
   @timers [
@@ -245,18 +247,17 @@ defmodule UniversalProxy.LedStream.Session do
 
   @doc """
   Boot recovery at `now` with a persisted `snapshot`: `:restoring`,
-  restoring at once if `mesh_up?` (else when the mesh comes up). It never
-  snapshots again: frames resume streaming against `snapshot`. A snapshot
+  restoring at once if `mesh_up?` (else when the mesh comes up). Frames
+  never resume streaming against `snapshot`: the mesh (a group's
+  members) may have changed since it was taken, so it is only restored,
+  and the first frame after that snapshots afresh. A snapshot
   with no bulbs left is just cleared. `{:error, :bad_snapshot}` for a
   term that isn't a snapshot.
 
   `opts` are `new/2`'s plus `last_restore_at` (when a restore was last
   issued, by an earlier session; a time after `now` counts as `now`):
   the restore then waits `restore_interval_ms` after it, so a Hub that
-  keeps restarting doesn't restore any faster than one that runs; and
-  `resume?` (default `true`): `false` for a snapshot that doesn't fit
-  `dests` (taken for another pixel map), which frames then never
-  resume: it is restored, and the next session snapshots afresh.
+  keeps restarting doesn't restore any faster than one that runs.
   """
   @spec recover(term(), [dest()], integer(), keyword()) ::
           {:ok, t(), [effect()]} | {:error, :bad_snapshot | {:bad_option, atom()}}
@@ -268,8 +269,7 @@ defmodule UniversalProxy.LedStream.Session do
       else
         last = Keyword.get(opts, :last_restore_at)
         s = %{s | last_restore_at: if(is_integer(last), do: min(last, now))}
-        s = %{s | resume?: Keyword.get(opts, :resume?, true) != false}
-        s = put_snapshot(%{s | phase: :restoring}, snapshot)
+        s = put_snapshot(%{s | phase: :restoring, recovered?: true}, snapshot)
         {s, effects} = begin_restore(s, now, spaced(s, now), [])
         {:ok, s, effects}
       end
@@ -394,7 +394,7 @@ defmodule UniversalProxy.LedStream.Session do
   that member is a bulb nothing can restore, and streaming the dest
   again would put it in music mode with no snapshot. Restoring the rest
   is safe (a bulb no dest reaches any more is still restored, and never
-  streamed: a resumed stream restores it as a released one).
+  streamed: a recovered snapshot is only restored).
   `{:ok, snapshot, dropped}`, where
   `dropped` lists what was left out (`%{bulbs: [key], dests: [dest]}`),
   or `:error` for a term with no `bulbs`/`dests` maps at all.
@@ -678,8 +678,8 @@ defmodule UniversalProxy.LedStream.Session do
 
   # Bulbs no active dest covers (the rest of a group released while
   # restoring) get their own restore: streaming won't touch them again.
-  # A recovered snapshot from another pixel map: restored, not resumed.
-  defp restoring(%{resume?: false} = s, {:frame, _mapped}, _now), do: {s, []}
+  # A recovered snapshot is restored, never resumed.
+  defp restoring(%{recovered?: true} = s, {:frame, _mapped}, _now), do: {s, []}
 
   defp restoring(%{restore: restore} = s, {:frame, mapped}, now) do
     cancel = if restore.issued?, do: [{:cancel_restore, restore.id}], else: []
@@ -900,7 +900,7 @@ defmodule UniversalProxy.LedStream.Session do
         persist: nil,
         side: [],
         side_hold: %{},
-        resume?: true
+        recovered?: false
     }
 
   # A persist after a failed one keeps its backoff.
