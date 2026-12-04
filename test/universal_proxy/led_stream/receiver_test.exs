@@ -333,6 +333,27 @@ defmodule UniversalProxy.LedStream.ReceiverTest do
       assert_receive {:hub_frame, @green}, 1_000
     end
 
+    test "a data packet with no slots is ignored; an empty terminate still ends", ctx do
+      claim = Claim.new()
+      {e131, _} = start(ctx, :e131, claim: claim)
+      {ddp, _} = start(ctx, :ddp, claim: claim)
+
+      for seq <- 1..3, do: inject(e131, @other, e131(<<>>, seq: seq))
+      assert %{ignored: 3, accepted: 0} = counters(e131)
+      assert %{active_source: nil, claim?: false} = status(e131)
+      assert Claim.owner(claim) == nil
+
+      inject(ddp, @loopback, Ddp.build(@red))
+      assert_receive {:hub_frame, @red}, 1_000
+      :ok = GenServer.stop(ddp)
+      assert_receive :hub_terminated, 1_000
+
+      inject(e131, @loopback, e131(@green, seq: 1))
+      assert_receive {:hub_frame, @green}, 1_000
+      terminate(e131, @loopback, 2)
+      assert_receive :hub_terminated, 1_000
+    end
+
     test "out-of-order and duplicate packets are dropped", ctx do
       {rx, _port} = start(ctx, :e131)
       inject(rx, @loopback, e131(@red, seq: 10))

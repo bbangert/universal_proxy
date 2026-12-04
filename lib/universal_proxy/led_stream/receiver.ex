@@ -25,10 +25,11 @@ defmodule UniversalProxy.LedStream.Receiver do
        priority, universe); it is a bounded binary match.
     3. **Useful?** A packet that can't contribute to a frame is dropped
        (`ignored`) before it can claim anything: an E1.31 packet for a
-       universe outside `:universes`, a DDP packet whose data lands
-       nowhere in the frame buffer (empty, or past its end) unless it is
-       a push from the active DDP source with a frame buffered (which
-       re-emits that frame).
+       universe outside `:universes` or a data packet with no slots (a
+       terminate packet carries none and still counts), a DDP packet
+       whose data lands nowhere in the frame buffer (empty, or past its
+       end) unless it is a push from the active DDP source with a frame
+       buffered (which re-emits that frame).
     4. **Rate limit and arbitrate** (`SourceArbiter`): a per-IP token
        bucket, a global one the active source is exempt from, and a hard
        ceiling every admitted packet spends (`rate_limited`); the sticky
@@ -511,8 +512,9 @@ defmodule UniversalProxy.LedStream.Receiver do
   defp unsupported?(_protocol, _reason, _data), do: false
 
   # Only packets that can add to a frame may arbitrate and claim.
-  defp useful?(%{protocol: :e131} = state, _ip, %{universe: universe}),
-    do: MapSet.member?(state.universe_set, universe)
+  defp useful?(%{protocol: :e131} = state, _ip, %{universe: universe} = packet),
+    do:
+      MapSet.member?(state.universe_set, universe) and (packet.terminated? or packet.data != <<>>)
 
   defp useful?(%{protocol: :ddp} = state, ip, %{offset: offset, data: data, push?: push?}) do
     (data != <<>> and offset < state.max_bytes) or
