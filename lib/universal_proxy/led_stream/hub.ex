@@ -225,7 +225,8 @@ defmodule UniversalProxy.LedStream.Hub do
           streaming: [Session.mac()],
           stats: %{atom() => non_neg_integer()},
           playout_dropped: non_neg_integer(),
-          holdoff_ms: non_neg_integer() | nil
+          holdoff_ms: non_neg_integer() | nil,
+          send_interval_ms: pos_integer()
         }
 
   # -- Client API --
@@ -291,10 +292,15 @@ defmodule UniversalProxy.LedStream.Hub do
       when is_list(macs) and is_pid(pid),
       do: GenServer.cast(server, {:release, macs, reply_to})
 
-  @doc "A summary of the Hub's state, or `nil` when it is not running."
-  @spec status(GenServer.server()) :: status() | nil
-  def status(server \\ __MODULE__) do
-    GenServer.call(server, :status)
+  @doc """
+  A summary of the Hub's state, or `nil` when it is not running or
+  doesn't answer within `timeout` ms. `send_interval_ms` is the shortest
+  spacing of two sends (the scheduler's `total_interval_ms`, or its
+  window when longer: a frame stays in flight until it has aired).
+  """
+  @spec status(GenServer.server(), timeout()) :: status() | nil
+  def status(server \\ __MODULE__, timeout \\ 5_000) do
+    GenServer.call(server, :status, timeout)
   catch
     :exit, _ -> nil
   end
@@ -415,11 +421,18 @@ defmodule UniversalProxy.LedStream.Hub do
         case Session.holdoff_until(state.session, now) do
           nil -> nil
           at -> at - now
-        end
+        end,
+      send_interval_ms: send_interval_ms(state.scheduler)
     }
 
     {:reply, reply, state}
   end
+
+  # One frame is in flight until it has aired for its whole window, so
+  # two sends are at least the longer of the scheduler's spacing and the
+  # window apart.
+  defp send_interval_ms(%Scheduler{total_interval_ms: interval, window_ms: window}),
+    do: max(interval, window)
 
   @impl GenServer
   def handle_info(:frames, state), do: {:noreply, take_frame(state)}

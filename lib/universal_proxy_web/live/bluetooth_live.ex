@@ -33,6 +33,9 @@ defmodule UniversalProxyWeb.BluetoothLive do
       `{:bt_audio, :connection, mac, status}`
     * `UniversalProxy.TuyaMesh.topic/0` — `{:tuya_mesh_status, status}`,
       forwarded to `UniversalProxyWeb.TuyaMeshComponent` with `send_update/3`
+    * `UniversalProxy.LedStream.Store.topic/0` — `{:led_stream_store,
+      :settings_changed}`, forwarded to `UniversalProxyWeb.LedStreamComponent`
+      (inside the mesh card) as `settings_changed: true`
 
   While the Tuya mesh card is shown, a `:tuya_mesh_tick` every 30 s sends
   it the current time (`:tuya_mesh_clock` app env overrides the clock, for
@@ -52,7 +55,9 @@ defmodule UniversalProxyWeb.BluetoothLive do
 
   alias UniversalProxy.Bluetooth
   alias UniversalProxy.Bluetooth.AudioManager
+  alias UniversalProxy.LedStream
   alias UniversalProxy.TuyaMesh
+  alias UniversalProxyWeb.LedStreamComponent
   alias UniversalProxyWeb.TuyaMeshComponent
 
   # Discovered-device list refresh cadence while a pairing scan runs.
@@ -76,6 +81,7 @@ defmodule UniversalProxyWeb.BluetoothLive do
       Phoenix.PubSub.subscribe(UniversalProxy.PubSub, @audio_topic)
       Phoenix.PubSub.subscribe(UniversalProxy.PubSub, Improv.status_topic())
       Phoenix.PubSub.subscribe(UniversalProxy.PubSub, TuyaMesh.topic())
+      Phoenix.PubSub.subscribe(UniversalProxy.PubSub, LedStream.Store.topic())
     end
 
     socket =
@@ -358,6 +364,15 @@ defmodule UniversalProxyWeb.BluetoothLive do
   def handle_info({:tuya_mesh_status, status}, socket) do
     if socket.assigns.roles.tuya_mesh do
       Phoenix.LiveView.send_update(TuyaMeshComponent, id: "tuya-mesh", status: status)
+    end
+
+    {:noreply, socket}
+  end
+
+  # The LED stream card sits inside the mesh card (shown with it).
+  def handle_info({:led_stream_store, :settings_changed}, socket) do
+    if socket.assigns.roles.tuya_mesh do
+      Phoenix.LiveView.send_update(LedStreamComponent, id: "led-stream", settings_changed: true)
     end
 
     {:noreply, socket}

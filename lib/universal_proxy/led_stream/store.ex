@@ -162,11 +162,14 @@ defmodule UniversalProxy.LedStream.Store do
 
   @doc """
   Merges `changes` into the settings after validating them;
-  `{:error, {:bad_setting, key}}` names the first bad one.
+  `{:error, {:bad_setting, key}}` names the first bad one;
+  `{:error, :timeout}` when the store doesn't answer within `timeout`
+  (the write may still land).
   """
-  @spec put_settings(map(), GenServer.server()) :: :ok | {:error, term()}
-  def put_settings(changes, server \\ __MODULE__) when is_map(changes),
-    do: call(server, {:put_settings, changes})
+  @spec put_settings(map(), GenServer.server(), timeout()) :: :ok | {:error, term()}
+  def put_settings(changes, server \\ __MODULE__, timeout \\ @call_timeout)
+      when is_map(changes),
+      do: call(server, {:put_settings, changes}, timeout)
 
   @doc """
   The persisted snapshot: `{:ok, snapshot}`, `{:ok, nil}` when there is
