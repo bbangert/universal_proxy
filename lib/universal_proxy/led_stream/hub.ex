@@ -99,7 +99,11 @@ defmodule UniversalProxy.LedStream.Hub do
   `release/3` is how the Commander takes bulbs back for an HA command
   (see `UniversalProxy.TuyaMesh.Commander`, "LED stream"): by message,
   answered `{tag, {:ok, states}}` with the commanded bulbs' pre-stream
-  states once the Hub stopped streaming to them. The rest of a released
+  states once the Hub stopped streaming to them and the snapshot
+  without them is written (every Store write made before the release
+  answered, or timed out after `:store_timeout_ms`; the Commander sends
+  HA's command anyway after its own `:release_timeout_ms`), so boot
+  recovery after a restart doesn't restore them over HA's command. The rest of a released
   group is restored by the session itself (`{:restore_released, …}`),
   so it is restored however late the answer is, or if the asker is gone.
   A release is idempotent: bulbs already let go (asked again) and any
@@ -296,6 +300,7 @@ defmodule UniversalProxy.LedStream.Hub do
           restores: %{},
           store_reqs: %{},
           write_seq: 0,
+          release_replies: [],
           clear_retry_at: nil,
           clear_failures: 0,
           intake: intake,
@@ -346,8 +351,8 @@ defmodule UniversalProxy.LedStream.Hub do
     {states, session, effects} = Session.release(state.session, macs, now)
     {state, events} = effects(%{state | session: session}, effects, now)
     state = drain(state, events, now)
-    send(pid, {tag, {:ok, states}})
-    {:noreply, finish(state, now)}
+    replies = state.release_replies ++ [{state.write_seq, pid, tag, states}]
+    {:noreply, finish(%{state | release_replies: replies}, now)}
   end
 
   @impl GenServer
@@ -1035,6 +1040,7 @@ defmodule UniversalProxy.LedStream.Hub do
   defp finish(state, now) do
     state =
       state
+      |> answer_releases()
       |> forget_abandoned()
       |> apply_settings()
       |> release_playout(now)
@@ -1046,6 +1052,23 @@ defmodule UniversalProxy.LedStream.Hub do
     state
     |> overlay(wanted, now)
     |> arm(wanted, now)
+  end
+
+  # A release is answered once every Store write made before it is
+  # answered (or timed out): HA's command, sent on that answer, is then
+  # never older than the snapshot boot recovery would restore.
+  defp answer_releases(%{release_replies: []} = state), do: state
+
+  defp answer_releases(state) do
+    oldest = state.store_reqs |> Map.values() |> Enum.map(& &1.seq) |> Enum.min(fn -> nil end)
+
+    {due, waiting} =
+      Enum.split_with(state.release_replies, fn {upto, _pid, _tag, _states} ->
+        oldest == nil or upto < oldest
+      end)
+
+    Enum.each(due, fn {_upto, pid, tag, states} -> send(pid, {tag, {:ok, states}}) end)
+    %{state | release_replies: waiting}
   end
 
   # A snapshot the session no longer waits for (it gave up on the entry).

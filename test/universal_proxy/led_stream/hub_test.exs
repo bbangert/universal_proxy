@@ -1016,6 +1016,40 @@ defmodule UniversalProxy.LedStream.HubTest do
       assert %{active_dests: [@node]} = sync(hub)
     end
 
+    # HA's command goes out once the release is answered: by then the
+    # durable snapshot no longer holds the bulb, so a restart can't
+    # restore it over the command.
+    test "a release is answered once the snapshot without its bulbs is durable", ctx do
+      hub = start_hub(ctx)
+      settled(ctx, hub)
+      :ok = :sys.suspend(ctx.store)
+      tag = make_ref()
+      :ok = Hub.release(["B"], {self(), tag}, hub)
+      Hub.status(hub)
+      refute_receive {^tag, _}, 50
+
+      :ok = :sys.resume(ctx.store)
+      sync(hub)
+      assert_receive {^tag, {:ok, %{"B" => @state_b}}}, 1_000
+      assert {:ok, %{bulbs: bulbs}} = Store.snapshot(ctx.store)
+      refute Map.has_key?(bulbs, "B")
+    end
+
+    test "a release waits for the Store no longer than its write does", ctx do
+      hub = start_hub(ctx, store_timeout_ms: 500)
+      settled(ctx, hub)
+      :ok = :sys.suspend(ctx.store)
+      tag = make_ref()
+      :ok = Hub.release(["B"], {self(), tag}, hub)
+      Hub.status(hub)
+      refute_receive {^tag, _}, 50
+
+      advance(ctx, 500)
+      wake(hub)
+      assert_receive {^tag, {:ok, %{"B" => @state_b}}}, 1_000
+      :ok = :sys.resume(ctx.store)
+    end
+
     test "nothing is released while idle; a Hub that's gone answers nothing", ctx do
       hub = start_hub(ctx)
       assert release(hub, ["A"]) == %{}
