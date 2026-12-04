@@ -235,10 +235,10 @@ defmodule UniversalProxy.LedStream.Hub do
   @doc """
   One RGB frame (`r, g, b` per pixel) from a receiver. Never blocks and
   never touches the Hub process: the frame replaces any not yet taken
-  (see "Never blocking"); dropped while the Hub isn't running. `server`
-  is the Hub's registered name: an unnamed Hub takes no frames.
+  (see "Never blocking"). `:dropped` while the Hub isn't running.
+  `server` is the Hub's registered name: an unnamed Hub takes no frames.
   """
-  @spec frame(binary(), atom()) :: :ok
+  @spec frame(binary(), atom()) :: :ok | :dropped
   def frame(rgb, server \\ __MODULE__) when is_binary(rgb) and is_atom(server) do
     case :ets.lookup(server, :intake) do
       [{:intake, pid, slot}] ->
@@ -251,11 +251,11 @@ defmodule UniversalProxy.LedStream.Hub do
         :ok
 
       [] ->
-        :ok
+        :dropped
     end
   rescue
     # No Hub by that name (its table goes with it).
-    ArgumentError -> :ok
+    ArgumentError -> :dropped
   end
 
   @doc "The active source ended its stream (E1.31 stream terminated). Never blocks."

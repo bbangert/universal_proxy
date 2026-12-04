@@ -9,8 +9,9 @@ defmodule UniversalProxy.LedStream.Supervisor do
     2. `LedStream.Hub` — the stream session; a Store restart restarts it,
        and a restarted Hub restores any snapshot it finds (spaced like a
        running one's restores, see `Session.recover/4`);
-    3. `LedStream.Receivers` — the UDP receivers' supervisor (empty until
-       the receivers land).
+    3. `LedStream.Receivers` — the UDP receivers (off until the settings
+       enable them); a `:transient` child that gives up quietly on a
+       crash loop of its own (see its "Containment").
 
   Outside the mesh's own subtree, which restarts on hotplug, upload or a
   wedge: the session outlives it and re-asserts music mode when it comes

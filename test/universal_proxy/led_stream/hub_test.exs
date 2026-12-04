@@ -461,9 +461,9 @@ defmodule UniversalProxy.LedStream.HubTest do
       assert %{stats: %{frames_in: 1, coalesced: 299}} = sync(hub)
 
       # No Hub by that name: dropped.
-      assert Hub.frame(red_green(), :no_such_hub) == :ok
+      assert Hub.frame(red_green(), :no_such_hub) == :dropped
       GenServer.stop(hub)
-      assert Hub.frame(red_green(), name) == :ok
+      assert Hub.frame(red_green(), name) == :dropped
       assert Hub.status(hub) == nil
     end
   end
