@@ -264,6 +264,7 @@ defmodule UniversalProxy.LedStream.Hub do
           pubsub: Keyword.get(opts, :pubsub, UniversalProxy.PubSub),
           clock: clock,
           session_opts: Keyword.get(opts, :session_opts, []),
+          live_session_opts: [],
           scheduler_opts: Keyword.get(opts, :scheduler_opts, []),
           gen: 0,
           settings: Store.defaults(),
@@ -516,15 +517,17 @@ defmodule UniversalProxy.LedStream.Hub do
         {:error, _} -> PixelMap.default()
       end
 
-    session =
-      case Session.new(PixelMap.dests(pixel_map), session_opts(state, settings)) do
+    wanted = session_opts(state, settings)
+
+    {session, live_opts} =
+      case Session.new(PixelMap.dests(pixel_map), [mesh_up?: state.mesh_up?] ++ wanted) do
         {:ok, session} ->
-          session
+          {session, wanted}
 
         {:error, reason} ->
           Logger.warning("LedStream.Hub: bad session options #{inspect(reason)}; defaults")
           {:ok, session} = Session.new(PixelMap.dests(pixel_map), mesh_up?: state.mesh_up?)
-          session
+          {session, []}
       end
 
     session = if state.session, do: Session.carry_over(session, state.session), else: session
@@ -551,6 +554,7 @@ defmodule UniversalProxy.LedStream.Hub do
       | settings: settings,
         pixel_map: pixel_map,
         session: session,
+        live_session_opts: live_opts,
         scheduler: scheduler,
         playout: playout,
         gen: state.gen + 1,
@@ -563,9 +567,10 @@ defmodule UniversalProxy.LedStream.Hub do
 
   # `:session_opts` win over the settings (in Session the first key wins),
   # as `:scheduler_opts` do (in Scheduler the last one wins); `mesh_up?`
-  # is always the Hub's own.
+  # is always the Hub's own. What `build/2` validated is kept
+  # (`live_session_opts`) for every later session of those settings.
   defp session_opts(state, settings),
-    do: [mesh_up?: state.mesh_up?] ++ state.session_opts ++ [silence_ms: settings.silence_ms]
+    do: state.session_opts ++ [silence_ms: settings.silence_ms]
 
   defp scheduler_opts(state, %{window_ms: window}) when is_integer(window),
     do: [window_ms: window] ++ state.scheduler_opts
@@ -606,7 +611,10 @@ defmodule UniversalProxy.LedStream.Hub do
   # (and never snapshot again, see "Start and boot recovery").
   defp recover(state, snapshot, read, now) do
     dests = PixelMap.dests(state.pixel_map)
-    opts = session_opts(state, state.settings) ++ [last_restore_at: read[:last_restore_at]]
+
+    opts =
+      [mesh_up?: state.mesh_up?] ++
+        state.live_session_opts ++ [last_restore_at: read[:last_restore_at]]
 
     case Session.recover(snapshot, dests, now, opts) do
       {:ok, session, effects} ->

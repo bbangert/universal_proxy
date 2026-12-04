@@ -1105,6 +1105,16 @@ defmodule UniversalProxy.LedStream.HubTest do
       assert log =~ "dests: [group: 1]"
     end
 
+    test "bad session options at start still restore the stored snapshot (on the defaults)",
+         ctx do
+      :ok = Store.put_snapshot(@snapshot, ctx.store)
+      hub = start_hub(ctx, session_opts: [silence_ms: -1])
+      assert_receive {:backend, {:restore, @snapshot, {^hub, tag}}}, 1_000
+      send(hub, {tag, :ok})
+      assert %{phase: :idle} = sync(hub)
+      assert Store.snapshot(ctx.store) == {:ok, nil}
+    end
+
     test "no snapshot at start: an empty overlay tells the back end nothing is held", ctx do
       hub = start_hub(ctx)
       assert_receive {:backend, {:streaming, %{streaming: [], held: []}}}, 1_000
