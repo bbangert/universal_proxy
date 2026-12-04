@@ -170,7 +170,9 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   {:ok, [mac]} | :error`, read at admission for a group no status has
   reported yet, default from `UniversalProxy.TuyaMesh.status/1`; see
   "Membership changes"),
-  `:device_ids` (`-> map`, default `Store.device_ids/1`), `:pubsub` and
+  `:device_ids` (`-> map`, default `Store.device_ids/1`), `:inventory`
+  (`-> {:ok, [mac]} | {:error, term}`, the bulbs in the stored inventory,
+  default from `Store.inventory_summary/1`; see "LED stream"), `:pubsub` and
   `:subscribe` (default `true`) for the Store broadcasts, `:push` (`struct
   -> any`, default `Espex.push_state/2` on `:server`), `:server`,
   `:presence` (server, default `Presence`), `:radio_status` (`-> {:ok,
@@ -184,7 +186,71 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   => dps}`, default `Store.light_states/1`), `:save_state` (`(mac, dps) ->
   any`, default `Store.put_light_state/3`), and
   `:states_table` (`true`, the named table, by default for the registered
-  process; `:unnamed`; or `false`).
+  process; `:unnamed`; or `false`), `:release` (`([mac], reply_to) ->
+  any`, overriding the overlay's own, for tests), `:release_timeout_ms`
+  (1 000) and `:owed_retry_ms` (1 000; all see "LED stream").
+
+  ## LED stream
+
+  An LED stream Hub drives bulbs in music mode (DP2 3, colours on DP13)
+  outside this process, so their views here keep the pre-stream state. It
+  reports which bulbs it holds with `streaming/2` (`held`: in a stream or
+  awaiting its restore; `streaming`: streaming now, pushed with the
+  effect "Streaming"), along with its pid (`:owner`) and how to ask it to
+  let bulbs go (`:release`); the views are what its `led_snapshot/3`
+  reads. This module knows the Hub only through that report.
+
+  Who is responsible for each bulb the stream touched, and what is still
+  owed to it, is `UniversalProxy.TuyaMesh.LedOverride` (pure, one record
+  per bulb, level-triggered); this process feeds it every overlay report,
+  Hub death, HA command, release answer, restore request and LED job
+  outcome, and carries out what it asks: a release, a bulb job carrying
+  a full state (`Commands.restore_batches/1`, so the bulb leaves music
+  mode whatever the state sets), a restore answer.
+
+    * **HA wins.** A command for a held bulb (or a group with a held
+      member) asks the Hub to let the held bulbs go (`:release`, a
+      message: this process never waits on the Hub). The commands for
+      them wait for its answer, up to `:release_timeout_ms`, and are
+      then merged, in the order they were received, over the pre-stream
+      state kept here (else the one it answered) and sent in full to
+      each bulb. Every command for a bulb the stream touched (a group's
+      included, member by member) goes out as a bulb job.
+    * **Owed until accepted.** A full state stays owed until every frame
+      of it was accepted after the Hub stopped streaming the bulb (it
+      answered, reported the bulb no longer held, or died): a failed one
+      is retried after `:owed_retry_ms`, doubling up to a minute; one
+      sent while the Hub may still stream (no answer in time) is sent
+      again once it stops, and the release is asked again meanwhile. A
+      newer command replaces it, and a bulb that leaves the inventory
+      (`:inventory`; its sub-device id stays) owes nothing; while the
+      Store can't say which bulbs there are, a send counts as failed.
+      A command still waiting for the Hub's answer keeps the light it
+      was for: it is dropped when that light's sub-device id changes,
+      or (a group's) for a bulb that left the group or when the group
+      is deleted, as a pending group command is; the bulb still gets
+      its pre-stream state. A bulb the Hub stopped holding with nothing
+      accepted since (a Hub that died, or dropped it) gets its
+      pre-stream state here.
+    * **Restore.** `restore/3` sends each bulb its state as a bulb job and
+      answers `{tag, :ok}` once every bulb's frames were accepted (or a
+      newer command took the bulb over), else `{tag, {:error, {:failed,
+      macs}}}`. A restore of a bulb an HA command was received for since
+      the stream took it (`led_snapshot/3`) is stale: it counts as done
+      and isn't sent, so it never overwrites a newer command. A state
+      that isn't a DP map (an older build's) is skipped.
+      `cancel_restore/2` drops what is left of one, unanswered; so does
+      the death of the process that asked (monitored).
+    * **Views.** Status reports of a bulb with a record there (held,
+      being let go, owed a state), and for `:release_timeout_ms` after,
+      never reach its view, nor do they later when a status repeats
+      them (`LedOverride.screen/4`), so the view keeps the pre-stream
+      state; `led_snapshot/3` reads what is owed, else the views, else the
+      states kept in the Store, never asking Lights.
+    * **A restarted Commander** starts with nothing held, released or
+      owed: like every other queued command, what was waiting is lost.
+      The Hub's next overlay report (every few seconds) holds its bulbs
+      again.
   """
 
   use GenServer
@@ -194,7 +260,7 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   alias Espex.Proto
   alias UniversalProxy.TuyaBeaconMesh.{Lights, Radio}
   alias UniversalProxy.TuyaMesh
-  alias UniversalProxy.TuyaMesh.{Commands, Entities, GroupState, Presence, Store}
+  alias UniversalProxy.TuyaMesh.{Commands, Entities, GroupState, LedOverride, Presence, Store}
 
   @retryable [:busy, :queue_full]
   @states_table Module.concat(__MODULE__, States)
@@ -223,6 +289,61 @@ defmodule UniversalProxy.TuyaMesh.Commander do
     ArgumentError -> []
   end
 
+  @typedoc "Where `restore/3` answers: `send(pid, {tag, result})`."
+  @type reply_to :: {pid(), term()}
+
+  @typedoc "How a Hub is asked to let bulbs go (see `streaming/2`)."
+  @type release :: ([String.t()], reply_to() -> any())
+
+  @doc """
+  The kept DP state (`Commands.snapshot_dps/1`) of each of `macs`, for
+  an LED stream snapshot: the view here, else the state kept in the
+  Store, else `nil` (the caller may know better). Never calls out.
+  `{:error, :timeout | :unavailable}` (CLAUDE.md `catch :exit` idiom,
+  with a busy Commander told apart from a missing one).
+  """
+  @spec led_snapshot([String.t()], GenServer.server(), timeout()) ::
+          {:ok, %{String.t() => Commands.dps() | nil}} | {:error, :timeout | :unavailable}
+  def led_snapshot(macs, server \\ __MODULE__, timeout \\ 5_000) when is_list(macs) do
+    {:ok, GenServer.call(server, {:led_snapshot, macs}, timeout)}
+  catch
+    :exit, {:timeout, _} -> {:error, :timeout}
+    :exit, _ -> {:error, :unavailable}
+  end
+
+  @doc """
+  Restores `states` (`%{mac => dps | nil}`) through the backlog and answers
+  `reply_to` (see "LED stream"). Never blocks; a no-op when not running.
+  """
+  @spec restore(%{String.t() => Commands.dps() | nil}, reply_to(), GenServer.server()) :: :ok
+  def restore(states, reply_to, server \\ __MODULE__) when is_map(states),
+    do: GenServer.cast(server, {:led_restore, states, reply_to})
+
+  @doc "Drops what is left of the restore answering `reply_to`, unanswered."
+  @spec cancel_restore(reply_to(), GenServer.server()) :: :ok
+  def cancel_restore(reply_to, server \\ __MODULE__),
+    do: GenServer.cast(server, {:led_cancel_restore, reply_to})
+
+  @doc """
+  The bulbs an LED stream holds and streams to (see "LED stream"). An
+  `:owner` (the Hub's pid) is monitored: when it goes away nothing stays
+  held. `:release` (`([mac], reply_to) -> any`) asks that Hub to let
+  bulbs go: it answers `{tag, {:ok, %{mac => dps}}}` to `reply_to`.
+  """
+  @spec streaming(
+          %{
+            required(:streaming) => [String.t()],
+            required(:held) => [String.t()],
+            optional(:owner) => pid() | nil,
+            optional(:release) => release() | nil
+          },
+          GenServer.server()
+        ) :: :ok
+  def streaming(%{streaming: streaming, held: held} = overlay, server \\ __MODULE__) do
+    report = {streaming, held, Map.get(overlay, :owner), Map.get(overlay, :release)}
+    GenServer.cast(server, {:led_streaming, report})
+  end
+
   @doc "Queues a light command. Never blocks; a no-op when not running."
   @spec command(command(), GenServer.server()) :: :ok
   def command(command, server \\ __MODULE__), do: GenServer.cast(server, {:command, command})
@@ -240,6 +361,7 @@ defmodule UniversalProxy.TuyaMesh.Commander do
       radio_poll_ms: Keyword.get(opts, :radio_poll_ms, 500),
       members: Keyword.get(opts, :members, &default_members/1),
       device_ids: Keyword.get(opts, :device_ids, &default_device_ids/0),
+      inventory: Keyword.get(opts, :inventory, &default_inventory/0),
       pubsub: Keyword.get(opts, :pubsub, UniversalProxy.PubSub),
       push: Keyword.get(opts, :push, &default_push(server, &1)),
       presence: Keyword.get(opts, :presence, Presence),
@@ -259,6 +381,18 @@ defmodule UniversalProxy.TuyaMesh.Commander do
       saved_states: Keyword.get(opts, :saved_states, &default_saved_states/0),
       save_state: Keyword.get(opts, :save_state, &default_save_state/2),
       subscribe?: Keyword.get(opts, :subscribe, true),
+      release: Keyword.get(opts, :release),
+      # The reporting Hub's own `:release`.
+      led_release: nil,
+      # The Hub reporting the overlay: {pid, monitor} | nil.
+      led_owner: nil,
+      led:
+        LedOverride.new(
+          release_timeout_ms: Keyword.get(opts, :release_timeout_ms, 1_000),
+          retry_ms: Keyword.get(opts, :owed_retry_ms, 1_000)
+        ),
+      led_timer: nil,
+      restore_monitors: %{},
       saved: %{},
       mesh_groups: %{},
       pushed: %{},
@@ -292,7 +426,7 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   # must not touch views, members or other jobs.
   def handle_cast({:command, %{target: target, device_id: device_id} = command}, state) do
     if valid?(read_ids(state), target, device_id) do
-      state = state |> signal_activity(true) |> admit(command)
+      state = state |> signal_activity(true) |> led_command(command)
       {:noreply, reschedule(state)}
     else
       Logger.debug(
@@ -303,7 +437,46 @@ defmodule UniversalProxy.TuyaMesh.Commander do
     end
   end
 
+  def handle_cast({:led_restore, states, {pid, _tag} = reply_to}, state) when is_pid(pid) do
+    {valid, invalid} =
+      Enum.split_with(states, fn {mac, dps} -> is_binary(mac) and (is_map(dps) or is_nil(dps)) end)
+
+    if invalid != [] do
+      Logger.warning(
+        "TuyaMesh.Commander: #{length(invalid)} LED restore state(s) aren't DP maps; skipped"
+      )
+    end
+
+    # A bulb no longer in the inventory has nothing to restore (it counts
+    # as done).
+    present = in_mesh(state)
+
+    states =
+      for {mac, dps} <- valid, present.(mac) != :gone, into: %{}, do: {mac, dps}
+
+    state = state |> signal_activity(true) |> monitor(pid) |> led({:restore, reply_to, states})
+    {:noreply, reschedule(state)}
+  end
+
+  def handle_cast({:led_cancel_restore, reply_to}, state),
+    do: {:noreply, state |> led({:cancel_restore, reply_to}) |> reschedule()}
+
+  def handle_cast({:led_streaming, {streaming, held, owner, release}}, state) do
+    before = state.led
+    state = watch_hub(%{state | led_release: release}, owner)
+    views = Map.new(held ++ streaming, &{&1, led_state(state, &1)})
+    state = led(state, {:overlay, %{held: held, streaming: streaming, owner: owner}, views})
+    {:noreply, state |> mark_streaming(before) |> arm_flush() |> reschedule()}
+  end
+
   def handle_cast(_msg, state), do: {:noreply, state}
+
+  @impl GenServer
+  def handle_call({:led_snapshot, macs}, _from, state) do
+    {led, owed} = LedOverride.snapshot(state.led, macs)
+    state = %{state | led: led}
+    {:reply, Map.new(macs, &{&1, owed[&1] || led_state(state, &1)}), state}
+  end
 
   defp admit(state, %{target: target, request: request} = command) do
     state = drop_stale_view(state, target, command.device_id)
@@ -352,11 +525,40 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   def handle_info({:flush, token}, %{flush: {token, _tref}} = state),
     do: {:noreply, %{state | flush: nil} |> flush()}
 
+  def handle_info({{:led_release, id}, {:ok, states}}, state) when is_map(states),
+    do: {:noreply, state |> led({:released, id, states}) |> reschedule()}
+
+  def handle_info({:led_tick, token}, %{led_timer: {token, _tref, _at}} = state),
+    do: {:noreply, %{state | led_timer: nil} |> led(:tick) |> reschedule()}
+
+  # The Hub can also be a restore's asker: each monitor has its own DOWN.
+  def handle_info({:DOWN, mref, :process, pid, _reason}, state) do
+    cond do
+      state.led_owner == {pid, mref} ->
+        Logger.warning("TuyaMesh.Commander: the LED stream Hub went away; its bulbs are let go")
+        before = state.led
+        state = led(%{state | led_owner: nil, led_release: nil}, {:owner_down, pid})
+        {:noreply, state |> mark_streaming(before) |> arm_flush() |> reschedule()}
+
+      Map.get(state.restore_monitors, pid) == mref ->
+        state = %{state | restore_monitors: Map.delete(state.restore_monitors, pid)}
+
+        state =
+          for({^pid, _tag} = reply_to <- LedOverride.restore_askers(state.led), do: reply_to)
+          |> Enum.reduce(state, &led(&2, {:cancel_restore, &1}))
+
+        {:noreply, reschedule(state)}
+
+      true ->
+        {:noreply, state}
+    end
+  end
+
   def handle_info(_msg, state), do: {:noreply, state}
 
   # ── Jobs ─────────────────────────────────────────────────────────────
 
-  defp start_job(state, command, base, components, batches) do
+  defp start_job(state, command, base, components, batches, led \\ nil) do
     id = state.next_id
     target = command.target
     {members, follows?} = members(state, target)
@@ -383,7 +585,9 @@ defmodule UniversalProxy.TuyaMesh.Commander do
       budget: state.max_followups,
       accepted: %{},
       ready_at: now(),
-      deadline: now() + state.stale_ms
+      deadline: now() + state.stale_ms,
+      # {mac, attempt} of an LedOverride job (see "LED stream").
+      led: led
     }
 
     macs = if match?({:bulb, _}, target), do: [elem(target, 1)], else: members
@@ -813,8 +1017,11 @@ defmodule UniversalProxy.TuyaMesh.Commander do
 
   defp done(state, job) do
     case Map.get(state.jobs, job.target) do
-      %{id: id} when id == job.id -> %{state | jobs: Map.delete(state.jobs, job.target)}
-      _other -> state
+      %{id: id} when id == job.id ->
+        led_outcome(%{state | jobs: Map.delete(state.jobs, job.target)}, job)
+
+      _other ->
+        state
     end
   end
 
@@ -873,6 +1080,7 @@ defmodule UniversalProxy.TuyaMesh.Commander do
     |> forget_pushed(stale_pushed)
     |> mark_dirty(renewed ++ unpushed)
     |> mark_taken(Enum.uniq(taken))
+    |> led_reconciled(Map.values(stale), ids)
   end
 
   defp read_ids(state) do
@@ -1050,9 +1258,15 @@ defmodule UniversalProxy.TuyaMesh.Commander do
       |> forget_pushed(removed)
       |> mark_dirty(changed)
       |> regroup(old_groups, groups)
+      |> led_regrouped(old_groups, groups)
+
+    # A bulb the LED stream holds, or is letting go, reports music mode:
+    # its view keeps the pre-stream state (see "LED stream"), and those
+    # reports stay out when a later status repeats them.
+    {live, state} = Enum.map_reduce(bulbs, state, &led_screen(&2, &1))
 
     {state, macs} =
-      Enum.reduce(bulbs, {state, []}, fn bulb, {state, macs} ->
+      Enum.reduce(live, {state, []}, fn bulb, {state, macs} ->
         case real_report(state, bulb, Map.get(ids, {:bulb, bulb.mac})) do
           nil -> {state, macs}
           {:seen, state} -> {state, macs}
@@ -1064,6 +1278,12 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   end
 
   defp apply_status(state, _status), do: state
+
+  defp led_screen(state, %{mac: mac} = bulb) do
+    dp_at = for {dp, at} <- Map.get(bulb, :dp_at) || %{}, is_integer(at), into: %{}, do: {dp, at}
+    {led, dp_at} = LedOverride.screen(state.led, mac, dp_at, now())
+    {Map.put(bulb, :dp_at, dp_at), %{state | led: led}}
+  end
 
   # Per DP: a DP whose report time (`dp_at`) moved since last seen here is
   # taken unless it was set here after that report. A ping moves no DP's
@@ -1289,10 +1509,14 @@ defmodule UniversalProxy.TuyaMesh.Commander do
 
   defp response_for(state, _target, _settings, nil, _ids), do: {state, nil}
 
-  defp response_for(state, {:bulb, _mac} = target, settings, id, _ids) do
+  defp response_for(state, {:bulb, mac} = target, settings, id, _ids) do
     case view_dps(state, target, id) do
-      nil -> {state, nil}
-      dps -> {state, Commands.state_response(dps, settings, light_key(target), id)}
+      nil ->
+        {state, nil}
+
+      dps ->
+        response = Commands.state_response(dps, settings, light_key(target), id)
+        {state, streaming_effect(response, LedOverride.streaming?(state.led, mac))}
     end
   end
 
@@ -1315,11 +1539,25 @@ defmodule UniversalProxy.TuyaMesh.Commander do
           %{state | views: Map.put(state.views, target, %{device_id: id, dps: dps, sent_at: %{}})}
       end
 
+    streaming? =
+      state.mesh_groups
+      |> Map.get(gid, [])
+      |> Enum.any?(&LedOverride.streaming?(state.led, &1))
+
     case view_dps(state, target, id) do
-      nil -> {state, nil}
-      dps -> {state, Commands.state_response(dps, settings, light_key(target), id)}
+      nil ->
+        {state, nil}
+
+      dps ->
+        response = Commands.state_response(dps, settings, light_key(target), id)
+        {state, streaming_effect(response, streaming?)}
     end
   end
+
+  defp streaming_effect(%Proto.LightStateResponse{} = response, true),
+    do: %{response | effect: "Streaming"}
+
+  defp streaming_effect(response, _streaming?), do: response
 
   # Off says nothing about the mode, colour or brightness: an all-off group
   # keeps the ones it had, so a later "on" without a mode keeps them too.
@@ -1343,6 +1581,234 @@ defmodule UniversalProxy.TuyaMesh.Commander do
     Espex.push_state(server, struct)
   rescue
     ArgumentError -> :ok
+  end
+
+  # ── LED stream ───────────────────────────────────────────────────────
+
+  # Every LED stream event goes through `LedOverride`; its effects run
+  # here (`command` is the HA command an event carries, for `:pass`).
+  defp led(state, event, command \\ nil) do
+    {led, effects} = LedOverride.handle(state.led, event, now())
+
+    effects
+    |> Enum.reduce(%{state | led: led}, &led_effect(&2, &1, command))
+    |> demonitor_idle()
+    |> arm_led()
+  end
+
+  defp led_effect(state, :pass, command), do: admit(state, command)
+
+  defp led_effect(state, {:release, id, macs}, _command) do
+    send_release(state, macs, {self(), {:led_release, id}})
+    state
+  end
+
+  # A bulb job carrying the whole state: it leaves music mode whatever
+  # the state sets. It replaces the bulb's job, even when it can't start.
+  defp led_effect(state, {:send, mac, attempt, _seq, dps, batches}, _command) do
+    target = {:bulb, mac}
+
+    case in_mesh(state).(mac) do
+      {:present, id} ->
+        command = %{target: target, device_id: id, settings: state.settings.()}
+        components = Map.take(dps, [:brightness, :color_brightness, :peak])
+        start_job(state, command, dps, components, batches, {mac, attempt})
+
+      :gone ->
+        Logger.info("TuyaMesh.Commander: #{describe(target)} left the mesh; nothing owed to it")
+        led(%{state | jobs: Map.delete(state.jobs, target)}, {:left_mesh, mac})
+
+      # The Store can't say (down, restarting): tried again later.
+      :unknown ->
+        led(%{state | jobs: Map.delete(state.jobs, target)}, {:job, mac, attempt, :failed})
+    end
+  end
+
+  defp led_effect(state, {:cancel, mac, attempt}, _command) do
+    case Map.get(state.jobs, {:bulb, mac}) do
+      %{led: {^mac, ^attempt}} -> %{state | jobs: Map.delete(state.jobs, {:bulb, mac})}
+      _other -> state
+    end
+  end
+
+  defp led_effect(state, {:answer, {pid, tag}, result}, _command) do
+    send(pid, {tag, result})
+    state
+  end
+
+  # A command for a bulb (or group member) the stream touched goes
+  # through `LedOverride`; any other is admitted as usual (`:pass`).
+  defp led_command(state, %{target: target, request: request, settings: settings} = command) do
+    macs = target_macs(state, target)
+
+    views =
+      if LedOverride.involved?(state.led, macs),
+        do: Map.new(macs, &{&1, kept_state(state, &1)}),
+        else: %{}
+
+    origin = {target, command.device_id}
+    led(state, {:command, origin, macs, request, settings, views}, command)
+  end
+
+  defp kept_state(state, mac) do
+    target = {:bulb, mac}
+    known(view_dps(state, target, Map.get(read_ids(state), target))) || base_dps(state, target)
+  end
+
+  # An LED job's outcome: every frame accepted, or not (failed, expired,
+  # abandoned, dropped with a stale sub-device).
+  defp led_outcome(state, %{led: {mac, attempt}, pending: pending}),
+    do: led(state, {:job, mac, attempt, if(pending == [], do: :ok, else: :failed)})
+
+  defp led_outcome(state, _job), do: state
+
+  # After a Store change: dropped LED jobs failed, queued commands for a
+  # light that lost its sub-device id are revoked (as its own job would
+  # be), and bulbs that left the inventory are owed nothing.
+  defp led_reconciled(state, stale_jobs, ids) do
+    state =
+      Enum.reduce(stale_jobs, state, &led_outcome(&2, %{&1 | pending: [:stale]}))
+
+    state =
+      state.led
+      |> LedOverride.origins()
+      |> Enum.reject(fn {target, device_id} -> Map.get(ids, target) == device_id end)
+      |> Enum.reduce(state, &led(&2, {:revoke, &1, :all}))
+
+    present = in_mesh(state)
+
+    state.led
+    |> LedOverride.macs()
+    |> Enum.filter(&(present.(&1) == :gone))
+    |> Enum.reduce(state, &led(&2, {:left_mesh, &1}))
+  end
+
+  # Queued commands follow their group's membership as its own job would:
+  # nothing for a bulb that left it, nothing at all once it is deleted.
+  defp led_regrouped(state, old_groups, groups) do
+    state.led
+    |> LedOverride.origins()
+    |> Enum.reduce(state, fn
+      {{:group, gid}, _id} = origin, state ->
+        case {Map.fetch(old_groups, gid), Map.fetch(groups, gid)} do
+          {_old, :error} -> led(state, {:revoke, origin, :all})
+          {{:ok, old}, {:ok, new}} when old != new -> led(state, {:revoke, origin, old -- new})
+          _unchanged -> state
+        end
+
+      _bulb, state ->
+        state
+    end)
+  end
+
+  # Whether a bulb is in the stored inventory (`{:present, id}`), not
+  # (`:gone`), or can't be told now (`:unknown`: the inventory unread,
+  # whatever ids are kept). Sub-device ids alone can't say: a bulb keeps
+  # its id after it leaves.
+  defp in_mesh(state) do
+    ids = read_ids(state)
+
+    macs =
+      case state.inventory.() do
+        {:ok, macs} when is_list(macs) -> MapSet.new(macs)
+        _unknown -> nil
+      end
+
+    fn mac ->
+      id = Map.get(ids, {:bulb, mac})
+
+      cond do
+        macs == nil -> :unknown
+        not MapSet.member?(macs, mac) -> :gone
+        is_integer(id) -> {:present, id}
+        true -> :unknown
+      end
+    end
+  end
+
+  # Bulbs whose Streaming effect changed, and their groups, are pushed.
+  defp mark_streaming(state, before) do
+    changed =
+      before.streaming
+      |> MapSet.symmetric_difference(state.led.streaming)
+      |> MapSet.to_list()
+
+    mark_dirty(state, for(mac <- changed, do: {:bulb, mac}) ++ groups_of(state, changed))
+  end
+
+  # One timer for every LedOverride deadline.
+  defp arm_led(state) do
+    at = LedOverride.next_deadline(state.led)
+
+    case state.led_timer do
+      {_token, _tref, ^at} ->
+        state
+
+      timer ->
+        with {_token, tref, _at} <- timer, do: Process.cancel_timer(tref)
+
+        if at do
+          token = make_ref()
+          tref = Process.send_after(self(), {:led_tick, token}, max(at - now(), 0))
+          %{state | led_timer: {token, tref, at}}
+        else
+          %{state | led_timer: nil}
+        end
+    end
+  end
+
+  # The Hub reporting the overlay is watched; a new one replaces it.
+  defp watch_hub(%{led_owner: {pid, _mref}} = state, pid), do: state
+
+  defp watch_hub(state, owner) do
+    with {_pid, mref} <- state.led_owner, do: Process.demonitor(mref, [:flush])
+    owner = if is_pid(owner), do: {owner, Process.monitor(owner)}
+    %{state | led_owner: owner}
+  end
+
+  defp target_macs(_state, {:bulb, mac}), do: [mac]
+  defp target_macs(state, {:group, _gid} = target), do: elem(members(state, target), 0)
+
+  # No way to ask (no Hub reported one): the release times out.
+  defp send_release(state, macs, reply_to) do
+    case state.release || state.led_release do
+      release when is_function(release, 2) -> release.(macs, reply_to)
+      nil -> Logger.debug("TuyaMesh.Commander: no LED stream to release #{inspect(macs)} from")
+    end
+  catch
+    kind, reason ->
+      Logger.warning("TuyaMesh.Commander: LED release failed: #{inspect({kind, reason})}")
+  end
+
+  defp monitor(state, pid) do
+    if Map.has_key?(state.restore_monitors, pid),
+      do: state,
+      else: put_in(state.restore_monitors[pid], Process.monitor(pid))
+  end
+
+  # A pid none of whose restores is left needs no monitor.
+  defp demonitor_idle(state) do
+    asking = for {pid, _tag} <- LedOverride.restore_askers(state.led), into: MapSet.new(), do: pid
+
+    {keep, idle} =
+      Map.split_with(state.restore_monitors, fn {pid, _mref} -> MapSet.member?(asking, pid) end)
+
+    Enum.each(idle, fn {_pid, mref} -> Process.demonitor(mref, [:flush]) end)
+    %{state | restore_monitors: keep}
+  end
+
+  # The pre-stream state of a bulb: its view, else the state the Store
+  # kept for it. Never asks Lights (a call per bulb could hold this
+  # process for seconds); the snapshot task falls back to what Lights
+  # last heard itself.
+  defp led_state(state, mac) do
+    target = {:bulb, mac}
+
+    # Saved states seed the views at start; `saved` holds those saved since.
+    case known(view_dps(state, target, Map.get(read_ids(state), target))) do
+      nil -> Commands.snapshot_dps(Map.get(state.saved, mac))
+      dps -> Commands.snapshot_dps(dps)
+    end
   end
 
   # ── Inputs ───────────────────────────────────────────────────────────
@@ -1402,6 +1868,13 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   end
 
   defp default_device_ids, do: Store.device_ids()
+
+  defp default_inventory do
+    case Store.inventory_summary() do
+      {:ok, %{bulbs: bulbs}} -> {:ok, Enum.map(bulbs, & &1.mac)}
+      error -> error
+    end
+  end
 
   defp default_saved_states, do: Store.light_states()
 

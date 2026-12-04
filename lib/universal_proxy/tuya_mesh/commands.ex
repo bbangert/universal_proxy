@@ -54,7 +54,7 @@ defmodule UniversalProxy.TuyaMesh.Commands do
 
   @type entry ::
           {:on, boolean()}
-          | {:mode, :white | :colour}
+          | {:mode, :white | :colour | :scene}
           | {:brightness, 10..1000}
           | {:temp, 0..1000}
           | {:colour, {0..359, 0..100, 0..100}}
@@ -146,6 +146,65 @@ defmodule UniversalProxy.TuyaMesh.Commands do
       Map.get(dps, id) == value
     end)
   end
+
+  @doc """
+  The DP entries that put a bulb back in the state `dps` describes (a DP
+  map as `Commander` keeps it), whatever mode it is in now: used to bring
+  a bulb out of music mode (DP2 3), where only DP2 and DP1 matter, since
+  music frames (DP13) never touch DP3, DP4 or DP11.
+
+    * On: `[on: true, mode:, value]` then the brightness (white mode,
+      DP3), so it lights in its mode and value in the first frame.
+    * Off: `[mode:, on: false]`, nothing else, so the bulb leaves music
+      mode and goes dark in one frame (a value DP could light it).
+    * Mode from DP2: 0 white, 1 colour (with DP11 when it decodes), 2
+      scene; anything else (music, unknown) restores white.
+    * An unknown on/off: the mode only (a value DP could light it);
+      `nil`: `[mode: :white]`.
+  """
+  @spec restore_entries(dps() | nil) :: [entry()]
+  def restore_entries(nil), do: [mode: :white]
+
+  def restore_entries(dps) when is_map(dps) do
+    mode = restore_mode(dps)
+
+    case Map.get(dps, 1) do
+      false -> [mode: mode, on: false]
+      true -> [on: true, mode: mode] ++ restore_values(mode, dps)
+      _unknown -> [mode: mode]
+    end
+  end
+
+  @doc "`restore_entries/1` packed into frames (`split/1`)."
+  @spec restore_batches(dps() | nil) :: [batch()]
+  def restore_batches(dps), do: dps |> restore_entries() |> split()
+
+  defp restore_mode(dps) do
+    case Map.get(dps, 2) do
+      1 -> if current_hs(dps), do: :colour, else: :white
+      2 -> :scene
+      _white_music_or_unknown -> :white
+    end
+  end
+
+  # restore_mode/1 only picks :colour for a DP11 that decodes; a stored
+  # state from another build still falls back to no value.
+  defp restore_values(:colour, dps) do
+    case Map.get(dps, 11) do
+      <<h::16, s, v>> when h in 0..359 and s in 0..100 -> [colour: {h, s, clamp(v, 0, 100)}]
+      _other -> []
+    end
+  end
+
+  defp restore_values(:white, dps) do
+    temp = Map.get(dps, 4)
+    bri = Map.get(dps, 3)
+
+    if(is_integer(temp) and temp in 0..1000, do: [temp: temp], else: []) ++
+      if is_integer(bri), do: [brightness: clamp(bri, 10, 1000)], else: []
+  end
+
+  defp restore_values(:scene, _dps), do: []
 
   # ── Mode, value, brightness ──────────────────────────────────────────
 
@@ -454,6 +513,24 @@ defmodule UniversalProxy.TuyaMesh.Commands do
   @doc "The part of `dps` a light state is derived from (`state_response/4`)."
   @spec state_dps(dps()) :: dps()
   def state_dps(dps), do: Map.take(dps, @state_keys)
+
+  @doc """
+  The state to snapshot for an LED stream from `dps`: `state_dps/1`
+  without a music mode (DP2 3, which no restore should bring back: it
+  restores white), or `nil` when nothing is known.
+  """
+  @spec snapshot_dps(dps() | nil) :: dps() | nil
+  def snapshot_dps(dps) when is_map(dps) do
+    case state_dps(dps) do
+      %{2 => 3} = state -> known_state(Map.delete(state, 2))
+      state -> known_state(state)
+    end
+  end
+
+  def snapshot_dps(_unknown), do: nil
+
+  defp known_state(state) when state == %{}, do: nil
+  defp known_state(state), do: state
 
   @doc """
   The `LightStateResponse` for a light whose DPs are `dps`, or `nil` while
