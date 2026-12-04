@@ -101,9 +101,12 @@ defmodule UniversalProxy.LedStream.Hub do
   answered `{tag, {:ok, states}}` with the commanded bulbs' pre-stream
   states once the Hub stopped streaming to them and the snapshot
   without them is written (every Store write made before the release
-  answered, or timed out after `:store_timeout_ms`; the Commander sends
-  HA's command anyway after its own `:release_timeout_ms`), so boot
-  recovery after a restart doesn't restore them over HA's command. The rest of a released
+  answered), so boot recovery after a restart doesn't restore them over
+  HA's command. A Store that fails the write or doesn't answer within
+  `:store_timeout_ms` still gets the release answered (the session
+  writes again later), as the Commander sends HA's command anyway after
+  its own `:release_timeout_ms`: a restart before the write lands can
+  still restore over it. The rest of a released
   group is restored by the session itself (`{:restore_released, …}`),
   so it is restored however late the answer is, or if the asker is gone.
   A release is idempotent: bulbs already let go (asked again) and any
@@ -158,6 +161,22 @@ defmodule UniversalProxy.LedStream.Hub do
   the snapshot synced before the first frame (the same state, or
   nothing for a bulb HA commanded meanwhile). After a reboot the
   snapshot alone restores them.
+
+  ## Known limits
+
+  Two orderings are not fenced; each costs at most a moment of light,
+  and fencing them would need sequence numbers or acknowledgements
+  across processes for it:
+
+    * A stream end (`terminated/1`) takes the frame waiting in the slot
+      first, as one sent before it. A frame written after the end but
+      before the Hub got to it is taken the same way, so the stream ends
+      anyway; its next frame (streams are continuous) resumes it.
+    * A frame resuming a stream in its restore grace cancels the restore
+      by message (`Backend.cancel_restore/2`): restore frames the back
+      end already queued can still air after the first resumed frame and
+      take a bulb out of music mode, until its next frame with the mode
+      (`Scheduler`'s `assert_ms`, 1 s).
 
   Options: `:name`, `:backend` (a module or `{module, config}`), `:store`
   (server), `:clock` (`-> integer` monotonic ms), `:pubsub`,
