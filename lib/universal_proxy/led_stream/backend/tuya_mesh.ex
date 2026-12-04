@@ -49,7 +49,7 @@ defmodule UniversalProxy.LedStream.Backend.TuyaMesh do
   @behaviour UniversalProxy.LedStream.Backend
 
   alias UniversalProxy.LedStream.{Backend, Hub}
-  alias UniversalProxy.TuyaBeaconMesh.Lights
+  alias UniversalProxy.TuyaBeaconMesh.{Inventory, Lights}
   alias UniversalProxy.TuyaMesh
   alias UniversalProxy.TuyaMesh.{Commander, Commands, Presence, Resolver}
 
@@ -180,7 +180,7 @@ defmodule UniversalProxy.LedStream.Backend.TuyaMesh do
   @doc """
   The bulbs each of `dests` reaches in a Resolver `status`
   (`%{dest => [mac]}`, dests reaching none left out). A bulb matches by
-  MAC (any case, colons ignored) or label, a group by local id or name.
+  MAC (in any form `Inventory.normalize_mac/1` takes, as Lights) or else label, a group by local id or name.
   """
   @spec resolve_dests([Backend.dest()], map()) :: %{Backend.dest() => [Backend.mac()]}
   def resolve_dests(dests, status) do
@@ -204,12 +204,17 @@ defmodule UniversalProxy.LedStream.Backend.TuyaMesh do
 
   defp macs_of(:broadcast, bulbs, _groups), do: Enum.map(bulbs, & &1.mac)
 
+  # As Lights resolves a bulb: by MAC in any form it accepts, else by label.
   defp macs_of({:node, who}, bulbs, _groups) do
-    mac = who |> String.replace(":", "") |> String.upcase()
+    by_mac =
+      case Inventory.normalize_mac(who) do
+        {:ok, mac} -> Enum.find(bulbs, &(&1.mac == mac))
+        :error -> nil
+      end
 
-    case Enum.find(bulbs, &(&1.mac == mac or Map.get(&1, :label) == who)) do
+    case by_mac || (is_binary(who) && Enum.find(bulbs, &(Map.get(&1, :label) == who))) do
       %{mac: found} -> [found]
-      nil -> []
+      _none -> []
     end
   end
 

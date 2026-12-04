@@ -49,6 +49,29 @@ defmodule UniversalProxy.LedStream.Backend.TuyaMeshTest do
            }
   end
 
+  # As Lights resolves them (`Inventory.normalize_mac/1`, then the label).
+  test "a node dest's MAC is matched in any accepted form; anything else by label" do
+    dests = [
+      {:node, "DC-23-53-0F-B3-4A"},
+      {:node, "dc23533fcd62"},
+      {:node, "DC:23:53:00:00:01"},
+      {:node, "DC-23-53"},
+      {:node, 42}
+    ]
+
+    assert TuyaMesh.resolve_dests(dests, @status) == %{
+             {:node, "DC-23-53-0F-B3-4A"} => ["DC23530FB34A"],
+             {:node, "dc23533fcd62"} => ["DC23533FCD62"],
+             {:node, "DC:23:53:00:00:01"} => ["DC2353000001"]
+           }
+
+    # A bulb labelled like another's MAC is found by its MAC first.
+    labelled = %{@status | bulbs: [%{mac: "DC2353000002", label: "DC23530FB34A"} | @status.bulbs]}
+
+    assert %{{:node, "DC23530FB34A"} => ["DC23530FB34A"]} =
+             TuyaMesh.resolve_dests([{:node, "DC23530FB34A"}], labelled)
+  end
+
   test "all dests: broadcast, groups, bulbs" do
     assert TuyaMesh.all_dests(@status) == [
              :broadcast,
