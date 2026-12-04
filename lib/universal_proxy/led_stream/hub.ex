@@ -153,7 +153,12 @@ defmodule UniversalProxy.LedStream.Hub do
   so a read that fails or times out is read again `:store_retry_ms`
   later, doubling up to a minute, until the settings are in. The new session keeps the hold-off
   of the one that ended (`Session.carry_over/2`), so a change never
-  lets a source that churns snapshot again sooner.
+  lets a source that churns snapshot again sooner. A frame that arrives
+  during the restore grace while a change is waiting is ignored rather
+  than resuming the stream: a receiver restarted for a new pixel count
+  ends its stream, and a continuous sender would otherwise keep the
+  session on the old map indefinitely. The restore runs, the change
+  applies, and the next frame starts a session on the new map.
 
   ## Shutdown
 
@@ -770,13 +775,20 @@ defmodule UniversalProxy.LedStream.Hub do
          [{:frame, rgb}] <- :ets.take(state.intake, :frame) do
       state = update_in(state.stats.frames_in, &(&1 + 1))
 
-      if state.recovered?,
+      if state.recovered? and not settings_waiting?(state),
         do: run(state, [{:frame, PixelMap.map(state.pixel_map, rgb)}]),
         else: update_in(state.stats.ignored, &(&1 + 1))
     else
       _nothing -> state
     end
   end
+
+  # A stream that ended with a change waiting finishes its restore rather
+  # than resuming on the old map, so the change gets its idle moment.
+  defp settings_waiting?(%{pending_settings: %{}} = state),
+    do: Session.phase(state.session) == :restoring
+
+  defp settings_waiting?(_state), do: false
 
   # The frame slot: a table named after the Hub, which `frame/2` finds by
   # that name and which dies with the Hub (nothing global outlives it).

@@ -1375,6 +1375,31 @@ defmodule UniversalProxy.LedStream.HubTest do
       assert_receive {:backend, {:snapshot, [:broadcast], _}}, 1_000
     end
 
+    # A receiver restarted for a new pixel count ends the stream, and a
+    # continuous sender's next frame would land in the grace.
+    test "a stream ended with a change waiting is restored, not resumed", ctx do
+      hub = start_hub(ctx)
+      first = enter(ctx, hub)
+      air(ctx, hub, first)
+      :ok = Store.put_settings(%{pixel_map: %{mode: :mirror, pixels: []}}, ctx.store)
+      sync(hub)
+      Hub.terminated(hub)
+      sync(hub)
+
+      frame(hub, <<0, 0, 255, 0, 0, 255>>)
+      assert %{phase: :restoring, stats: %{ignored: 1}} = sync(hub)
+      flush_backend()
+      advance(ctx, 1_000)
+      wake(hub)
+      assert_receive {:backend, {:restore, _snapshot, {^hub, tag}}}, 1_000
+
+      send(hub, {tag, :ok})
+      assert %{phase: :idle} = sync(hub)
+      advance(ctx, 10_000)
+      frame(hub, red_green())
+      assert_receive {:backend, {:snapshot, [:broadcast], _}}, 1_000
+    end
+
     test "a settings change while idle keeps the hold-off of the stream that ended", ctx do
       hub = start_hub(ctx)
       enter(ctx, hub)
