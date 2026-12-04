@@ -172,6 +172,7 @@ defmodule UniversalProxy.LedStream.Session do
           entered_at: integer() | nil,
           ended_at: integer() | nil,
           deferred: nil | {[{dest(), rgb()}], integer()},
+          resume?: boolean(),
           next_id: id()
         }
 
@@ -199,6 +200,7 @@ defmodule UniversalProxy.LedStream.Session do
             entered_at: nil,
             ended_at: nil,
             deferred: nil,
+            resume?: true,
             next_id: 1
 
   @timers [
@@ -251,7 +253,10 @@ defmodule UniversalProxy.LedStream.Session do
   `opts` are `new/2`'s plus `last_restore_at` (when a restore was last
   issued, by an earlier session; a time after `now` counts as `now`):
   the restore then waits `restore_interval_ms` after it, so a Hub that
-  keeps restarting doesn't restore any faster than one that runs.
+  keeps restarting doesn't restore any faster than one that runs; and
+  `resume?` (default `true`): `false` for a snapshot that doesn't fit
+  `dests` (taken for another pixel map), which frames then never
+  resume: it is restored, and the next session snapshots afresh.
   """
   @spec recover(term(), [dest()], integer(), keyword()) ::
           {:ok, t(), [effect()]} | {:error, :bad_snapshot | {:bad_option, atom()}}
@@ -263,6 +268,7 @@ defmodule UniversalProxy.LedStream.Session do
       else
         last = Keyword.get(opts, :last_restore_at)
         s = %{s | last_restore_at: if(is_integer(last), do: min(last, now))}
+        s = %{s | resume?: Keyword.get(opts, :resume?, true) != false}
         s = put_snapshot(%{s | phase: :restoring}, snapshot)
         {s, effects} = begin_restore(s, now, spaced(s, now), [])
         {:ok, s, effects}
@@ -672,6 +678,9 @@ defmodule UniversalProxy.LedStream.Session do
 
   # Bulbs no active dest covers (the rest of a group released while
   # restoring) get their own restore: streaming won't touch them again.
+  # A recovered snapshot from another pixel map: restored, not resumed.
+  defp restoring(%{resume?: false} = s, {:frame, _mapped}, _now), do: {s, []}
+
   defp restoring(%{restore: restore} = s, {:frame, mapped}, now) do
     cancel = if restore.issued?, do: [{:cancel_restore, restore.id}], else: []
     s = %{s | phase: :streaming, restore: nil, last_frame_at: now}
@@ -890,7 +899,8 @@ defmodule UniversalProxy.LedStream.Session do
         active_set: MapSet.new(),
         persist: nil,
         side: [],
-        side_hold: %{}
+        side_hold: %{},
+        resume?: true
     }
 
   # A persist after a failed one keeps its backoff.

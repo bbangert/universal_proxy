@@ -1105,6 +1105,40 @@ defmodule UniversalProxy.LedStream.HubTest do
       assert log =~ "dests: [group: 1]"
     end
 
+    # The map changed (group 9 to the current one) before the old stream
+    # was restored: that stream can't resume under the new map.
+    test "a snapshot from another pixel map is restored, never resumed; then the map streams",
+         ctx do
+      old = %{bulbs: %{"B" => @state_b, "C" => @state_c}, dests: %{{:group, 9} => ["B", "C"]}}
+      :ok = Store.put_snapshot(old, ctx.store)
+      hub = start_hub(ctx, session_opts: [holdoff_ms: 100])
+      assert_receive {:backend, {:restore, ^old, {^hub, tag}}}, 1_000
+
+      frame(hub, red_green())
+      assert %{phase: :restoring} = sync(hub)
+      refute_received {:backend, {:cancel_restore, _}}
+      refute_received {:backend, {:send, _, _, _, _, _, _}}
+
+      send(hub, {tag, :ok})
+      assert %{phase: :idle} = sync(hub)
+      assert Store.snapshot(ctx.store) == {:ok, nil}
+
+      advance(ctx, 100)
+      frame(hub, red_green())
+      assert_receive {:backend, {:snapshot, [@group, @node], _}}, 1_000
+    end
+
+    # Resumed, the group would stay held in music mode with no colour.
+    test "a snapshot from a map that only lost a dest is restored, not resumed", ctx do
+      :ok = Store.put_snapshot(@snapshot, ctx.store)
+      :ok = Store.put_settings(%{pixel_map: %{mode: :map, pixels: [@node]}}, ctx.store)
+      hub = start_hub(ctx)
+      assert_receive {:backend, {:restore, @snapshot, {^hub, _tag}}}, 1_000
+      frame(hub, <<0, 0, 9>>)
+      assert %{phase: :restoring} = sync(hub)
+      refute_received {:backend, {:cancel_restore, _}}
+    end
+
     test "bad session options at start still restore the stored snapshot (on the defaults)",
          ctx do
       :ok = Store.put_snapshot(@snapshot, ctx.store)
