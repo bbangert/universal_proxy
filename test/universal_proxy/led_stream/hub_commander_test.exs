@@ -314,12 +314,15 @@ defmodule UniversalProxy.LedStream.HubCommanderTest do
     assert shown(sent, @c) == restored(@state_c)
     assert %{on: false} = shown(sent, @a)
 
-    # Anything the Hub asked of Lights before is in: then nothing new.
+    # Anything the Hub asked of Lights before is in: then a frame streams
+    # nothing (the Hub has taken it before it answers the status call, and
+    # the mesh has handled whatever it was asked before it answers ours).
     :sys.get_state(ctx.mesh)
     flush_mesh()
     Hub.frame(<<0, 255, 0>>, name_of(hub))
-    Hub.status(hub)
-    refute_receive {:mesh, :stream, _}, 100
+    assert %{active_dests: []} = Hub.status(hub)
+    :sys.get_state(ctx.mesh)
+    refute_received {:mesh, :stream, _}
   end
 
   test "a Hub killed mid-stream: the Commander restores its bulbs; a later HA command stands",
@@ -403,6 +406,67 @@ defmodule UniversalProxy.LedStream.HubCommanderTest do
     # The full pre-stream state (a mode, so out of music mode) with the
     # requested brightness over it.
     assert shown(sets(), @a) == Map.put(restored(@state_a), :brightness, 1_000)
+  end
+
+  defp effect(name), do: %Req{has_state: true, state: true, has_effect: true, effect: name}
+
+  defp streamed?(ctx), do: Enum.any?([@a, @b, @c], &LedOverride.streaming?(led(ctx), &1))
+
+  test "HA's None on a streamed bulb: the stream lets go, every bulb back as it was", ctx do
+    hub = start_hub(ctx)
+    streaming(ctx, hub)
+    assert streamed?(ctx)
+    sets()
+
+    # C was off before the stream: HA's turn-on with the effect is dropped.
+    command(ctx, {:bulb, @c}, effect("None"))
+    wait_until(fn -> match?(%{active_dests: []}, Hub.status(hub)) end)
+    settled(ctx)
+    wait_until(fn -> not streamed?(ctx) end)
+
+    sent = sets()
+    for {mac, dps} <- @saved, do: assert(shown(sent, mac) == restored(dps))
+  end
+
+  test "HA's None on a group with one streamed member: only that bulb is let go", ctx do
+    :ok = Store.put_settings(%{pixel_map: %{mode: :map, pixels: [{:node, @c}]}}, ctx.store)
+    hub = start_hub(ctx)
+
+    wait_until(fn ->
+      Hub.frame(<<255, 0, 0>>, name_of(hub))
+      match?(%{phase: :streaming}, Hub.status(hub))
+    end)
+
+    assert_receive {:mesh, :stream, {:node, @c}}, 2_000
+    wait_until(fn -> LedOverride.owner_holds?(led(ctx), @c) end)
+    refute LedOverride.involved?(led(ctx), [@a, @b])
+    sets()
+
+    command(ctx, @group, effect("None"))
+    wait_until(fn -> match?(%{active_dests: []}, Hub.status(hub)) end)
+    settled(ctx)
+    wait_until(fn -> not streamed?(ctx) end)
+
+    # C back as it was; A and B, never streamed, get no frame at all.
+    sent = sets()
+    assert Enum.uniq(for {mac, _batch} <- sent, do: mac) == [@c]
+    assert shown(sent, @c) == restored(@state_c)
+    refute_received {:lights, {:group_set, _, _}}
+  end
+
+  test "HA's Streaming changes nothing: the stream keeps every bulb", ctx do
+    hub = start_hub(ctx)
+    streaming(ctx, hub)
+    sets()
+
+    command(ctx, @group, effect("Streaming"))
+    command(ctx, {:bulb, @a}, effect("Streaming"))
+    commander = :sys.get_state(ctx.commander)
+
+    assert Enum.all?([@a, @b, @c], &LedOverride.owner_holds?(commander.led, &1))
+    assert commander.jobs == %{}
+    assert %{phase: :streaming, active_dests: [@group]} = Hub.status(hub)
+    assert sets() == []
   end
 
   test "a restore failing while the inventory can't be read is retried until it lands", ctx do

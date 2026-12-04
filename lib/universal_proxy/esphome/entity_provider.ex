@@ -46,6 +46,20 @@ defmodule UniversalProxy.ESPHome.EntityProvider do
   it reaches `UniversalProxy.Display.set_mode/1`. With the UI off it is
   neither advertised nor polled, and commands for it are ignored.
 
+  ## LED stream receiver switch
+
+  On Bluetooth targets (where the LED stream runs) an "LED stream
+  receiver" config switch reads and writes the stored `enabled?` setting
+  (`UniversalProxy.LedStream.Store`), which starts and stops the UDP
+  receivers. Its state is pushed as soon as the Store broadcasts a
+  settings change (from here, the UI or anywhere else) rather than on the
+  poll tick. While the Store can't be read the switch reports
+  `missing_state` (HA shows it unavailable) and is read again on a
+  backoff (1 s doubling to 30 s) until it can be: the Store starts after
+  this provider and announces only writes. A command it couldn't write
+  is logged and the switch's real state pushed again. It is privileged:
+  it opens unauthenticated UDP listeners.
+
   ## Tuya mesh entities
 
   On Bluetooth targets the mesh's bulbs and groups are advertised too, as
@@ -81,6 +95,7 @@ defmodule UniversalProxy.ESPHome.EntityProvider do
   alias UniversalProxy.ESPHome.Clients
   alias UniversalProxy.ESPHome.EntityProvider.MeshSync
   alias UniversalProxy.FirmwareUpdate.ConfigStore
+  alias UniversalProxy.LedStream.Store, as: LedStreamStore
   alias UniversalProxy.TuyaMesh
   alias UniversalProxy.TuyaMesh.{Commander, Entities, Store}
 
@@ -97,6 +112,11 @@ defmodule UniversalProxy.ESPHome.EntityProvider do
   ]
 
   @default_tick_ms 30_000
+
+  # The LED stream switch is read again while it can't be (the Store not
+  # up yet at boot, or down), backing off to this.
+  @led_retry_ms 1_000
+  @max_led_retry_ms 30_000
 
   # Updater phases that mean "an install is running" for HA's progress bar.
   @in_progress_phases [:downloading, :installing]
@@ -250,6 +270,15 @@ defmodule UniversalProxy.ESPHome.EntityProvider do
       icon: "mdi:television",
       category: :ENTITY_CATEGORY_NONE,
       display: true
+    },
+    # Whether the LED stream's UDP receivers run (`LedStream.Store`).
+    %{
+      object_id: "led_stream_receiver",
+      type: :switch,
+      name: "LED stream receiver",
+      icon: "mdi:led-strip-variant",
+      category: :ENTITY_CATEGORY_CONFIG,
+      bt: true
     }
   ]
 
@@ -295,8 +324,9 @@ defmodule UniversalProxy.ESPHome.EntityProvider do
     :exit, _reason -> :error
   end
 
-  # Entities whose commands can reboot, wipe or reflash the device.
-  @privileged_object_ids ~w(firmware_update factory_reset reboot)
+  # Entities whose commands can reboot, wipe or reflash the device, or
+  # open unauthenticated listeners.
+  @privileged_object_ids ~w(firmware_update factory_reset reboot led_stream_receiver)
 
   @doc """
   Command entry point that also gets the connection's security context.
@@ -310,8 +340,9 @@ defmodule UniversalProxy.ESPHome.EntityProvider do
   That's tolerable for the diagnostic entities, which is why the whole
   surface isn't simply closed: the keyless window is how HA adopts the
   device in the first place. It isn't tolerable for Factory Reset, Reboot
-  or Firmware Update, so **every** command on those three entities is
-  refused unless the connection is encrypted.
+  or Firmware Update, nor for the LED stream receiver switch (it opens
+  unauthenticated UDP listeners), so **every** command on those entities
+  is refused unless the connection is encrypted.
 
   Note that includes the update entity's Check, not just Install — the
   gate is per-entity, not per-command. That is deliberate: Check reaches
@@ -327,10 +358,15 @@ defmodule UniversalProxy.ESPHome.EntityProvider do
   server's logs. The warning is the audit trail.
   """
   @impl Espex.EntityProvider
-  def handle_command(command, %{encrypted?: false} = _context) do
+  def handle_command(command, context), do: handle_command(command, context, __MODULE__)
+
+  @doc false
+  # `handle_command/2` against the provider `server` (tests).
+  @spec handle_command(struct(), map(), GenServer.server()) :: :ok
+  def handle_command(command, %{encrypted?: false} = _context, server) do
     case privileged_object_id(command) do
       nil ->
-        handle_command(command)
+        GenServer.cast(server, {:command, command})
 
       object_id ->
         Logger.warning(
@@ -342,7 +378,7 @@ defmodule UniversalProxy.ESPHome.EntityProvider do
     end
   end
 
-  def handle_command(command, _context), do: handle_command(command)
+  def handle_command(command, _context, server), do: GenServer.cast(server, {:command, command})
 
   @doc false
   @spec privileged_object_id(struct()) :: String.t() | nil
@@ -368,7 +404,9 @@ defmodule UniversalProxy.ESPHome.EntityProvider do
     # the same PubSub). A subscription links this process to the registry,
     # whose restart would otherwise kill it, and Espex with it.
     if supported? and subscribe?, do: Process.flag(:trap_exit, true)
-    {extra_topics, direct} = event_topics(supported? and subscribe?, subscribe?, display?, pubsub)
+
+    {extra_topics, direct} =
+      event_topics(supported? and subscribe?, subscribe?, supported?, display?, pubsub)
 
     state = %{
       server: Keyword.get(opts, :server, Espex.Server),
@@ -379,7 +417,9 @@ defmodule UniversalProxy.ESPHome.EntityProvider do
       keys: key_lookup(),
       last: %{},
       mesh: mesh_sync(opts, supported?, sources, extra_topics),
-      mesh_command: Keyword.get(opts, :mesh_command, &Commander.command/1)
+      mesh_command: Keyword.get(opts, :mesh_command, &Commander.command/1),
+      # {token, delay_ms} while the LED stream switch is being read again.
+      led_retry: nil
     }
 
     # Firmware-update progress and the TV display mode are event-driven, not
@@ -408,7 +448,7 @@ defmodule UniversalProxy.ESPHome.EntityProvider do
     # because this provider starts before Espex (rest_for_one), the Espex
     # registry may not exist — pushing would raise. The first scheduled tick
     # does the first real diff-push once Espex is up.
-    new_state = %{state | last: read_all(state)}
+    new_state = watch_led_stream(%{state | last: read_all(state)})
     schedule(new_state.tick_ms)
     {:noreply, new_state}
   end
@@ -484,6 +524,21 @@ defmodule UniversalProxy.ESPHome.EntityProvider do
     {:noreply, push_value(state, Mode.object_id(), display_option(mode))}
   end
 
+  # The LED stream settings changed (here, the UI, anywhere): push the
+  # receiver switch now instead of on the next tick.
+  def handle_info({:led_stream_store, :settings_changed}, %{supported?: true} = state),
+    do: {:noreply, refresh_led_stream(state)}
+
+  def handle_info({:led_stream_retry, token}, %{led_retry: {token, delay}} = state) do
+    state = refresh_led_stream(%{state | led_retry: nil})
+
+    if Map.get(state.last, "led_stream_receiver") == nil,
+      do: {:noreply, arm_led_retry(state, min(delay * 2, @max_led_retry_ms))},
+      else: {:noreply, state}
+  end
+
+  def handle_info({:led_stream_retry, _stale}, state), do: {:noreply, state}
+
   def handle_info(msg, state) do
     case MeshSync.handle_info(msg, state.mesh) do
       {:ok, mesh} -> {:noreply, put_mesh(state, mesh)}
@@ -502,7 +557,7 @@ defmodule UniversalProxy.ESPHome.EntityProvider do
       end
     end
 
-    %{state | last: values}
+    watch_led_stream(%{state | last: values})
   end
 
   defp read_all(state) do
@@ -584,6 +639,17 @@ defmodule UniversalProxy.ESPHome.EntityProvider do
     end
   end
 
+  def handle_cast({:command, %Proto.SwitchCommandRequest{key: key, state: on?}}, state) do
+    case Map.get(state.keys, key) do
+      "led_stream_receiver" when state.supported? ->
+        {:noreply, set_led_stream(state, on?)}
+
+      other ->
+        Logger.debug("EntityProvider: ignoring switch command for key #{inspect(other)}")
+        {:noreply, state}
+    end
+  end
+
   def handle_cast({:command, other}, state) do
     Logger.debug("EntityProvider: ignoring unknown command #{inspect(other)}")
     {:noreply, state}
@@ -618,6 +684,52 @@ defmodule UniversalProxy.ESPHome.EntityProvider do
     case Mode.parse(mode) do
       {:ok, mode} -> Mode.to_option(mode)
       :error -> nil
+    end
+  end
+
+  # ── LED stream receiver ─────────────────────────────────────────────
+
+  # Echoes the setting that holds afterwards, as the select does: the
+  # Store's broadcast that follows a write is then a no-op.
+  defp set_led_stream(state, on?) do
+    case safe(fn -> state.sources.led_stream_set_enabled.(on?) end, {:error, :unavailable}) do
+      :ok -> :ok
+      error -> Logger.warning("EntityProvider: LED stream receiver not set: #{inspect(error)}")
+    end
+
+    refresh_led_stream(state)
+  end
+
+  defp refresh_led_stream(state) do
+    state
+    |> push_value("led_stream_receiver", read_led_stream(state.sources))
+    |> watch_led_stream()
+  end
+
+  # While the switch can't be read (missing state), it is read again on a
+  # backoff until it can: the Store notices only writes, so nothing else
+  # would announce it coming up (at boot it starts after this provider).
+  defp watch_led_stream(%{supported?: false} = state), do: state
+
+  defp watch_led_stream(state) do
+    case {Map.get(state.last, "led_stream_receiver"), state.led_retry} do
+      {nil, nil} -> arm_led_retry(state, @led_retry_ms)
+      {nil, _armed} -> state
+      {_value, _retry} -> %{state | led_retry: nil}
+    end
+  end
+
+  defp arm_led_retry(state, delay) do
+    token = make_ref()
+    Process.send_after(self(), {:led_stream_retry, token}, delay)
+    %{state | led_retry: {token, delay}}
+  end
+
+  # `nil` (missing state) while the Store can't be read: never the default.
+  defp read_led_stream(sources) do
+    case safe(sources.led_stream_settings, {:error, :unavailable}) do
+      {:ok, %{enabled?: enabled?}} when is_boolean(enabled?) -> enabled?
+      _unreadable -> nil
     end
   end
 
@@ -787,6 +899,17 @@ defmodule UniversalProxy.ESPHome.EntityProvider do
     }
   end
 
+  defp advertisement(%{type: :switch} = s) do
+    %Proto.ListEntitiesSwitchResponse{
+      object_id: s.object_id,
+      key: key_for(s.object_id),
+      name: s.name,
+      icon: Map.get(s, :icon, ""),
+      entity_category: Map.get(s, :category, :ENTITY_CATEGORY_CONFIG),
+      disabled_by_default: Map.get(s, :disabled_by_default, false)
+    }
+  end
+
   defp advertisement(%{type: :update} = s) do
     %Proto.ListEntitiesUpdateResponse{
       object_id: s.object_id,
@@ -862,6 +985,14 @@ defmodule UniversalProxy.ESPHome.EntityProvider do
     }
   end
 
+  defp state_response_for(%{type: :switch} = s, value) do
+    %Proto.SwitchStateResponse{
+      key: key_for(s.object_id),
+      state: value == true,
+      missing_state: is_nil(value)
+    }
+  end
+
   defp state_response_for(_other, _value), do: nil
 
   # ── Pure: read all sources into a value map ─────────────────────────
@@ -917,7 +1048,8 @@ defmodule UniversalProxy.ESPHome.EntityProvider do
         "ble_devices_15m" => Map.get(stats, :devices_15min),
         "ble_ads_per_sec" => Map.get(stats, :ads_per_s),
         "gatt_connections" => get_in(stats, [:connections, :used]),
-        "bluetooth_powered" => any_powered?(adapters)
+        "bluetooth_powered" => any_powered?(adapters),
+        "led_stream_receiver" => read_led_stream(sources)
       })
     else
       base
@@ -1090,12 +1222,14 @@ defmodule UniversalProxy.ESPHome.EntityProvider do
   # The event topics this provider follows, split into those MeshSync holds
   # for it (`by_mesh?`: it runs the mesh, on the same PubSub) and those
   # subscribed directly, as `{pubsub, topic}`.
-  defp event_topics(_by_mesh?, false = _subscribe?, _display?, _pubsub), do: {[], []}
+  defp event_topics(_by_mesh?, false = _subscribe?, _supported?, _display?, _pubsub),
+    do: {[], []}
 
-  defp event_topics(by_mesh?, true, display?, pubsub) do
+  defp event_topics(by_mesh?, true, supported?, display?, pubsub) do
     wanted =
       [{FirmwareUpdate.pubsub(), FirmwareUpdate.topic()}] ++
-        if display?, do: [{pubsub, Display.topic()}], else: []
+        if(display?, do: [{pubsub, Display.topic()}], else: []) ++
+        if supported?, do: [{pubsub, LedStreamStore.topic()}], else: []
 
     {held, direct} = Enum.split_with(wanted, fn {on, _topic} -> by_mesh? and on == pubsub end)
     {Enum.map(held, &elem(&1, 1)), direct}
@@ -1147,7 +1281,9 @@ defmodule UniversalProxy.ESPHome.EntityProvider do
       mesh_light_states: &Commander.light_states/0,
       mesh_time_synced: &MeshSync.time_synced?/0,
       display_mode: &Display.mode/0,
-      display_set_mode: &Display.set_mode/1
+      display_set_mode: &Display.set_mode/1,
+      led_stream_settings: &LedStreamStore.fetch_settings/0,
+      led_stream_set_enabled: &LedStreamStore.put_settings(%{enabled?: &1})
     }
 
     Map.merge(defaults, Map.new(Keyword.get(opts, :sources, [])))

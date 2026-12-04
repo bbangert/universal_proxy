@@ -216,6 +216,16 @@ defmodule UniversalProxy.TuyaMesh.Commander do
       state kept here (else the one it answered) and sent in full to
       each bulb. Every command for a bulb the stream touched (a group's
       included, member by member) goes out as a bulb job.
+    * **Effects.** A light reports the effect "Streaming" while the Hub
+      streams it (a group: any member) and "None" otherwise, pushed when
+      that changes (a bulb the Hub answered a release for stops at
+      once). Choosing an effect and nothing else (`Commands.effect_only/1`)
+      is no command: "Streaming" changes nothing, and "None" is a
+      command that sets nothing for the light's bulbs the Hub still holds
+      (`LedOverride.not_let_go?/2`; HA's turn-on with it is dropped), so
+      they go back to their pre-stream state; its other bulbs get
+      nothing. An effect choice that changes nothing pushes the light's
+      state again. A choice with a real change is that change.
     * **Owed until accepted.** A full state stays owed until every frame
       of it was accepted after the Hub stopped streaming the bulb (it
       answered, reported the bulb no longer held, or died): a failed one
@@ -444,8 +454,7 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   # must not touch views, members or other jobs.
   def handle_cast({:command, %{target: target, device_id: device_id} = command}, state) do
     if valid?(read_ids(state), target, device_id) do
-      state = state |> signal_activity(true) |> led_command(command)
-      {:noreply, reschedule(state)}
+      {:noreply, state |> route(command) |> reschedule()}
     else
       Logger.debug(
         "TuyaMesh.Commander: #{describe(target)} command for a stale sub-device; dropped"
@@ -548,8 +557,11 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   def handle_info({:flush, token}, %{flush: {token, _tref}} = state),
     do: {:noreply, %{state | flush: nil} |> flush()}
 
-  def handle_info({{:led_release, id}, {:ok, states}}, state) when is_map(states),
-    do: {:noreply, state |> led({:released, id, states}) |> reschedule()}
+  def handle_info({{:led_release, id}, {:ok, states}}, state) when is_map(states) do
+    before = state.led
+    state = led(state, {:released, id, states})
+    {:noreply, state |> mark_streaming(before) |> arm_flush() |> reschedule()}
+  end
 
   def handle_info({:led_tick, token}, %{led_timer: {token, _tref, _at}} = state),
     do: {:noreply, %{state | led_timer: nil} |> led(:tick) |> reschedule()}
@@ -1577,10 +1589,16 @@ defmodule UniversalProxy.TuyaMesh.Commander do
     end
   end
 
+  # The effects advertised (`Entities`): "Streaming" only while a stream
+  # streams the light (a member, for a group), from the Hub's reports
+  # alone; a bulb's own music-mode reports never set it.
   defp streaming_effect(%Proto.LightStateResponse{} = response, true),
     do: %{response | effect: "Streaming"}
 
-  defp streaming_effect(response, _streaming?), do: response
+  defp streaming_effect(%Proto.LightStateResponse{} = response, false),
+    do: %{response | effect: "None"}
+
+  defp streaming_effect(nil, _streaming?), do: nil
 
   # Off says nothing about the mode, colour or brightness: an all-off group
   # keeps the ones it had, so a later "on" without a mode keeps them too.
@@ -1659,10 +1677,60 @@ defmodule UniversalProxy.TuyaMesh.Commander do
     state
   end
 
+  defp route(state, command) do
+    case effect_command(state, command) do
+      {:ok, command} ->
+        state |> signal_activity(true) |> led_command(command)
+
+      {:let_go, macs, command} ->
+        state |> signal_activity(true) |> led_command(command, macs)
+
+      :ignore ->
+        Logger.debug("TuyaMesh.Commander: #{describe(command.target)} effect changes nothing")
+        repush(state, command.target)
+    end
+  end
+
+  # A choice of effect alone: "Streaming" belongs to the stream (choosing
+  # it starts nothing), and "None" lets go the bulbs of the light the
+  # stream still holds, each back to its pre-stream state, as a command
+  # that sets nothing (the turn-on HA sends with it would switch on a bulb
+  # the stream found off). Its other bulbs, and a light with none held
+  # (one let go and still being restored included), get nothing.
+  defp effect_command(state, %{target: target, request: request} = command) do
+    case Commands.effect_only(request) do
+      nil ->
+        {:ok, command}
+
+      "None" ->
+        case Enum.filter(target_macs(state, target), &LedOverride.not_let_go?(state.led, &1)) do
+          [] ->
+            :ignore
+
+          macs ->
+            bare = %Proto.LightCommandRequest{key: request.key, device_id: request.device_id}
+            {:let_go, macs, %{command | request: bare}}
+        end
+
+      _effect ->
+        :ignore
+    end
+  end
+
+  # HA isn't optimistic, but one that missed a push would keep showing
+  # the effect it asked for: the light's state goes out again, once.
+  defp repush(state, target),
+    do: %{state | pushed: Map.delete(state.pushed, target)} |> mark_dirty([target]) |> arm_flush()
+
   # A command for a bulb (or group member) the stream touched goes
   # through `LedOverride`; any other is admitted as usual (`:pass`).
-  defp led_command(state, %{target: target, request: request, settings: settings} = command) do
-    macs = target_macs(state, target)
+  # `macs`: the bulbs it is for, when not all of the target's.
+  defp led_command(
+         state,
+         %{target: target, request: request, settings: settings} = command,
+         macs \\ nil
+       ) do
+    macs = macs || target_macs(state, target)
 
     views =
       if LedOverride.involved?(state.led, macs),

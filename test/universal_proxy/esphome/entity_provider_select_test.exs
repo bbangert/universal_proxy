@@ -30,6 +30,8 @@ defmodule UniversalProxy.ESPHome.EntityProviderSelectTest do
         fw_check: fn -> :ok end,
         fw_install: fn -> :ok end,
         fw_alive: fn -> true end,
+        led_stream_settings: fn -> {:ok, %{enabled?: false}} end,
+        led_stream_set_enabled: fn _on? -> :ok end,
         display_mode: fn -> :now_playing end,
         display_set_mode: fn _option -> :ok end
       },

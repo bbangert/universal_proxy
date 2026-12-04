@@ -484,7 +484,10 @@ Known limits:
 - A light's state in Home Assistant is optimistic: what was last sent to it and
   accepted, or what the bulb last reported, so a light stays unknown in Home
   Assistant until it has a state.
-- Effects, transitions and flashing are ignored.
+- Transitions and flashing are ignored. The only effects are **None** and
+  **Streaming**: a light shows **Streaming** while an LED stream drives it, and
+  choosing **None** takes it back from the stream to its state from before the
+  stream. Choosing **Streaming** does nothing (only a stream can start one).
 - Using the Tuya or Smart Life app after uploading can move the bulbs' sequence
   counter past the device's, and they then ignore its commands. If control stops
   working, export a fresh dump after your last app use and upload it. If the
@@ -578,7 +581,7 @@ lib/
       zwave_proxy/         # Z-Wave proxy
       zigbee_proxy/        # ZBT-2 Zigbee (ASH) support
       infrared/            # IR proxy
-      entity_provider/     # Home Assistant entities (sensors, buttons, update, select)
+      entity_provider/     # Home Assistant entities (sensors, buttons, update, select, switch)
   universal_proxy_web/
     live/                  # Phoenix LiveView pages: Overview, Traffic, Audio (+ MilkDrop
                            #   preset browser), Bluetooth, Discovery, Security, System

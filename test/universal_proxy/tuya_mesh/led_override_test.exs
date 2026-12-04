@@ -53,6 +53,22 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
     do: ev(t, {:job, mac, attempt, :failed}, now)
 
   describe "basics" do
+    test "not let go: held or being asked, until the owner answers; streaming until then" do
+      {t, _} = overlay(new(), [@a], [@a], %{@a => @white})
+      assert LedOverride.not_let_go?(t, @a)
+      refute LedOverride.not_let_go?(t, @b)
+
+      {t, [{:release, id, [@a]}]} = cmd(t, [@a], bri(1.0))
+      assert LedOverride.not_let_go?(t, @a)
+      assert LedOverride.streaming?(t, @a)
+
+      # Answered: let go (still owed its state), and no longer streamed.
+      {t, _fx} = ev(t, {:released, id, %{@a => @white}})
+      refute LedOverride.not_let_go?(t, @a)
+      assert LedOverride.obligation?(t, @a)
+      refute LedOverride.streaming?(t, @a)
+    end
+
     test "a command for a bulb nobody streamed passes through" do
       {t, fx} = cmd(new(), [@a], bri(0.5))
       assert fx == [:pass]

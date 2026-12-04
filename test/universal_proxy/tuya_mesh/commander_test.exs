@@ -247,7 +247,8 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
     flushed(pid)
   end
 
-  # Waits until nothing is waiting to be pushed.
+  # Pushes what is waiting now: fires the armed debounce timer (its own
+  # message comes later with a stale token and is ignored).
   defp flushed(pid, deadline \\ System.monotonic_time(:millisecond) + 10_000) do
     state = :sys.get_state(pid)
 
@@ -258,9 +259,13 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
       System.monotonic_time(:millisecond) > deadline ->
         flunk("pushes still pending")
 
-      true ->
-        Process.sleep(5)
+      match?({_token, _tref}, state.flush) ->
+        {token, _tref} = state.flush
+        send(pid, {:flush, token})
         flushed(pid, deadline)
+
+      true ->
+        flunk("lights dirty with no flush armed")
     end
   end
 
@@ -600,13 +605,14 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
 
     test "no push for unknown on/off, a stale sub-device, or an unchanged state" do
       {pid, _agent} = start(push_debounce_ms: 10)
+      at = now()
 
-      report(pid, [{@a, %{3 => 500}, now()}, {"FFFFFFFFFFFF", @on_white, now()}])
+      report(pid, [{@a, %{3 => 500}, at}, {"FFFFFFFFFFFF", @on_white, at}])
       assert pushes() == []
 
-      report(pid, [{@a, @on_white, now()}])
+      report(pid, [{@a, @on_white, at + 1}])
       assert [_] = of(pushes(), 5)
-      report(pid, [{@a, @on_white, now() + 5}])
+      report(pid, [{@a, @on_white, at + 5}])
       assert pushes() == []
     end
 
@@ -2522,7 +2528,204 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
 
       hold(pid, [], [])
       flushed(pid)
-      assert %LightStateResponse{effect: ""} = last_push(pushes(), 5)
+      assert %LightStateResponse{effect: "None"} = last_push(pushes(), 5)
+    end
+
+    defp effect(name, extra \\ %{}),
+      do: Map.merge(%Req{has_state: true, state: true, has_effect: true, effect: name}, extra)
+
+    test "a light not streamed reports None, even while its bulb reports music mode" do
+      {pid, _agent} = start(push_debounce_ms: 1)
+
+      # Music mode (DP2 3) as a bulb reports it, with no stream holding it.
+      report(pid, [{@a, %{1 => true, 2 => 3}, now()}])
+      assert %LightStateResponse{effect: "None"} = last_push(pushes(), 5)
+
+      # Held (in a snapshot) but not streamed: screened reports, still None.
+      hold(pid, [@a])
+      report(pid, [{@a, %{1 => true, 2 => 3, 3 => 10}, now() + 1}])
+      state = :sys.get_state(pid)
+      assert Enum.all?(pushes(), &(&1.effect == "None"))
+      assert %LightStateResponse{effect: "None"} = state.pushed[{:bulb, @a}]
+      refute LedOverride.streaming?(state.led, @a)
+    end
+
+    test "None on a streamed bulb lets it go: its pre-stream state, Streaming dropped at once" do
+      {pid, _agent} = start(release: releasing(%{}), push_debounce_ms: 1)
+      Commander.command(cmd({:bulb, @a}, %Req{has_state: true, state: false}), pid)
+      idle(pid)
+      flushed(pid)
+      sets()
+      {:ok, _} = Commander.led_snapshot([@a], pid)
+      hold(pid, [@a], [@a])
+      flushed(pid)
+      assert %LightStateResponse{effect: "Streaming"} = last_push(pushes(), 5)
+
+      Commander.command(cmd({:bulb, @a}, effect("None")), pid)
+      assert_receive {:release, [@a], _reply_to}, 2_000
+      idle(pid)
+      state = flushed(pid)
+
+      # Released before the Hub's next report: no longer Streaming.
+      refute LedOverride.streaming?(state.led, @a)
+      assert %LightStateResponse{effect: "None", state: false} = last_push(pushes(), 5)
+      # Its pre-stream state in full, still off: HA's turn-on is dropped.
+      sent = sets()
+      assert sent != []
+      assert Enum.all?(sent, fn {mac, batch} -> mac == @a and batch[:on] != true end)
+    end
+
+    test "None on a group frees only its streamed members; the others get nothing" do
+      {pid, _agent} = start(release: releasing(%{}))
+      # A has a view a frame could carry; B was off before the stream.
+      Commander.command(cmd({:bulb, @a}, warm_full_on()), pid)
+      Commander.command(cmd({:bulb, @b}, %Req{has_state: true, state: false}), pid)
+      idle(pid)
+      sets()
+      {:ok, _} = Commander.led_snapshot([@b], pid)
+      hold(pid, [@b], [@b])
+
+      Commander.command(cmd({:group, 1}, effect("None")), pid)
+      assert_receive {:release, [@b], _reply_to}, 2_000
+      state = idle(pid)
+
+      sent = sets()
+      assert sent != []
+      assert Enum.all?(sent, fn {mac, batch} -> mac == @b and batch[:on] != true end)
+      refute Map.has_key?(state.led.taken, @c)
+      refute_received {:lights, {:group_set, _, _, _}}
+    end
+
+    test "a repeated None while the let-go bulb is restored changes nothing" do
+      {pid, agent} = start(release: releasing(%{}))
+      Commander.command(cmd({:bulb, @a}, %Req{has_state: true, state: false}), pid)
+      idle(pid)
+      sets()
+      {:ok, _} = Commander.led_snapshot([@a], pid)
+      hold(pid, [@a], [@a])
+
+      # Lights refuses for capacity: the restore stays in flight.
+      Agent.update(agent, &Map.put(&1, :refuse_until, now() + 60_000))
+      Commander.command(cmd({:bulb, @a}, effect("None")), pid)
+      assert_receive {:release, [@a], _reply_to}, 2_000
+      assert_receive {:lights, :refused}, 2_000
+      before = :sys.get_state(pid)
+      assert %{led: {@a, attempt}} = before.jobs[{:bulb, @a}]
+
+      Commander.command(cmd({:bulb, @a}, effect("None")), pid)
+      after_none = :sys.get_state(pid)
+      refute_received {:release, _, _}
+      assert after_none.led.bulbs == before.led.bulbs
+      assert %{led: {@a, ^attempt}} = after_none.jobs[{:bulb, @a}]
+
+      Agent.update(agent, &Map.put(&1, :refuse_until, nil))
+      idle(pid)
+      sent = sets()
+      assert sent != []
+      assert Enum.all?(sent, fn {mac, batch} -> mac == @a and batch[:on] != true end)
+    end
+
+    test "the Hub's reports after a None release: shown as they are; HA's None still wins" do
+      test = self()
+      answered = :counters.new(1, [])
+
+      # Answers the first release only.
+      release = fn macs, {pid, tag} ->
+        send(test, {:release, macs, {pid, tag}})
+
+        if :counters.get(answered, 1) == 0 do
+          :counters.add(answered, 1, 1)
+          send(pid, {tag, {:ok, %{}}})
+        end
+
+        :ok
+      end
+
+      {pid, _agent} = start(release: release, push_debounce_ms: 1, release_timeout_ms: 60_000)
+      Commander.command(cmd({:bulb, @a}, warm_full_on()), pid)
+      idle(pid)
+      {:ok, _} = Commander.led_snapshot([@a], pid)
+      hold(pid, [@a], [@a])
+      Commander.command(cmd({:bulb, @a}, effect("None")), pid)
+      assert_receive {:release, [@a], _reply_to}, 2_000
+      idle(pid)
+      flushed(pid)
+      assert %LightStateResponse{effect: "None"} = last_push(pushes(), 5)
+
+      # Its next report, without the bulb: nothing taken back, still None.
+      hold(pid, [], [])
+      state = flushed(pid)
+      refute_received {:release, _, _}
+      assert state.jobs == %{}
+      assert pushes() == []
+
+      # A report streaming it again: shown, and the Hub asked to let it go.
+      hold(pid, [@a], [@a])
+      flushed(pid)
+      assert %LightStateResponse{effect: "Streaming"} = last_push(pushes(), 5)
+      assert_receive {:release, [@a], _reply_to}, 2_000
+    end
+
+    test "an effect choice that changes nothing pushes the light's state again" do
+      {pid, _agent} = start(push_debounce_ms: 1)
+      Commander.command(cmd({:bulb, @a}, warm_full_on()), pid)
+      idle(pid)
+      flushed(pid)
+      pushes()
+      sets()
+
+      for name <- ["Streaming", "None"] do
+        Commander.command(cmd({:bulb, @a}, effect(name)), pid)
+        flushed(pid)
+        assert [%LightStateResponse{effect: "None", state: true}] = of(pushes(), 5)
+      end
+
+      assert sets() == []
+    end
+
+    test "Streaming starts nothing: no release, no frame, nothing taken" do
+      {pid, _agent} = start(release: releasing(%{@a => @state_a}))
+      hold(pid, [@a], [@a])
+      before = :sys.get_state(pid)
+
+      for target <- [{:bulb, @a}, {:bulb, @b}, {:group, 1}] do
+        Commander.command(cmd(target, effect("Streaming")), pid)
+      end
+
+      after_commands = :sys.get_state(pid)
+      refute_received {:release, _, _}
+      assert after_commands.jobs == %{}
+      assert after_commands.led == before.led
+      assert LedOverride.streaming?(after_commands.led, @a)
+      assert sets() == []
+    end
+
+    test "None on a light no stream touched changes nothing (never taken by a command)" do
+      {pid, _agent} = start()
+      Commander.command(cmd({:bulb, @a}, effect("None")), pid)
+      state = :sys.get_state(pid)
+      assert state.jobs == %{}
+      assert LedOverride.idle?(state.led)
+      assert state.led.taken == %{}
+      assert sets() == []
+    end
+
+    test "an effect with a real change is that change" do
+      {pid, _agent} = start(release: releasing(%{@a => @state_a}))
+
+      Commander.command(
+        cmd({:bulb, @b}, effect("Streaming", %{has_state: true, state: false})),
+        pid
+      )
+
+      assert_receive {:lights, {:set, @b, [on: false], _opts}}, 2_000
+
+      hold(pid, [@a], [@a])
+      request = effect("None", %{has_brightness: true, brightness: 1.0})
+      Commander.command(cmd({:bulb, @a}, request), pid)
+      assert_receive {:release, [@a], _reply_to}, 2_000
+      idle(pid)
+      assert {@a, [brightness: 1000]} in sets()
     end
   end
 end

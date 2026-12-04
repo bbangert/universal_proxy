@@ -14,7 +14,8 @@ defmodule UniversalProxy.TuyaMesh.Commands do
   | `brightness` 0..1, white mode | `brightness:` (DP3) 10..1000, never below 10 |
   | RGB mode | `mode: :colour` (DP2 1) |
   | `rgb` + `color_brightness` + `brightness` | `colour: {h, s, v}` (DP11): hue and saturation from the RGB, `v` (1..100) = brightness × colour brightness × the RGB's largest channel |
-  | transition, flash, effect, white channels | ignored |
+  | transition, flash, white channels | ignored |
+  | effect | ignored here (`effect_only/1`: the Commander's "None" / "Streaming") |
 
   The mode is the command's `color_mode` (colour temperature or RGB), else
   implied by a colour temperature or RGB in it. Without either, a
@@ -390,6 +391,25 @@ defmodule UniversalProxy.TuyaMesh.Commands do
       true -> %{}
     end
   end
+
+  @doc """
+  The effect `request` only chooses, else `nil`: a request whose effect
+  comes with nothing else but the `state: true` every Home Assistant
+  turn-on carries (white channels, transition and flash are ignored
+  anyway). A request carrying an effect and a real change is `nil`: the
+  change is what counts.
+  """
+  @spec effect_only(Proto.LightCommandRequest.t()) :: String.t() | nil
+  def effect_only(%Proto.LightCommandRequest{has_effect: true} = request) do
+    changes? =
+      request.has_brightness or request.has_color_mode or request.has_color_brightness or
+        request.has_rgb or request.has_color_temperature or
+        (request.has_state and request.state == false)
+
+    if changes?, do: nil, else: request.effect
+  end
+
+  def effect_only(_request), do: nil
 
   defp on_entries(%{has_state: true, state: true}), do: [on: true]
   defp on_entries(_request), do: []

@@ -58,7 +58,9 @@ defmodule UniversalProxy.ESPHome.EntityProviderMeshTest do
       mesh_status: get.(:status),
       mesh_device_ids: get.(:ids),
       mesh_time_synced: get.(:synced),
-      mesh_light_states: get.(:light_states)
+      mesh_light_states: get.(:light_states),
+      # A readable LED stream Store: no retry timer in these tests.
+      led_stream_settings: fn -> {:ok, %{enabled?: false}} end
     ]
 
     {sources, put}
@@ -137,12 +139,29 @@ defmodule UniversalProxy.ESPHome.EntityProviderMeshTest do
       static = EP.advertisements(EP.specs(), true)
 
       assert Enum.take(ads, length(static)) == static
+      assert Enum.any?(static, &(&1.object_id == "led_stream_receiver"))
+      # Two bulbs (light, connectivity, last seen) and one group light.
       mesh = Enum.drop(ads, length(static))
       assert length(mesh) == 7
       assert Enum.all?(mesh, &(&1.device_id in [1, 2, 3]))
 
       assert %Proto.ListEntitiesLightResponse{device_id: 3, name: "Light"} =
                Enum.find(mesh, &(&1.object_id == "tuya_group_1_light"))
+    end
+
+    test "every mesh light offers the None and Streaming effects" do
+      {sources, _put} = start_inputs()
+      pid = start_provider(sources)
+
+      lights =
+        pid
+        |> GenServer.call(:list_entities)
+        |> Enum.filter(&match?(%Proto.ListEntitiesLightResponse{}, &1))
+
+      assert Enum.map(lights, & &1.object_id) |> Enum.sort() ==
+               ["tuya_dc23530fb34a_light", "tuya_dc23533fcd62_light", "tuya_group_1_light"]
+
+      assert Enum.all?(lights, &(&1.effects == ["None", "Streaming"]))
     end
 
     test "the sub-devices are served for the Espex start" do
@@ -927,7 +946,8 @@ defmodule UniversalProxy.ESPHome.EntityProviderMeshTest do
         Enum.sort([
           Store.topic(),
           UniversalProxy.TuyaMesh.topic(),
-          UniversalProxy.Bluetooth.state_topic()
+          UniversalProxy.Bluetooth.state_topic(),
+          UniversalProxy.LedStream.Store.topic()
         ])
 
     test "a PubSub down at start is retried; the subscription catches up" do

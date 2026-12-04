@@ -351,5 +351,15 @@
       "UniversalProxy.LedStream.Receivers.Manager does not trap exits, so a GenServer shutdown from its supervisor kills it outright and terminate/2 never runs. UniversalProxy.LedStream.Receivers.Manager.note_crash/2 calls :atomics.add_get/3, which the effect model cannot classify — so this cannot say WHAT is skipped, only that terminate/2 does more than log and none of it will happen on the normal stop path. If that call releases a lease, closes a session or flushes a buffer, it is silently not happening in production.",
     reason:
       "False positive: terminate/2 only records a crash (crash?/1 is false for :normal, :shutdown and {:shutdown, _}) in the restart-budget ring the Receivers supervisor owns, to log the crash that spends that budget. On the shutdown path the finding says is skipped there is nothing to record; no lease, session or buffer is involved (the receivers end their own streams in their terminate/2, and they trap exits). Not trapping exits is deliberate: a PubSub registry restart must take the manager down through its subscription link (see the Manager moduledoc)."
+  },
+  %{
+    analysis: "startup",
+    file: "lib/universal_proxy/application.ex",
+    title: "Child starts before its dependency",
+    at_label: "supervision tree defined here",
+    detail:
+      "UniversalProxy.ESPHome.EntityProvider starts before UniversalProxy.LedStream.Store under UniversalProxy.Application, yet depends on it. During startup, UniversalProxy.ESPHome.EntityProvider can run while UniversalProxy.LedStream.Store is not yet alive — calls into it fail until the tree finishes booting.",
+    reason:
+      "Deliberate order: the LedStream subtree must start after ESPHome.Supervisor (its Hub needs the Commander up). The provider only reads and writes the LED stream receiver switch through LedStream.Store's catch :exit API inside its safe/2 wrapper, so a Store not yet alive (or down) reads as missing_state (HA: unavailable) and a write is refused and logged, never a crash; the provider reads it again on a backoff (1 s doubling to 30 s) until the Store answers. Covered by entity_provider_switch_test (Store not up yet at boot, Store down and back)."
   }
 ]

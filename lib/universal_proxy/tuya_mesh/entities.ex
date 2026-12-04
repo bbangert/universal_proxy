@@ -16,6 +16,8 @@ defmodule UniversalProxy.TuyaMesh.Entities do
       seen" text sensor (`device_class: timestamp`, an ISO 8601 string; a
       float timestamp sensor resolves to about 128 s).
     * Every group is a sub-device named after the group with one "Light".
+    * Every light lists the effects "None" and "Streaming" (an LED stream
+      drives it; see `UniversalProxy.TuyaMesh.Commander`).
 
   Sub-device ids are the Store's persisted ids (allocated on every
   inventory write, never 0 and never reused), never derived here. A bulb or
@@ -42,6 +44,8 @@ defmodule UniversalProxy.TuyaMesh.Entities do
   alias UniversalProxy.TuyaMesh.Store
 
   @color_modes [:COLOR_MODE_COLOR_TEMPERATURE, :COLOR_MODE_RGB]
+  # "Streaming" while an LED stream drives the light (`TuyaMesh.Commander`).
+  @effects ["None", "Streaming"]
 
   @type target ::
           {:bulb, String.t(), :light | :connectivity | :last_seen}
@@ -347,6 +351,7 @@ defmodule UniversalProxy.TuyaMesh.Entities do
       supported_color_modes: @color_modes,
       min_mireds: settings.min_mireds * 1.0,
       max_mireds: settings.max_mireds * 1.0,
+      effects: @effects,
       entity_category: :ENTITY_CATEGORY_NONE
     }
   end
