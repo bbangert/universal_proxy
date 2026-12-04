@@ -2461,6 +2461,16 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
       assert_receive {:lights, {:set, @a, [mode: :white, on: false], _}}, 3_000
     end
 
+    test "led_holding? follows the Hub's reports; false with no Commander" do
+      {pid, _agent} = start()
+      refute Commander.led_holding?(pid)
+      hold(pid, [@a], [@a])
+      assert Commander.led_holding?(pid)
+      hold(pid, [])
+      refute Commander.led_holding?(pid)
+      refute Commander.led_holding?(:no_such_commander)
+    end
+
     test "a bulb held again drops its queued automatic restore" do
       {pid, agent} = start(release: releasing(%{}))
       Commander.command(cmd({:bulb, @a}, warm_full_on()), pid)

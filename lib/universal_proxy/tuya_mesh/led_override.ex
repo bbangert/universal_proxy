@@ -250,6 +250,10 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
   @spec streaming?(t(), mac()) :: boolean()
   def streaming?(%__MODULE__{streaming: streaming}, mac), do: MapSet.member?(streaming, mac)
 
+  @doc "Whether the owner holds any bulb (per its latest report)."
+  @spec holding?(t()) :: boolean()
+  def holding?(%__MODULE__{held: held}), do: MapSet.size(held) > 0
+
   @doc "Whether `mac`'s status reports must stay out of its view (music mode, or may be)."
   @spec quiet?(t(), mac(), integer()) :: boolean()
   def quiet?(%__MODULE__{} = t, mac, now) do

@@ -74,7 +74,7 @@ defmodule UniversalProxy.TuyaMesh do
   require Logger
 
   alias UniversalProxy.TuyaBeaconMesh.{Inventory, Lights, Radio}
-  alias UniversalProxy.TuyaMesh.{Mesh, Presence, Resolver, Store}
+  alias UniversalProxy.TuyaMesh.{Commander, Mesh, Presence, Resolver, Store}
 
   # Every registered process of the mesh subtree.
   @mesh_processes [
@@ -92,6 +92,7 @@ defmodule UniversalProxy.TuyaMesh do
           | {:stale_preview, Store.preview()}
           | {:seq_not_ahead, %{local: non_neg_integer(), dump: non_neg_integer()}}
           | :adopt_needs_revision
+          | :led_stream_active
           | :unavailable
           | :timeout
           | term()
@@ -106,6 +107,7 @@ defmodule UniversalProxy.TuyaMesh do
   `expected_revision:` (a preview's `revision`) to write only over the
   inventory that preview was computed against; `adopt_dump_seq: true` to
   take a dump's counter that is ahead beyond the bound. See the moduledoc.
+  `{:error, :led_stream_active}` while an LED stream holds bulbs.
   """
   @spec upload(binary() | map(), keyword()) ::
           {:ok, :same_mesh | :new_mesh} | {:error, upload_error()}
@@ -113,6 +115,7 @@ defmodule UniversalProxy.TuyaMesh do
     store = Keyword.get(opts, :store, Store)
 
     with :ok <- adoption_confirmed(opts),
+         :ok <- no_led_stream(opts),
          {:ok, inv} <- decode(json),
          {:ok, preview} <- Store.preview(inv, store),
          :ok <- current(preview, opts),
@@ -189,10 +192,14 @@ defmodule UniversalProxy.TuyaMesh do
   def create_group(name, members, opts \\ []),
     do: Lights.create_group(name, members, lights(opts))
 
-  @doc "Adds a bulb to a group (name or local id); re-sends the join for a member."
+  @doc """
+  Adds a bulb to a group (name or local id); re-sends the join for a
+  member. `{:error, :led_stream_active}` while an LED stream holds bulbs.
+  """
   @spec add_member(String.t() | byte(), String.t(), keyword()) :: :ok | {:error, term()}
-  def add_member(group, mac_or_label, opts \\ []),
-    do: Lights.add_member(group, mac_or_label, lights(opts))
+  def add_member(group, mac_or_label, opts \\ []) do
+    with :ok <- no_led_stream(opts), do: Lights.add_member(group, mac_or_label, lights(opts))
+  end
 
   @doc "Removes a bulb from a group; re-sends a tracked removal."
   @spec remove_member(String.t() | byte(), String.t(), keyword()) :: :ok | {:error, term()}
@@ -207,9 +214,14 @@ defmodule UniversalProxy.TuyaMesh do
   def delete_group(group, opts \\ []),
     do: Lights.delete_group(group, lights(opts) ++ Keyword.take(opts, [:dismiss]))
 
-  @doc "Renames a group (nothing is sent to the bulbs)."
+  @doc """
+  Renames a group (nothing is sent to the bulbs). `{:error,
+  :led_stream_active}` while an LED stream holds bulbs.
+  """
   @spec rename_group(String.t() | byte(), String.t(), keyword()) :: :ok | {:error, term()}
-  def rename_group(group, name, opts \\ []), do: Lights.rename_group(group, name, lights(opts))
+  def rename_group(group, name, opts \\ []) do
+    with :ok <- no_led_stream(opts), do: Lights.rename_group(group, name, lights(opts))
+  end
 
   @doc """
   HA sub-device ids by `{:bulb, mac}` and `{:group, local_id}`
@@ -249,6 +261,17 @@ defmodule UniversalProxy.TuyaMesh do
   # (`{:error, :not_running}`, or `{:error, :timeout}` for a change that may
   # have happened).
   defp lights(opts), do: [server: Keyword.get(opts, :lights, Lights)]
+
+  # An LED stream streams to the bulbs its snapshot took, by dest (a
+  # group's members, a name, a label, every bulb): an edit that could
+  # make a dest reach another bulb (a member added, a group renamed, a
+  # new inventory) would stream to a bulb nothing restores. Those wait
+  # for the stream to end; edits that only narrow a dest don't.
+  defp no_led_stream(opts) do
+    if Commander.led_holding?(Keyword.get(opts, :commander, Commander)),
+      do: {:error, :led_stream_active},
+      else: :ok
+  end
 
   defp decode(input) do
     case Inventory.decode(input) do

@@ -272,6 +272,40 @@ defmodule UniversalProxy.TuyaMeshTest do
     end
   end
 
+  # Stands in for the Commander: whether an LED stream holds bulbs.
+  defmodule Holding do
+    use GenServer
+    def start_link(holding?), do: GenServer.start_link(__MODULE__, holding?)
+    @impl true
+    def init(holding?), do: {:ok, holding?}
+    @impl true
+    def handle_call(:led_holding?, _from, holding?), do: {:reply, holding?, holding?}
+  end
+
+  describe "edits while an LED stream holds bulbs" do
+    test "those that could widen what a streamed dest reaches are refused", ctx do
+      opts = Keyword.put(ctx.opts, :lights, :"tuya_facade_lights_#{ctx.n}")
+      holding = start_supervised!({Holding, true}, id: :holding)
+      held = Keyword.put(opts, :commander, holding)
+
+      assert {:error, :led_stream_active} = TuyaMesh.add_member(1, "path light 2", held)
+      assert {:error, :led_stream_active} = TuyaMesh.rename_group(1, "garden", held)
+      assert {:error, :led_stream_active} = TuyaMesh.upload(json(), held)
+      assert {:error, :no_inventory} = Store.load(ctx.store)
+
+      # Narrowing ones go through (to Lights, not running here).
+      assert {:error, :not_running} = TuyaMesh.remove_member(1, "path light 2", held)
+      assert {:error, :not_running} = TuyaMesh.delete_group(1, held)
+
+      # Nothing held, or no Commander: as usual.
+      free = Keyword.put(opts, :commander, start_supervised!({Holding, false}, id: :free))
+      assert {:error, :not_running} = TuyaMesh.add_member(1, "path light 2", free)
+      gone = Keyword.put(opts, :commander, :"tuya_facade_commander_#{ctx.n}")
+      assert {:error, :not_running} = TuyaMesh.rename_group(1, "garden", gone)
+      assert {:ok, :new_mesh} = TuyaMesh.upload(json(), gone)
+    end
+  end
+
   describe "group operations without a running mesh" do
     test "every one is {:error, :not_running}, never an exit", ctx do
       opts = Keyword.put(ctx.opts, :lights, :"tuya_facade_lights_#{ctx.n}")

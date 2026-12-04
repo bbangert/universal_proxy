@@ -300,6 +300,17 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   @type release :: ([String.t()], reply_to() -> any())
 
   @doc """
+  Whether an LED stream holds any bulb (streaming or restoring them);
+  `false` when the Commander isn't running (CLAUDE.md `catch :exit`).
+  """
+  @spec led_holding?(GenServer.server()) :: boolean()
+  def led_holding?(server \\ __MODULE__) do
+    GenServer.call(server, :led_holding?)
+  catch
+    :exit, _ -> false
+  end
+
+  @doc """
   The kept DP state (`Commands.snapshot_dps/1`) of each of `macs`, for
   an LED stream snapshot: the view here, else the state kept in the
   Store, else `nil` (the caller may know better). Never calls out.
@@ -476,6 +487,9 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   def handle_cast(_msg, state), do: {:noreply, state}
 
   @impl GenServer
+  def handle_call(:led_holding?, _from, state),
+    do: {:reply, LedOverride.holding?(state.led), state}
+
   def handle_call({:led_snapshot, macs}, _from, state) do
     {led, owed} = LedOverride.snapshot(state.led, macs)
     state = %{state | led: led}
