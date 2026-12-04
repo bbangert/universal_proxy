@@ -33,7 +33,9 @@ defmodule UniversalProxy.LedStream.Advertiser do
   doubling to `:max_retry_ms` 60 s). A first check that finds the face
   down withdraws once anyway, for the same predecessor. While registered
   the MdnsLite table owner is monitored: if it restarts, the dynamic
-  service is gone, so it is registered again (and retried if the table
+  service is gone, so it is registered again. It is watched from before
+  the add: one gone or replaced by the time the add returns may have
+  taken the service with it, so the registration is retried (as when the table
   is gone right after the add). Withdrawing says goodbye (TTL 0) BEFORE
   removing, since removing strips the service the goodbye is built from.
   `terminate/2` withdraws within `:withdraw_timeout_ms` (5 s) at most, so
@@ -132,7 +134,9 @@ defmodule UniversalProxy.LedStream.Advertiser do
       registered?: false,
       failures: 0,
       retry: nil,
-      table_ref: nil
+      table_ref: nil,
+      # The owner `table_ref` watches.
+      table_pid: nil
     }
 
     {:ok, state, {:continue, :start}}
@@ -168,7 +172,7 @@ defmodule UniversalProxy.LedStream.Advertiser do
 
   def handle_info({:DOWN, ref, :process, dead, reason}, %{table_ref: ref} = state) do
     Logger.debug("LedStream: mDNS table owner went down (#{inspect(reason)}); re-registering")
-    state = %{state | table_ref: nil, registered?: false, failures: 0}
+    state = %{state | table_ref: nil, table_pid: nil, registered?: false, failures: 0}
 
     # Only against a live replacement: the lookup may still name the dead
     # owner (or nothing), and registering then would spin.
@@ -246,8 +250,10 @@ defmodule UniversalProxy.LedStream.Advertiser do
 
   # -- mDNS --
 
+  # The table owner is watched from before the add, so one replaced
+  # meanwhile isn't mistaken for the one holding the service.
   defp register(%{wanted?: true} = state) do
-    state = state |> demonitor_table() |> Map.put(:retry, nil)
+    state = state |> demonitor_table() |> Map.put(:retry, nil) |> monitor_table()
     mdns = state.mdns
     _ = SafeMdns.call(mdns, & &1.remove_mdns_service(@service_id))
 
@@ -255,9 +261,9 @@ defmodule UniversalProxy.LedStream.Advertiser do
          :ok <- SafeMdns.call(mdns, & &1.add_mdns_service(service)) do
       # Announce so passive peers see it now rather than at their next poll.
       _ = SafeMdns.call(mdns, & &1.announce_all())
-      monitor_table(%{state | registered?: true, failures: 0})
+      registered(state)
     else
-      other -> backoff(state, other)
+      other -> backoff(demonitor_table(state), other)
     end
   end
 
@@ -303,12 +309,29 @@ defmodule UniversalProxy.LedStream.Advertiser do
     :exit, reason -> {:error, {:config_unavailable, reason}}
   end
 
-  # No table right after a successful add: it went down in between,
-  # taking the service, so register again later.
   defp monitor_table(state) do
     case safe_table_pid(state.table_fun) do
-      pid when is_pid(pid) -> %{state | table_ref: Process.monitor(pid)}
-      _ -> backoff(state, :no_table)
+      pid when is_pid(pid) -> %{state | table_ref: Process.monitor(pid), table_pid: pid}
+      _ -> state
+    end
+  end
+
+  # Registered only if the owner watched since before the add is still
+  # the live one. No table, or one replaced (or gone) since: the service
+  # may be lost with the old owner, so register again later.
+  defp registered(state) do
+    owner = state.table_pid
+    now = safe_table_pid(state.table_fun)
+
+    cond do
+      state.table_ref == nil or now == nil ->
+        backoff(demonitor_table(state), :no_table)
+
+      now != owner or not Process.alive?(owner) ->
+        backoff(demonitor_table(state), :table_replaced)
+
+      true ->
+        %{state | registered?: true, failures: 0}
     end
   end
 
@@ -316,7 +339,7 @@ defmodule UniversalProxy.LedStream.Advertiser do
 
   defp demonitor_table(state) do
     Process.demonitor(state.table_ref, [:flush])
-    %{state | table_ref: nil}
+    %{state | table_ref: nil, table_pid: nil}
   end
 
   defp safe_table_pid(fun) do

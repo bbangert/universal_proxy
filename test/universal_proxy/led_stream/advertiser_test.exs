@@ -8,10 +8,14 @@ defmodule UniversalProxy.LedStream.AdvertiserTest do
   alias UniversalProxy.LedStream.{Advertiser, ReceiversStub, Store}
 
   # Reports every call to the test (`:test_pid`); the add answers
-  # `:add_result` (default `:ok`); with `:block_goodbye` set the goodbye
-  # never returns (a wedged MdnsLite).
+  # `:add_result` (default `:ok`), running `:on_add` (a fun) first; with
+  # `:block_goodbye` set the goodbye never returns (a wedged MdnsLite).
   defmodule FakeMdns do
-    def add_mdns_service(service), do: record(:add, service, env(:add_result, :ok))
+    def add_mdns_service(service) do
+      if on_add = env(:on_add, nil), do: on_add.()
+      record(:add, service, env(:add_result, :ok))
+    end
+
     def remove_mdns_service(id), do: record(:remove, id, :ok)
     def announce_all, do: record(:announce_all, nil, :ok)
 
@@ -72,7 +76,7 @@ defmodule UniversalProxy.LedStream.AdvertiserTest do
     Application.put_env(:led_adv_fake_mdns, :test_pid, self())
 
     on_exit(fn ->
-      for key <- [:test_pid, :add_result, :block_goodbye],
+      for key <- [:test_pid, :add_result, :block_goodbye, :on_add],
           do: Application.delete_env(:led_adv_fake_mdns, key)
     end)
 
@@ -427,6 +431,53 @@ defmodule UniversalProxy.LedStream.AdvertiserTest do
       assert calls(3) == @register
       sync(adv)
       refute_received {:timer, {:retry, _}, _}
+    end
+
+    # The owner replaced between the add and the lookup: the replacement
+    # holds no registration, so it must not be the one watched.
+    test "replaced during the add: retried against the replacement", ctx do
+      {agent, table_fun} = table_agent(ctx.table)
+      table2 = spawn_table()
+      old = ctx.table
+
+      Application.put_env(:led_adv_fake_mdns, :on_add, fn ->
+        Application.delete_env(:led_adv_fake_mdns, :on_add)
+        Agent.update(agent, fn _ -> table2 end)
+        Process.exit(old, :kill)
+      end)
+
+      put(ctx, @on)
+      adv = start_advertiser!(ctx, table_fun: table_fun)
+      assert calls(3) == @register
+      assert_receive {:timer, {:retry, _} = retry, 5_000}, 1_000
+
+      send(adv, retry)
+      assert calls(3) == @register
+      sync(adv)
+      refute_received {:timer, {:retry, _}, _}
+
+      # Now watching the replacement: its restart re-registers.
+      table3 = spawn_table()
+      Agent.update(agent, fn _ -> table3 end)
+      Process.exit(table2, :kill)
+      assert calls(3) == @register
+    end
+
+    test "replaced during the add, the old owner still alive: retried too", ctx do
+      {agent, table_fun} = table_agent(ctx.table)
+      table2 = spawn_table()
+
+      Application.put_env(:led_adv_fake_mdns, :on_add, fn ->
+        Application.delete_env(:led_adv_fake_mdns, :on_add)
+        Agent.update(agent, fn _ -> table2 end)
+      end)
+
+      put(ctx, @on)
+      adv = start_advertiser!(ctx, table_fun: table_fun)
+      assert calls(3) == @register
+      assert_receive {:timer, {:retry, _} = retry, 5_000}, 1_000
+      send(adv, retry)
+      assert calls(3) == @register
     end
 
     test "a raising table_fun is no table", ctx do
