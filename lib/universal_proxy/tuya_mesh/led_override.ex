@@ -250,9 +250,15 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
   @spec streaming?(t(), mac()) :: boolean()
   def streaming?(%__MODULE__{streaming: streaming}, mac), do: MapSet.member?(streaming, mac)
 
-  @doc "Whether the owner holds any bulb (per its latest report)."
-  @spec holding?(t()) :: boolean()
-  def holding?(%__MODULE__{held: held}), do: MapSet.size(held) > 0
+  @doc """
+  Whether the owner holds any bulb (per its latest report): it streams
+  one, or holds one `gone?` doesn't say left the mesh. A held bulb that
+  left (the mesh cleared under a stream that ended) can only be restored
+  once it is back, so it holds nothing up meanwhile.
+  """
+  @spec holding?(t(), (mac() -> boolean())) :: boolean()
+  def holding?(%__MODULE__{held: held, streaming: streaming}, gone? \\ fn _mac -> false end),
+    do: MapSet.size(streaming) > 0 or Enum.any?(held, &(not gone?.(&1)))
 
   @doc "Whether `mac`'s status reports must stay out of its view (music mode, or may be)."
   @spec quiet?(t(), mac(), integer()) :: boolean()

@@ -300,8 +300,11 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   @type release :: ([String.t()], reply_to() -> any())
 
   @doc """
-  Whether an LED stream holds any bulb (from its snapshot to its restore);
-  `false` when the Commander isn't running (CLAUDE.md `catch :exit`).
+  Whether an LED stream holds any bulb (from its snapshot to its restore):
+  it streams one, or holds one still in the inventory (a mesh cleared
+  under a stream that ended can't hold up the next upload while the
+  restore waits for it); `false` when the Commander isn't running
+  (CLAUDE.md `catch :exit`).
   """
   @spec led_holding?(GenServer.server()) :: boolean()
   def led_holding?(server \\ __MODULE__) do
@@ -487,8 +490,10 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   def handle_cast(_msg, state), do: {:noreply, state}
 
   @impl GenServer
-  def handle_call(:led_holding?, _from, state),
-    do: {:reply, LedOverride.holding?(state.led), state}
+  def handle_call(:led_holding?, _from, state) do
+    present = in_mesh(state)
+    {:reply, LedOverride.holding?(state.led, &(present.(&1) == :gone)), state}
+  end
 
   def handle_call({:led_snapshot, macs}, _from, state) do
     {led, owed} = LedOverride.snapshot(state.led, macs)

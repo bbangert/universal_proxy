@@ -498,4 +498,78 @@ defmodule UniversalProxy.LedStream.HubCommanderTest do
     assert shown(sent, @b) == restored(@state_b)
     assert shown(sent, @c) == restored(@state_c)
   end
+
+  # Clearing the mesh takes every bulb out of the inventory and the mesh
+  # down: whatever phase the stream was in, once its sender stops the
+  # guard on mesh edits lets go, so a new mesh can be uploaded.
+  for phase <- [:streaming, :restoring, :entering] do
+    test "a mesh cleared while #{phase}: once the sender stops, an upload is accepted", ctx do
+      hub = start_hub(ctx)
+      enter_phase(ctx, hub, unquote(phase))
+      assert Commander.led_holding?(ctx.commander)
+
+      clear_mesh(ctx)
+      if unquote(phase) == :entering, do: :ok = :sys.resume(ctx.store)
+      # While it still streams, the guard stands.
+      if unquote(phase) == :streaming, do: assert(Commander.led_holding?(ctx.commander))
+      Hub.terminated(hub)
+
+      wait_until(fn -> not Commander.led_holding?(ctx.commander) end)
+      assert {:ok, :new_mesh} = upload(ctx)
+    end
+  end
+
+  defp enter_phase(ctx, hub, :streaming), do: streaming(ctx, hub)
+
+  defp enter_phase(ctx, hub, :restoring) do
+    streaming(ctx, hub)
+    Hub.terminated(hub)
+    wait_until(fn -> match?(%{phase: :restoring}, Hub.status(hub)) end)
+  end
+
+  # The snapshot taken, its write held up.
+  defp enter_phase(ctx, hub, :entering) do
+    wait_until(fn -> match?(%{recovered?: true, mesh_up?: true}, Hub.status(hub)) end)
+    :ok = :sys.suspend(ctx.store)
+
+    wait_until(fn ->
+      Hub.frame(<<255, 0, 0>>, name_of(hub))
+      match?(%{held: [_ | _]}, :sys.get_state(hub).overlay)
+    end)
+
+    wait_until(fn -> Commander.led_holding?(ctx.commander) end)
+  end
+
+  # As `TuyaMesh.clear/1` leaves it: no bulbs stored, the mesh stopped.
+  defp clear_mesh(ctx) do
+    Agent.update(ctx.inventory, fn _ -> {:ok, []} end)
+    send(ctx.commander, {:tuya_mesh_store, :inventory_changed})
+
+    Phoenix.PubSub.broadcast(
+      ctx.pubsub,
+      UniversalProxy.TuyaMesh.topic(),
+      {:tuya_mesh_status, %{state: :idle, lights_running: false, radio: %{ready: false}}}
+    )
+  end
+
+  # An upload with no mesh running, past the LED stream guard.
+  defp upload(ctx) do
+    store =
+      start_supervised!(
+        {UniversalProxy.TuyaMesh.Store,
+         name: nil,
+         enabled: true,
+         table: :"led_hc_mesh_#{System.unique_integer([:positive])}",
+         dets_path: Path.join(ctx.tmp_dir, "mesh.dets")}
+      )
+
+    fixture = Path.join([__DIR__, "..", "..", "fixtures", "tuya_beacon_mesh"])
+
+    UniversalProxy.TuyaMesh.upload(File.read!(Path.join(fixture, "example_inventory.json")),
+      store: store,
+      resolver: :"led_hc_no_resolver_#{System.unique_integer([:positive])}",
+      mesh_processes: [],
+      commander: ctx.commander
+    )
+  end
 end
