@@ -40,7 +40,8 @@ defmodule UniversalProxyWeb.LedStreamComponentTest do
     @moduledoc """
     Stands in for `LedStream.Store` under its name: `fetch_settings`
     answers `:fetch` (`{:ok, settings}`, `{:error, reason}` or `:hang`),
-    `put_settings` answers `:put` (`:ok`, `{:error, reason}` or `:hang`).
+    `put_settings` answers `:put` (`:ok`, `{:error, reason}`, `:hang`, or
+    `:hold`, which keeps the call until `release_put/1` answers it).
     Each call is reported to the test as `{:store_call, request}`.
     """
     use GenServer
@@ -50,6 +51,7 @@ defmodule UniversalProxyWeb.LedStreamComponentTest do
     def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: @name)
     def child_spec(opts), do: %{id: __MODULE__, start: {__MODULE__, :start_link, [opts]}}
     def set(key, value), do: GenServer.call(@name, {:fake_set, key, value})
+    def release_put(reply), do: GenServer.call(@name, {:fake_release, reply})
 
     @impl GenServer
     def init(opts) do
@@ -65,14 +67,22 @@ defmodule UniversalProxyWeb.LedStreamComponentTest do
     def handle_call({:fake_set, key, value}, _from, state),
       do: {:reply, :ok, Map.put(state, key, value)}
 
+    def handle_call({:fake_release, reply}, _from, %{held: from} = state) do
+      GenServer.reply(from, reply)
+      {:reply, :ok, Map.delete(state, :held)}
+    end
+
     def handle_call(:fetch_settings, _from, state) do
       send(state.test, {:store_call, :fetch_settings})
       answer(state.fetch, state)
     end
 
-    def handle_call({:put_settings, changes}, _from, state) do
+    def handle_call({:put_settings, changes}, from, state) do
       send(state.test, {:store_call, {:put_settings, changes}})
-      answer(state.put, state)
+
+      if state.put == :hold,
+        do: {:noreply, Map.put(state, :held, from)},
+        else: answer(state.put, state)
     end
 
     defp answer(:hang, state), do: {:noreply, state}
@@ -122,13 +132,25 @@ defmodule UniversalProxyWeb.LedStreamComponentTest do
     end
   end
 
+  defmodule FakeReceiver do
+    @moduledoc "Answers `Receiver.status/2` with a fixed status."
+    use GenServer
+
+    @impl GenServer
+    def init(status), do: {:ok, status}
+
+    @impl GenServer
+    def handle_call(:status, _from, status), do: {:reply, status, status}
+  end
+
   defmodule FakeManager do
     @moduledoc """
     Answers `Receivers.status/2` under the Manager's name: the summary
     (`:receivers`) names itself as every running receiver and answers
-    their `:status` too (`receiver: :hang` never answers that). `:hang`
-    answers nothing; `:garbage` answers a summary `Receivers.status/2`
-    can't read (it raises).
+    their `:status` too (`receiver: :hang` never answers that), or, given
+    `receivers: %{protocol => status}`, names a `FakeReceiver` per
+    protocol. `:hang` answers nothing; `:garbage` answers a summary
+    `Receivers.status/2` can't read (it raises).
     """
     use GenServer
 
@@ -138,6 +160,16 @@ defmodule UniversalProxyWeb.LedStreamComponentTest do
     def child_spec(state), do: %{id: __MODULE__, start: {__MODULE__, :start_link, [state]}}
 
     @impl GenServer
+    def init(%{receivers: statuses} = state) do
+      pids =
+        Map.new(statuses, fn {protocol, status} ->
+          {:ok, pid} = GenServer.start_link(FakeReceiver, status)
+          {protocol, pid}
+        end)
+
+      {:ok, Map.put(state, :pids, pids)}
+    end
+
     def init(state), do: {:ok, state}
 
     @impl GenServer
@@ -149,7 +181,7 @@ defmodule UniversalProxyWeb.LedStreamComponentTest do
         enabled?: true,
         protocols: protocols,
         settings_error: nil,
-        receivers: Map.new(protocols, &{&1, self()})
+        receivers: Map.get_lazy(state, :pids, fn -> Map.new(protocols, &{&1, self()}) end)
       }
 
       {:reply, summary, state}
@@ -261,6 +293,29 @@ defmodule UniversalProxyWeb.LedStreamComponentTest do
       true ->
         Process.sleep(10)
         eventually(fun, tries - 1)
+    end
+  end
+
+  # A Store change notice, waited on until its read is applied (which
+  # re-renders the protocols form under a new id) without waiting on a
+  # write still out, as `render_async/2` would.
+  defp notify_settings_changed(view) do
+    before = protocols_form_id(view)
+
+    Phoenix.PubSub.broadcast(
+      UniversalProxy.PubSub,
+      LedStream.Store.topic(),
+      {:led_stream_store, :settings_changed}
+    )
+
+    eventually(fn -> protocols_form_id(view) != before end)
+  end
+
+  defp drain_store_calls do
+    receive do
+      {:store_call, _} -> drain_store_calls()
+    after
+      0 -> :ok
     end
   end
 
@@ -580,6 +635,67 @@ defmodule UniversalProxyWeb.LedStreamComponentTest do
 
   # ── Pixel map ───────────────────────────────────────────────────────────
 
+  describe "a write answered late" do
+    setup do
+      # The held write must outlast the test.
+      put_ui_env(write_timeout_ms: 30_000)
+      start_fake_store(put: :hold)
+      {:ok, _} = TuyaMesh.upload(KeyLeak.json())
+      :ok
+    end
+
+    test "a newer value stored elsewhere before the ack wins", %{conn: conn} do
+      view = mount_tab(conn)
+      click(view, "#led-stream-enabled")
+      assert_receive {:store_call, {:put_settings, %{enabled?: true}}}
+
+      # Another writer turns it back off, and its notice is read before
+      # this write's ack arrives.
+      notify_settings_changed(view)
+      drain_store_calls()
+      :ok = FakeStore.release_put(:ok)
+
+      assert_receive {:store_call, :fetch_settings}
+      eventually(fn -> has_element?(view, "#led-stream-enabled[aria-checked=false]") end)
+    end
+
+    test "a timing edit made while saving survives the ack", %{conn: conn} do
+      view = mount_tab(conn)
+      view |> timing(%{delay_ms: "100"}) |> render_submit()
+      assert_receive {:store_call, {:put_settings, %{delay_ms: 100}}}
+
+      view |> timing(%{delay_ms: "200"}) |> render_change()
+      :ok = FakeStore.release_put(:ok)
+      _ = render_async(view, 3_000)
+
+      assert has_element?(view, "input[name='timing[delay_ms]'][value='200']")
+      assert has_element?(view, "#led-stream-timing button[type=submit]")
+    end
+
+    test "a map edit made while saving stays a draft over the saved map", %{conn: conn} do
+      view = mount_tab(conn)
+      click(view, "#led-stream-map input[value=map]")
+      add(view, "all")
+      click(view, "#led-stream-map-save")
+      assert_receive {:store_call, {:put_settings, %{pixel_map: saved}}}
+
+      add(view, "group:1")
+      # This write's own change notice is read before its ack.
+      :ok = FakeStore.set(:fetch, {:ok, %{LedStream.Store.defaults() | pixel_map: saved}})
+      notify_settings_changed(view)
+      :ok = FakeStore.release_put(:ok)
+      _ = render_async(view, 3_000)
+
+      assert rows(view) == ["Every bulb", "path and post"]
+      assert render(view) =~ "Unsaved changes."
+      refute has_element?(view, "#led-stream-map-conflict")
+
+      # The draft's base is now the saved map: discarding returns to it.
+      click(view, "#led-stream-map-discard")
+      assert rows(view) == ["Every bulb"]
+    end
+  end
+
   describe "pixel map" do
     setup ctx do
       start_store(ctx)
@@ -879,6 +995,50 @@ defmodule UniversalProxyWeb.LedStreamComponentTest do
       :ok
     end
 
+    test "the source is the claiming receiver's, not a silent one's old sender",
+         %{conn: conn} do
+      start_supervised!(
+        {FakeHub, {self(), hub_status(%{phase: :streaming, active_dests: [:broadcast]})}}
+      )
+
+      # DDP's sender fell silent and E1.31 took the claim over: DDP still
+      # remembers its last sender.
+      start_supervised!(
+        {FakeManager,
+         %{
+           protocols: [:ddp, :e131],
+           receivers: %{
+             ddp: receiver_status(%{active_source: {{192, 168, 1, 50}, :ddp}}),
+             e131:
+               receiver_status(%{
+                 protocol: :e131,
+                 port: 5568,
+                 claim?: true,
+                 active_source: {{192, 168, 1, 60}, :e131}
+               })
+           }
+         }}
+      )
+
+      view = mount_tab(conn)
+      assert stat(view, "source") == "192.168.1.60 (E1.31)"
+    end
+
+    test "with no receiver holding the claim the source is None", %{conn: conn} do
+      start_supervised!({FakeHub, {self(), hub_status(%{phase: :idle})}})
+
+      start_supervised!(
+        {FakeManager,
+         %{
+           protocols: [:ddp],
+           receiver: receiver_status(%{active_source: {{192, 168, 1, 50}, :ddp}})
+         }}
+      )
+
+      view = mount_tab(conn)
+      assert stat(view, "source") == "None"
+    end
+
     test "streaming: state, source, rates from two samples, drops and budget",
          %{conn: conn} do
       start_supervised!(
@@ -889,7 +1049,7 @@ defmodule UniversalProxyWeb.LedStreamComponentTest do
         {FakeManager,
          %{
            protocols: [:ddp],
-           receiver: receiver_status(%{active_source: {{192, 168, 1, 50}, :ddp}})
+           receiver: receiver_status(%{claim?: true, active_source: {{192, 168, 1, 50}, :ddp}})
          }}
       )
 

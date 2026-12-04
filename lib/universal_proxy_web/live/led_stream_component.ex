@@ -26,9 +26,11 @@ defmodule UniversalProxyWeb.LedStreamComponent do
       what is stored, each checked first with `Store.validate/2`. A field
       the user is editing keeps its text when the stored settings change.
 
-  One write runs at a time and the controls wait for it. A successful
-  write is applied to what is shown at once; the Store's change notice
-  then has everything read again. The parent subscribes to
+  One write runs at a time and the switch, checkboxes and Save buttons
+  wait for it; edits made meanwhile are kept. A successful write is
+  applied to what is shown at once and everything is read again, as it
+  is on each Store change notice (another writer's newer value wins
+  over this write's ack). The parent subscribes to
   `Store.topic/0` (a LiveComponent can't) and forwards each notice as
   `send_update(__MODULE__, id: id, settings_changed: true)`.
 
@@ -280,6 +282,13 @@ defmodule UniversalProxyWeb.LedStreamComponent do
   defp rebase_draft(%{assigns: %{map_draft: nil}} = socket, _stored), do: socket
   defp rebase_draft(%{assigns: %{map_draft: stored}} = socket, stored), do: drop_draft(socket)
 
+  # The map being saved from here, read before its ack: not a conflict.
+  defp rebase_draft(
+         %{assigns: %{writing: %{kind: :map, changes: %{pixel_map: stored}}}} = socket,
+         stored
+       ),
+       do: saved_under_draft(socket, stored)
+
   defp rebase_draft(%{assigns: %{map_base: base}} = socket, stored) when base != stored,
     do: assign(socket, :map_conflict, true)
 
@@ -298,31 +307,44 @@ defmodule UniversalProxyWeb.LedStreamComponent do
     |> start_async(:write, fn -> Store.put_settings(changes, Store, timeout) end)
   end
 
+  # The form and any map draft are what the user has now, which may
+  # already be past what was saved: they are checked against the saved
+  # values, not replaced by them. Another writer may have stored a newer
+  # value since this write was read back, so everything is read again.
   defp written(socket, kind, changes) do
     settings = Map.merge(socket.assigns.settings, changes)
-    socket = assign(socket, settings: settings, settings_error: nil) |> bump()
+
+    socket =
+      socket
+      |> assign(settings: settings, settings_error: nil)
+      |> put_timing_form(socket.assigns.timing_params)
+      |> bump()
+      |> load_settings()
 
     case kind do
       :timing ->
-        socket
-        |> put_timing_form(timing_params_for(settings))
-        |> assign(timing_msg: "Saved.", timing_error: nil)
+        assign(socket, timing_msg: "Saved.", timing_error: nil)
 
       :map ->
         socket
-        |> drop_draft()
-        |> put_timing_form(socket.assigns.timing_params)
+        |> saved_under_draft(changes.pixel_map)
         |> assign(
           :settings_msg,
           "Pixel map saved. A stream in progress switches to it after its bulbs are restored."
         )
 
       _toggle ->
-        socket
-        |> put_timing_form(socket.assigns.timing_params)
-        |> assign(:settings_msg, nil)
+        assign(socket, :settings_msg, nil)
     end
   end
+
+  # A draft that is the saved map is done; one edited further stays a
+  # draft over it.
+  defp saved_under_draft(%{assigns: %{map_draft: nil}} = socket, _saved), do: socket
+  defp saved_under_draft(%{assigns: %{map_draft: saved}} = socket, saved), do: drop_draft(socket)
+
+  defp saved_under_draft(socket, saved),
+    do: assign(socket, map_base: saved, map_conflict: false)
 
   # The Store holds something the form's own check didn't foresee: the
   # field it names shows its rule.
@@ -1212,7 +1234,8 @@ defmodule UniversalProxyWeb.LedStreamComponent do
 
   defp active_source({:ok, %{receivers: receivers}}) do
     Enum.find_value(receivers, "None", fn
-      {_protocol, {:ok, %{active_source: {ip, protocol}}}} ->
+      # A receiver that lost the claim keeps its last sender.
+      {_protocol, {:ok, %{claim?: true, active_source: {ip, protocol}}}} ->
         "#{:inet.ntoa(ip)} (#{Keyword.fetch!(@protocols, protocol)})"
 
       _ ->
