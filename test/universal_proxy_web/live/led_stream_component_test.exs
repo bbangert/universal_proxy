@@ -672,6 +672,41 @@ defmodule UniversalProxyWeb.LedStreamComponentTest do
       assert has_element?(view, "#led-stream-timing button[type=submit]")
     end
 
+    test "the same change sent twice from one render is written once, quietly",
+         %{conn: conn} do
+      view = mount_tab(conn)
+      push(view, "toggle_enabled", %{"on" => "true"})
+      push(view, "toggle_enabled", %{"on" => "true"})
+      assert_receive {:store_call, {:put_settings, %{enabled?: true}}}
+      refute_received {:store_call, {:put_settings, _}}
+      refute has_element?(view, "#led-stream-error")
+
+      # A different change meanwhile is still refused.
+      push(view, "toggle_enabled", %{"on" => "false"})
+      assert has_element?(view, "#led-stream-error", "still being saved")
+    end
+
+    test "undoing the saved map while saving stays a draft over it", %{conn: conn} do
+      view = mount_tab(conn)
+      add(view, "group:1")
+      click(view, "#led-stream-map-save")
+      assert_receive {:store_call, {:put_settings, %{pixel_map: saved}}}
+      assert saved == %{mode: :mirror, pixels: [{:group, 1}]}
+
+      # Back to the empty map still stored: a draft against the save.
+      click(view, row("group:1") <> " button[phx-click=map_remove]")
+      assert render(view) =~ "Unsaved changes."
+      :ok = FakeStore.set(:fetch, {:ok, %{LedStream.Store.defaults() | pixel_map: saved}})
+      notify_settings_changed(view)
+      assert rows(view) == []
+      :ok = FakeStore.release_put(:ok)
+      _ = render_async(view, 3_000)
+
+      assert rows(view) == []
+      assert render(view) =~ "Unsaved changes."
+      refute has_element?(view, "#led-stream-map-conflict")
+    end
+
     test "a map edit made while saving stays a draft over the saved map", %{conn: conn} do
       view = mount_tab(conn)
       click(view, "#led-stream-map input[value=map]")
@@ -720,8 +755,8 @@ defmodule UniversalProxyWeb.LedStreamComponentTest do
       # The first can't go up, the last can't go down.
       assert has_element?(view, row("bulb:#{@mac3}") <> " button[phx-value-dir=up][disabled]")
       assert has_element?(view, row("bulb:#{@mac2}") <> " button[phx-value-dir=down][disabled]")
-      push(view, "map_move", %{"index" => "0", "dir" => "up"})
-      push(view, "map_move", %{"index" => "2", "dir" => "down"})
+      push(view, "map_move", %{"dest" => "bulb:#{@mac3}", "dir" => "up"})
+      push(view, "map_move", %{"dest" => "bulb:#{@mac2}", "dir" => "down"})
       assert rows(view) == ["post spot 1", "path and post", "path light 2"]
 
       click(view, row("bulb:#{@mac2}") <> " button[phx-value-dir=up]")
@@ -796,21 +831,46 @@ defmodule UniversalProxyWeb.LedStreamComponentTest do
       assert has_element?(view, "#led-stream-map-add option[value='bulb:#{@mac2}']")
     end
 
-    test "crafted adds, duplicates and malformed indices change nothing", %{conn: conn} do
+    test "crafted adds, duplicates and malformed rows change nothing", %{conn: conn} do
       view = mount_tab(conn)
       add(view, "bulb:#{@mac2}")
 
       push(view, "map_add", %{"dest" => "bulb:not-a-bulb"})
       # Already listed: not offered, so not added twice.
       push(view, "map_add", %{"dest" => "bulb:#{@mac2}"})
-      push(view, "map_remove", %{"index" => %{"a" => 1}})
-      push(view, "map_remove", %{"index" => "7"})
-      push(view, "map_remove", %{"index" => "-1"})
-      push(view, "map_move", %{"index" => ["0"], "dir" => "down"})
-      push(view, "map_move", %{"index" => "0", "dir" => "sideways"})
+      push(view, "map_remove", %{"dest" => %{"a" => 1}})
+      push(view, "map_remove", %{"dest" => "bulb:#{@mac3}"})
+      push(view, "map_remove", %{"index" => "0"})
+      push(view, "map_move", %{"dest" => ["bulb:#{@mac2}"], "dir" => "down"})
+      push(view, "map_move", %{"dest" => "bulb:#{@mac2}", "dir" => "sideways"})
 
       assert rows(view) == ["path light 2"]
       assert Process.alive?(view.pid)
+    end
+
+    test "row events name their light, so clicks on a stale list hit the right one",
+         %{conn: conn} do
+      view = mount_tab(conn)
+      click(view, "#led-stream-map input[value=map]")
+      add(view, "bulb:#{@mac3}")
+      add(view, "group:1")
+      add(view, "bulb:#{@mac2}")
+      assert rows(view) == ["post spot 1", "path and post", "path light 2"]
+
+      # Two removes sent from the same render: the first and second rows.
+      push(view, "map_remove", %{"dest" => "bulb:#{@mac3}"})
+      push(view, "map_remove", %{"dest" => "group:1"})
+      assert rows(view) == ["path light 2"]
+      # A row already gone is ignored.
+      push(view, "map_remove", %{"dest" => "bulb:#{@mac3}"})
+      assert rows(view) == ["path light 2"]
+
+      add(view, "group:1")
+      add(view, "bulb:#{@mac3}")
+      # Two "up" clicks on the last row of one render move that light twice.
+      push(view, "map_move", %{"dest" => "bulb:#{@mac3}", "dir" => "up"})
+      push(view, "map_move", %{"dest" => "bulb:#{@mac3}", "dir" => "up"})
+      assert rows(view) == ["post spot 1", "path light 2", "path and post"]
     end
 
     test "another writer's change leaves an open draft alone", %{conn: conn} do
@@ -972,6 +1032,41 @@ defmodule UniversalProxyWeb.LedStreamComponentTest do
       assert has_element?(view, "input[name='timing[delay_ms]'][value='80']")
       assert has_element?(view, "input[name='timing[silence_ms]'][value='3000']")
       assert has_element?(view, "#led-stream-timing button[type=submit]")
+    end
+
+    test "a field whose text means the stored value follows another writer",
+         %{conn: conn} do
+      view = mount_tab(conn)
+
+      view
+      |> timing(%{allowed_sources: "192.168.1.20, 10.0.0.0/8", window_ms: " 200 "})
+      |> render_submit()
+
+      _ = render_async(view, 3_000)
+      assert stored().allowed_sources == ["192.168.1.20", "10.0.0.0/8"]
+      # Written differently, but the stored delay and silence.
+      view |> timing(%{delay_ms: "000", silence_ms: " 2500"}) |> render_change()
+
+      :ok =
+        LedStream.Store.put_settings(%{
+          allowed_sources: ["192.168.1.20"],
+          window_ms: 300,
+          delay_ms: 40,
+          silence_ms: 3_000
+        })
+
+      settle_broadcast(view)
+
+      refute has_element?(view, "textarea[name='timing[allowed_sources]']", "10.0.0.0/8")
+      assert has_element?(view, "input[name='timing[window_ms]'][value='300']")
+      assert has_element?(view, "input[name='timing[delay_ms]'][value='40']")
+      assert has_element?(view, "input[name='timing[silence_ms]'][value='3000']")
+      refute has_element?(view, "#led-stream-timing button[type=submit]")
+
+      # An unrelated save doesn't bring the removed source back.
+      view |> timing(%{silence_ms: "4000"}) |> render_submit()
+      _ = render_async(view, 3_000)
+      assert %{silence_ms: 4_000, allowed_sources: ["192.168.1.20"]} = stored()
     end
 
     test "a save the store can't take is reported inline", %{conn: conn} do

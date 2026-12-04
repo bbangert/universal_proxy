@@ -141,20 +141,20 @@ defmodule UniversalProxyWeb.LedStreamComponent do
     end
   end
 
-  def handle_event("map_remove", %{"index" => index}, %{assigns: %{settings: %{}}} = socket)
-      when is_binary(index) do
-    with_index(socket, index, fn i ->
+  def handle_event("map_remove", %{"dest" => key}, %{assigns: %{settings: %{}}} = socket)
+      when is_binary(key) do
+    with_row(socket, key, fn i ->
       edit_map(socket, &%{&1 | pixels: List.delete_at(&1.pixels, i)})
     end)
   end
 
   def handle_event(
         "map_move",
-        %{"index" => index, "dir" => dir},
+        %{"dest" => key, "dir" => dir},
         %{assigns: %{settings: %{}}} = socket
       )
-      when is_binary(index) and dir in ["up", "down"] do
-    with_index(socket, index, fn i ->
+      when is_binary(key) and dir in ["up", "down"] do
+    with_row(socket, key, fn i ->
       j = if dir == "up", do: i - 1, else: i + 1
       edit_map(socket, &%{&1 | pixels: swap(&1.pixels, i, j)})
     end)
@@ -258,18 +258,18 @@ defmodule UniversalProxyWeb.LedStreamComponent do
     |> put_timing_form(timing_params_for(fresh))
   end
 
-  # Fields not edited here follow; an open map draft is kept, unless it
-  # is what was stored, and flagged when the map under it changed.
+  # A field whose text means the old stored value, however written,
+  # follows the new one; an open map draft is kept, unless it is what was
+  # stored, and flagged when the map under it changed.
   defp apply_settings(socket, fresh) do
     %{settings: old, timing_params: params} = socket.assigns
-    shown_old = timing_params_for(old)
     shown_new = timing_params_for(fresh)
 
     rebased =
-      Map.new(params, fn {key, value} ->
-        if value == Map.get(shown_old, key),
-          do: {key, Map.get(shown_new, key)},
-          else: {key, value}
+      Map.new(params, fn {field, text} ->
+        if field_value(field, text) == {:ok, Map.fetch!(old, timing_key(field))},
+          do: {field, Map.fetch!(shown_new, field)},
+          else: {field, text}
       end)
 
     socket
@@ -280,22 +280,27 @@ defmodule UniversalProxyWeb.LedStreamComponent do
   end
 
   defp rebase_draft(%{assigns: %{map_draft: nil}} = socket, _stored), do: socket
-  defp rebase_draft(%{assigns: %{map_draft: stored}} = socket, stored), do: drop_draft(socket)
 
-  # The map being saved from here, read before its ack: not a conflict.
-  defp rebase_draft(
-         %{assigns: %{writing: %{kind: :map, changes: %{pixel_map: stored}}}} = socket,
-         stored
-       ),
-       do: saved_under_draft(socket, stored)
+  # While a map is being saved the draft is measured against that map:
+  # read before its ack it is no conflict, and any other map read
+  # meanwhile is settled by the read that follows the ack.
+  defp rebase_draft(%{assigns: %{writing: %{kind: :map, changes: changes}}} = socket, stored) do
+    if stored == changes.pixel_map, do: saved_under_draft(socket, stored), else: socket
+  end
+
+  defp rebase_draft(%{assigns: %{map_draft: stored}} = socket, stored), do: drop_draft(socket)
 
   defp rebase_draft(%{assigns: %{map_base: base}} = socket, stored) when base != stored,
     do: assign(socket, :map_conflict, true)
 
   defp rebase_draft(socket, _stored), do: socket
 
-  # One write at a time; a second one asked meanwhile is refused (its
+  # One write at a time. The same change again (a second click sent from
+  # the same render) is that write; another one meanwhile is refused (its
   # control re-rendered).
+  defp write(%{assigns: %{writing: %{kind: kind, changes: changes}}} = socket, kind, changes),
+    do: socket
+
   defp write(%{assigns: %{writing: %{}}} = socket, kind, _changes),
     do: show_write_error(socket, kind, "Another change is still being saved. Try again.")
 
@@ -385,32 +390,32 @@ defmodule UniversalProxyWeb.LedStreamComponent do
   defp current_map(%{map_draft: %{} = draft}), do: draft
   defp current_map(%{settings: %{pixel_map: map}}), do: map
 
-  # A draft equal to the stored map is no draft.
+  # A draft equal to the stored map is no draft. While a map is being
+  # saved the draft is kept whatever it holds: the save will replace the
+  # stored map, and the ack clears the draft only if it is what was saved.
   defp edit_map(socket, fun) do
     stored = socket.assigns.settings.pixel_map
     draft = fun.(current_map(socket.assigns))
+    base = socket.assigns.map_base || stored
 
-    cond do
-      draft == stored ->
-        drop_draft(socket)
-
-      socket.assigns.map_draft == nil ->
-        assign(socket, map_draft: draft, map_base: stored, map_error: nil)
-
-      true ->
-        assign(socket, map_draft: draft, map_error: nil)
-    end
+    if draft == stored and saving_map(socket.assigns) == nil,
+      do: drop_draft(socket),
+      else: assign(socket, map_draft: draft, map_base: base, map_error: nil)
   end
+
+  defp saving_map(%{writing: %{kind: :map, changes: %{pixel_map: map}}}), do: map
+  defp saving_map(_assigns), do: nil
 
   defp drop_draft(socket),
     do: assign(socket, map_draft: nil, map_base: nil, map_conflict: false, map_error: nil)
 
-  defp with_index(socket, index, fun) do
-    pixels = current_map(socket.assigns).pixels
-
-    case Integer.parse(index) do
-      {i, ""} when i >= 0 and i < length(pixels) -> {:noreply, fun.(i)}
-      _ -> {:noreply, socket}
+  # Rows are named by their light, not their place: a click sent from a
+  # render the list has since moved past still acts on that light, and
+  # one on a light no longer listed does nothing.
+  defp with_row(socket, key, fun) do
+    case Enum.find_index(current_map(socket.assigns).pixels, &(dest_key(&1) == key)) do
+      nil -> {:noreply, socket}
+      i -> {:noreply, fun.(i)}
     end
   end
 
@@ -527,12 +532,8 @@ defmodule UniversalProxyWeb.LedStreamComponent do
     do: to_form(params, as: :timing, id: "#{socket.assigns.id}-timing", errors: errors)
 
   defp timing_change(params, stored) do
-    parsed = [
-      delay_ms: parse_int(params["delay_ms"]),
-      silence_ms: parse_int(params["silence_ms"]),
-      window_ms: parse_window(params["window_ms"]),
-      allowed_sources: {:ok, parse_sources(params["allowed_sources"])}
-    ]
+    parsed =
+      for field <- @timing_fields, do: {timing_key(field), field_value(field, params[field])}
 
     errors =
       Enum.flat_map(parsed, fn
@@ -558,6 +559,16 @@ defmodule UniversalProxyWeb.LedStreamComponent do
       true -> {:ok, changes}
     end
   end
+
+  defp timing_key("delay_ms"), do: :delay_ms
+  defp timing_key("silence_ms"), do: :silence_ms
+  defp timing_key("window_ms"), do: :window_ms
+  defp timing_key("allowed_sources"), do: :allowed_sources
+
+  # What a field's text means, as stored: `{:ok, value}` or `:error`.
+  defp field_value("window_ms", text), do: parse_window(text)
+  defp field_value("allowed_sources", text), do: {:ok, parse_sources(text)}
+  defp field_value(_ms_field, text), do: parse_int(text)
 
   defp parse_int(text) when is_binary(text) do
     case Integer.parse(String.trim(text)) do
@@ -897,7 +908,7 @@ defmodule UniversalProxyWeb.LedStreamComponent do
           <button
             type="button"
             phx-click="map_move"
-            phx-value-index={i}
+            phx-value-dest={dest_key(dest)}
             phx-value-dir="up"
             phx-target={@myself}
             disabled={i == 0}
@@ -909,7 +920,7 @@ defmodule UniversalProxyWeb.LedStreamComponent do
           <button
             type="button"
             phx-click="map_move"
-            phx-value-index={i}
+            phx-value-dest={dest_key(dest)}
             phx-value-dir="down"
             phx-target={@myself}
             disabled={i == @count - 1}
@@ -921,7 +932,7 @@ defmodule UniversalProxyWeb.LedStreamComponent do
           <button
             type="button"
             phx-click="map_remove"
-            phx-value-index={i}
+            phx-value-dest={dest_key(dest)}
             phx-target={@myself}
             aria-label={"Remove #{dest_label(dest, @names)}"}
             class="p-1 text-fg-3 hover:text-danger bg-transparent border-none cursor-pointer"
