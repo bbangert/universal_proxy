@@ -5,7 +5,8 @@ defmodule UniversalProxy.ESPHome.EntityProviderTest do
   alias Espex.Proto
 
   # All BT-gated object_ids, for asserting the gating boundary.
-  @bt_object_ids ~w(ble_devices_15m ble_ads_per_sec gatt_connections bluetooth_powered)
+  @bt_object_ids ~w(ble_devices_15m ble_ads_per_sec gatt_connections bluetooth_powered
+                     led_stream_receiver)
 
   defp sample_sources(overrides \\ %{}) do
     Map.merge(
@@ -34,6 +35,8 @@ defmodule UniversalProxy.ESPHome.EntityProviderTest do
         fw_check: fn -> :ok end,
         fw_install: fn -> :ok end,
         fw_alive: fn -> true end,
+        led_stream_settings: fn -> {:ok, %{enabled?: false}} end,
+        led_stream_set_enabled: fn _on? -> :ok end,
         # Run supervised work inline so tests observe it deterministically.
         task_runner: fn fun -> fun.() end
       },
@@ -84,7 +87,7 @@ defmodule UniversalProxy.ESPHome.EntityProviderTest do
       ads = EP.advertisements(all_specs(), true)
       object_ids = Enum.map(ads, & &1.object_id)
       assert Enum.all?(@bt_object_ids, &(&1 in object_ids))
-      assert length(ads) == 24
+      assert length(ads) == 25
     end
 
     test "excludes BT entities when unsupported" do

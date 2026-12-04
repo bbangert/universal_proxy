@@ -86,7 +86,9 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
       states. When no bulb of it is involved the only effect is `:pass`.
     * `{:revoke, origin, macs | :all}`: drops the queued commands from
       `origin` for `macs` (its light is gone, or they left its group).
-    * `{:released, id, states}`: the owner's answer to release `id`.
+    * `{:released, id, states}`: the owner's answer to release `id`;
+      the bulbs it let go no longer stream (`streaming?/2`) until its
+      next report says otherwise.
     * `{:job, mac, attempt, :ok | :failed}`: every frame of the attempt
       was accepted, or not (failed, expired, dropped).
     * `{:restore, reply_to, states}` / `{:cancel_restore, reply_to}`.
@@ -236,6 +238,14 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
   @spec owner_holds?(t(), mac()) :: boolean()
   def owner_holds?(%__MODULE__{bulbs: bulbs}, mac), do: match?(%{phase: :held}, bulbs[mac])
 
+  @doc """
+  Whether the owner holds `mac` or is being asked to let it go: not yet
+  let go. A bulb it let go that is still owed a state is not.
+  """
+  @spec not_let_go?(t(), mac()) :: boolean()
+  def not_let_go?(%__MODULE__{bulbs: bulbs}, mac),
+    do: match?(%{phase: phase} when phase in [:held, :asked], bulbs[mac])
+
   @doc "Whether something is outstanding for `mac`: an answer awaited, a job in flight or a retry."
   @spec obligation?(t(), mac()) :: boolean()
   def obligation?(%__MODULE__{bulbs: bulbs}, mac) do
@@ -383,8 +393,13 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
 
         Enum.reduce(macs, {t, fx}, fn mac, {t, fx} ->
           case t.bulbs[mac] do
-            %{phase: :asked, release: ^id} -> stop(t, fx, mac, answered(states, mac))
-            _other -> {t, fx}
+            %{phase: :asked, release: ^id} ->
+              # The owner let it go: it no longer streams it.
+              t = %{t | streaming: MapSet.delete(t.streaming, mac)}
+              stop(t, fx, mac, answered(states, mac))
+
+            _other ->
+              {t, fx}
           end
         end)
     end

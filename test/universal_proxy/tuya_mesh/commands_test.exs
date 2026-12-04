@@ -400,6 +400,37 @@ defmodule UniversalProxy.TuyaMesh.CommandsTest do
     end
   end
 
+  describe "effect_only/1" do
+    test "an effect alone, or with the turn-on HA always sends, is the effect" do
+      assert Commands.effect_only(%Req{has_effect: true, effect: "None"}) == "None"
+
+      turn_on = %Req{has_state: true, state: true, has_effect: true, effect: "Streaming"}
+      assert Commands.effect_only(turn_on) == "Streaming"
+
+      # Fields the mesh ignores don't count as a change.
+      ignored = %{turn_on | has_transition_length: true, transition_length: 1, has_white: true}
+      assert Commands.effect_only(ignored) == "Streaming"
+    end
+
+    test "no effect, or an effect with a real change, is nil" do
+      base = %Req{has_state: true, state: true, has_effect: true, effect: "None"}
+
+      assert Commands.effect_only(%Req{has_state: true, state: true}) == nil
+      assert Commands.effect_only(%{base | has_effect: false}) == nil
+
+      for change <- [
+            %{state: false},
+            %{has_brightness: true, brightness: 0.5},
+            %{has_color_mode: true, color_mode: :COLOR_MODE_RGB},
+            %{has_color_brightness: true, color_brightness: 0.5},
+            %{has_rgb: true, red: 1.0},
+            %{has_color_temperature: true, color_temperature: 200.0}
+          ] do
+        assert Commands.effect_only(Map.merge(base, change)) == nil, inspect(change)
+      end
+    end
+  end
+
   describe "expected and unconfirmed" do
     test "expected is the DP map Lights decodes reports into" do
       assert Commands.expected(on: true, brightness: 500, mode: :colour, colour: {1, 2, 3}) ==
