@@ -227,11 +227,13 @@ defmodule UniversalProxy.LedStream.Store do
   @doc """
   The settings, telling a failed read from the defaults:
   `{:error, :unavailable}` while the store is down or degraded,
-  `{:error, :timeout}` when it doesn't answer in time.
+  `{:error, :timeout}` when it doesn't answer within `timeout` (5 s by
+  default).
   """
-  @spec fetch_settings(GenServer.server()) ::
+  @spec fetch_settings(GenServer.server(), timeout()) ::
           {:ok, settings()} | {:error, :unavailable | :timeout}
-  def fetch_settings(server \\ __MODULE__), do: call(server, :fetch_settings)
+  def fetch_settings(server \\ __MODULE__, timeout \\ @call_timeout),
+    do: call(server, :fetch_settings, timeout)
 
   @doc """
   Validates `changes` against the settings keys; `{:ok, merged}` over
@@ -259,8 +261,8 @@ defmodule UniversalProxy.LedStream.Store do
   defp valid?(_key, _v), do: false
 
   # A timed-out write may still land (the CLAUDE.md wedged-vs-off split).
-  defp call(server, request) do
-    GenServer.call(server, request, @call_timeout)
+  defp call(server, request, timeout \\ @call_timeout) do
+    GenServer.call(server, request, timeout)
   catch
     :exit, {:timeout, _} -> {:error, :timeout}
     :exit, _ -> {:error, :unavailable}

@@ -102,6 +102,28 @@ defmodule UniversalProxy.LedStream.Receivers.Manager do
     :exit, _ -> {:error, :not_running}
   end
 
+  @doc """
+  Whether `protocol`'s receiver runs with its socket bound, asking only
+  that receiver (a stalled other one can't hold the answer up). The
+  manager and the receiver share one `timeout`; `false` when either is
+  down or doesn't answer in time.
+  """
+  @spec ready?(GenServer.server(), Receiver.protocol(), timeout()) :: boolean()
+  def ready?(server, protocol, timeout \\ 1_000) do
+    deadline = System.monotonic_time(:millisecond) + timeout
+
+    case GenServer.call(server, {:receiver, protocol}, timeout) do
+      pid when is_pid(pid) ->
+        left = max(deadline - System.monotonic_time(:millisecond), 0)
+        match?({:ok, %{port: port}} when is_integer(port), Receiver.status(pid, left))
+
+      nil ->
+        false
+    end
+  catch
+    :exit, _ -> false
+  end
+
   @doc false
   @spec receivers(GenServer.server()) :: %{Receiver.protocol() => pid()}
   def receivers(server), do: GenServer.call(server, :receivers).receivers
@@ -163,6 +185,16 @@ defmodule UniversalProxy.LedStream.Receivers.Manager do
       settings_error: state.settings_error,
       receivers: Map.new(state.running, fn {p, r} -> {p, r.pid} end)
     }
+
+    {:reply, reply, state}
+  end
+
+  def handle_call({:receiver, protocol}, _from, state) do
+    reply =
+      case Map.fetch(state.running, protocol) do
+        {:ok, %{pid: pid}} -> pid
+        :error -> nil
+      end
 
     {:reply, reply, state}
   end

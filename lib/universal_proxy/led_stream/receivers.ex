@@ -63,6 +63,15 @@ defmodule UniversalProxy.LedStream.Receivers do
           {:ok, Manager.status()} | {:error, :not_running | :timeout}
   def status(manager \\ Manager, timeout \\ 2_000), do: Manager.status(manager, timeout)
 
+  @doc """
+  Whether `protocol`'s receiver is listening (`Receivers.Manager.ready?/3`):
+  only that receiver is asked, within `timeout` in all.
+  """
+  @spec ready?(UniversalProxy.LedStream.Receiver.protocol(), GenServer.server(), timeout()) ::
+          boolean()
+  def ready?(protocol, manager \\ Manager, timeout \\ 1_000),
+    do: Manager.ready?(manager, protocol, timeout)
+
   @impl Supervisor
   def init(opts) do
     manager_name = if Keyword.get(opts, :name, __MODULE__) == nil, do: nil, else: Manager
