@@ -219,6 +219,26 @@ defmodule UniversalProxy.LedStream.SessionTest do
       assert Session.snapshot(s) == @snap
     end
 
+    # The mesh (its groups) may change while it is down: a snapshot that
+    # was waiting on it is only restored, and the next frame after that
+    # snapshots afresh.
+    test "a stream that ended with the mesh down, or lost it in the grace, is only restored" do
+      {s, _} = Session.handle(streaming(), :mesh_down, 0)
+      {s, _} = Session.handle(s, :terminated, 0)
+      {s, _} = Session.handle(s, :mesh_up, 100)
+      assert {s, []} = Session.handle(s, {:frame, [{@g, @red}]}, 200)
+      assert Session.phase(s) == :restoring
+
+      {s, _} = Session.handle(streaming(), :terminated, 0)
+      {s, _} = Session.handle(s, :mesh_down, 100)
+      {s, _} = Session.handle(s, :mesh_up, 200)
+      assert {s, []} = Session.handle(s, {:frame, [{@g, @red}]}, 300)
+      assert Session.phase(s) == :restoring
+      assert {s, [{:restore, id, @snap}]} = Session.handle(s, :tick, 5_000)
+      assert {s, [:clear_snapshot]} = Session.handle(s, {:restore_confirmed, id}, 5_100)
+      assert {_, [{:snapshot, _, _}]} = Session.handle(s, {:frame, [{@g, @red}]}, 7_100)
+    end
+
     test "a terminated/data toggler gets at most one restore per restore_interval_ms" do
       s = streaming()
 
@@ -570,25 +590,14 @@ defmodule UniversalProxy.LedStream.SessionTest do
       assert {_, [:clear_snapshot]} = Session.handle(s, {:restore_confirmed, 1}, 20)
     end
 
-    test "restores at once with the mesh up; frames resume streaming on the snapshot" do
-      assert {:ok, s, [{:restore, 1, @snap}]} = Session.recover(@snap, [@g], 0, mesh_up?: true)
+    test "restores at once with the mesh up; frames never resume it; then a fresh session" do
+      assert {:ok, s, [{:restore, 1, @snap}]} =
+               Session.recover(@snap, [@g, @n4], 0, mesh_up?: true)
 
-      assert {s, [{:cancel_restore, 1}, {:start_sending, [@g, @n4]}, {:put, [{@g, @red}]}]} =
-               Session.handle(s, {:frame, [{@g, @red}]}, 0)
-
-      assert Session.snapshot(s) == @snap
-    end
-
-    test "dests missing from the snapshot are not streamed" do
-      snap = %{@snap | bulbs: Map.delete(@snap.bulbs, "m2")}
-      {:ok, s, _} = Session.recover(snap, [@g, @n4], 0, mesh_up?: true)
-
-      # m1 and m3 (a released group's rest, never confirmed restored)
-      # aren't streamed: they get their own restore.
-      assert {_, [{:cancel_restore, 1}, {:start_sending, [@n4]}, {:restore_released, 2, rest}]} =
-               Session.handle(s, {:frame, [{@g, @red}]}, 0)
-
-      assert Map.keys(rest) == ["m1", "m3"]
+      assert {s, []} = Session.handle(s, {:frame, [{@g, @red}]}, 0)
+      assert Session.phase(s) == :restoring
+      assert {s, [:clear_snapshot]} = Session.handle(s, {:restore_confirmed, 1}, 10)
+      assert {_, [{:snapshot, _, [@g, @n4]}]} = Session.handle(s, {:frame, [{@g, @red}]}, 2_010)
     end
 
     test "a restore issued by an earlier session spaces the recovered one" do
@@ -800,16 +809,62 @@ defmodule UniversalProxy.LedStream.SessionTest do
   test "salvage_snapshot/1 keeps the valid bulbs and dests" do
     term = %{
       bulbs: %{"m1" => :s1, :m2 => :s2, "m3" => nil},
-      dests: %{@g => ["m1", :m2], {:zone, 1} => ["m3"], @n4 => "m3"}
+      dests: %{@n4 => ["m3"], {:zone, 1} => ["m3"], {:node, "m5"} => "m3"}
     }
 
     assert {:ok, snap, dropped} = Session.salvage_snapshot(term)
-    assert snap == %{bulbs: %{"m1" => :s1, "m3" => nil}, dests: %{@g => ["m1"]}}
+    assert snap == %{bulbs: %{"m1" => :s1, "m3" => nil}, dests: %{@n4 => ["m3"]}}
     assert Session.valid_snapshot?(snap)
     assert dropped.bulbs == [:m2]
-    assert Enum.sort(dropped.dests) == Enum.sort([{:zone, 1}, @n4])
+    assert Enum.sort(dropped.dests) == Enum.sort([{:zone, 1}, {:node, "m5"}])
     assert Session.salvage_snapshot(:garbage) == :error
     assert Session.salvage_snapshot(%{bulbs: [], dests: %{}}) == :error
+  end
+
+  # A dest's member that isn't a MAC is a bulb nothing can restore: the
+  # dest is dropped whole, never streamed with its membership cut down.
+  test "salvage_snapshot/1 drops a dest with a member that isn't a MAC" do
+    term = %{bulbs: %{"m1" => :s1, :m2 => :s2}, dests: %{@g => ["m1", :m2], @n4 => ["m1"]}}
+
+    assert {:ok, snap, dropped} = Session.salvage_snapshot(term)
+    assert snap == %{bulbs: %{"m1" => :s1}, dests: %{@n4 => ["m1"]}}
+    assert dropped == %{bulbs: [:m2], dests: [@g]}
+
+    # Nor does an improper member list crash either check.
+    improper = %{bulbs: %{"m1" => :s1}, dests: %{@g => ["m1" | :m2]}}
+    refute Session.valid_snapshot?(improper)
+    assert {:ok, %{dests: %{}}, %{dests: [@g]}} = Session.salvage_snapshot(improper)
+  end
+
+  test "a salvaged snapshot never streams a dest it dropped; its bulbs are restored" do
+    term = %{bulbs: %{"m1" => :s1, "m2" => :s2, :m3 => :s3}, dests: %{@g => ["m1", "m2", :m3]}}
+    {:ok, snap, _dropped} = Session.salvage_snapshot(term)
+    assert snap.bulbs == %{"m1" => :s1, "m2" => :s2}
+    {:ok, s, [{:restore, _id, ^snap}]} = Session.recover(snap, [@g, @n4], 0, mesh_up?: true)
+    assert Session.active_dests(s) == []
+    assert {_, []} = Session.handle(s, {:frame, [{@g, @red}]}, 10)
+  end
+
+  test "carry_over/2 keeps an idle session's hold-off, not its held frame" do
+    {:ok, old} = Session.new([@g], mesh_up?: true)
+    {:ok, new} = Session.new([@n4], mesh_up?: true, silence_ms: 9_000)
+
+    old = %{
+      old
+      | retry_at: 5_000,
+        holdoff: 4_000,
+        entered_at: 100,
+        ended_at: 1_000,
+        last_restore_at: 900,
+        deferred: {1_000, [{@g, @red}]}
+    }
+
+    carried = Session.carry_over(new, old)
+    assert Session.holdoff_until(carried, 1_000) == Session.holdoff_until(old, 1_000)
+
+    assert %{retry_at: 5_000, holdoff: 4_000, entered_at: 100, ended_at: 1_000} = carried
+    assert %{last_restore_at: 900, deferred: nil, silence_ms: 9_000} = carried
+    assert Session.carry_over(new, %{old | phase: :streaming}) == new
   end
 
   test "valid_snapshot?/1" do

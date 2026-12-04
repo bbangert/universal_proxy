@@ -8,7 +8,8 @@ defmodule UniversalProxy.LedStream.Session do
         │                 ▼  no new entry for retry_ms)                │ E1.31 terminated,
         └──restore confirmed── :restoring ◄────────────────────────────┘ or silence_ms
                                │   ▲
-                               └───┘ a frame resumes :streaming (same snapshot)
+                               └───┘ a frame resumes :streaming (same snapshot;
+                                     never one from recover/4)
 
   `handle/3` takes an event and `now` (integer ms, monotonic) and
   returns the new session and a list of **effects** for the caller (the
@@ -56,9 +57,12 @@ defmodule UniversalProxy.LedStream.Session do
     * The snapshot is persisted before the first music frame, cleared
       only after the restore is confirmed (or when entry fails, before
       anything was sent). `recover/4` (boot, or the Hub restarting with a
-      persisted snapshot) enters `:restoring` and never snapshots again,
-      so frames that arrive first resume `:streaming` against the
-      original snapshot.
+      persisted snapshot) enters `:restoring` and only restores: frames
+      never resume `:streaming` against that snapshot (a group's members
+      may have changed since), and the first frame after the restore
+      snapshots afresh. So does a stream that ended with the mesh down,
+      or whose mesh went down before its restore was confirmed (a mesh
+      cleared and uploaded again may group the bulbs differently).
     * The stream ends on `:terminated` (the caller decides when a source
       has terminated: see `SourceArbiter`) or when no frame arrived for
       `silence_ms` (default 2 500). The restore then waits
@@ -172,6 +176,7 @@ defmodule UniversalProxy.LedStream.Session do
           entered_at: integer() | nil,
           ended_at: integer() | nil,
           deferred: nil | {[{dest(), rgb()}], integer()},
+          restore_only?: boolean(),
           next_id: id()
         }
 
@@ -199,6 +204,7 @@ defmodule UniversalProxy.LedStream.Session do
             entered_at: nil,
             ended_at: nil,
             deferred: nil,
+            restore_only?: false,
             next_id: 1
 
   @timers [
@@ -243,8 +249,10 @@ defmodule UniversalProxy.LedStream.Session do
 
   @doc """
   Boot recovery at `now` with a persisted `snapshot`: `:restoring`,
-  restoring at once if `mesh_up?` (else when the mesh comes up). It never
-  snapshots again: frames resume streaming against `snapshot`. A snapshot
+  restoring at once if `mesh_up?` (else when the mesh comes up). Frames
+  never resume streaming against `snapshot`: the mesh (a group's
+  members) may have changed since it was taken, so it is only restored,
+  and the first frame after that snapshots afresh. A snapshot
   with no bulbs left is just cleared. `{:error, :bad_snapshot}` for a
   term that isn't a snapshot.
 
@@ -263,12 +271,34 @@ defmodule UniversalProxy.LedStream.Session do
       else
         last = Keyword.get(opts, :last_restore_at)
         s = %{s | last_restore_at: if(is_integer(last), do: min(last, now))}
-        s = put_snapshot(%{s | phase: :restoring}, snapshot)
+        s = put_snapshot(%{s | phase: :restoring, restore_only?: true}, snapshot)
         {s, effects} = begin_restore(s, now, spaced(s, now), [])
         {:ok, s, effects}
       end
     end
   end
+
+  @doc """
+  An idle session `new` (new dests or options) that keeps the hold-off
+  of the idle session `old` it replaces: when the next entry may start,
+  the churn that doubles it, and when the last restore was issued. A
+  frame held from the hold-off is not kept: it was mapped for `old`'s
+  dests (the stream's next frame is held again). Either one not idle:
+  `new` as it is.
+  """
+  @spec carry_over(t(), t()) :: t()
+  def carry_over(%__MODULE__{phase: :idle} = new, %__MODULE__{phase: :idle} = old) do
+    %{
+      new
+      | retry_at: old.retry_at,
+        holdoff: old.holdoff,
+        entered_at: old.entered_at,
+        ended_at: old.ended_at,
+        last_restore_at: old.last_restore_at
+    }
+  end
+
+  def carry_over(%__MODULE__{} = new, %__MODULE__{}), do: new
 
   @doc "The current phase."
   @spec phase(t()) :: phase()
@@ -354,18 +384,20 @@ defmodule UniversalProxy.LedStream.Session do
   @spec valid_snapshot?(term()) :: boolean()
   def valid_snapshot?(%{bulbs: bulbs, dests: dests}) when is_map(bulbs) and is_map(dests) do
     Enum.all?(bulbs, fn {mac, _state} -> is_binary(mac) end) and
-      Enum.all?(dests, fn {dest, macs} ->
-        valid_dest?(dest) and is_list(macs) and Enum.all?(macs, &is_binary/1)
-      end)
+      Enum.all?(dests, fn {dest, macs} -> valid_dest?(dest) and macs?(macs) end)
   end
 
   def valid_snapshot?(_term), do: false
 
   @doc """
   The usable part of a stored term that fails `valid_snapshot?/1`: the
-  bulbs keyed by a MAC string and the dests that are valid, each with its
-  MAC strings. Restoring those is safe (a bulb no dest reaches any more is
-  still restored, as a released one). `{:ok, snapshot, dropped}`, where
+  bulbs keyed by a MAC string and the dests that are valid with only MAC
+  strings for members. A dest with any other member is dropped whole:
+  that member is a bulb nothing can restore, and streaming the dest
+  again would put it in music mode with no snapshot. Restoring the rest
+  is safe (a bulb no dest reaches any more is still restored, and never
+  streamed: a recovered snapshot is only restored).
+  `{:ok, snapshot, dropped}`, where
   `dropped` lists what was left out (`%{bulbs: [key], dests: [dest]}`),
   or `:error` for a term with no `bulbs`/`dests` maps at all.
   """
@@ -375,9 +407,9 @@ defmodule UniversalProxy.LedStream.Session do
     {good_bulbs, bad_bulbs} = Enum.split_with(bulbs, fn {mac, _state} -> is_binary(mac) end)
 
     {good_dests, bad_dests} =
-      Enum.split_with(dests, fn {dest, macs} -> valid_dest?(dest) and is_list(macs) end)
+      Enum.split_with(dests, fn {dest, macs} -> valid_dest?(dest) and macs?(macs) end)
 
-    dests = Map.new(good_dests, fn {dest, macs} -> {dest, Enum.filter(macs, &is_binary/1)} end)
+    dests = Map.new(good_dests)
 
     dropped = %{
       bulbs: Enum.map(bad_bulbs, &elem(&1, 0)),
@@ -388,6 +420,11 @@ defmodule UniversalProxy.LedStream.Session do
   end
 
   def salvage_snapshot(_term), do: :error
+
+  # A proper list of MAC strings (a stored term may be anything).
+  defp macs?([]), do: true
+  defp macs?([mac | rest]) when is_binary(mac), do: macs?(rest)
+  defp macs?(_other), do: false
 
   defp valid_dest?(:broadcast), do: true
   defp valid_dest?({:node, who}), do: is_binary(who)
@@ -641,8 +678,13 @@ defmodule UniversalProxy.LedStream.Session do
   defp restoring(%{restore: %{id: id} = restore} = s, {:restore_failed, id, _reason}, now),
     do: {%{s | restore: %{restore | id: nil, issued?: false, not_before: retry_at(s, now)}}, []}
 
+  # A recovered snapshot, or one the mesh went down under (its groups may
+  # have changed meanwhile), is restored, never resumed.
+  defp restoring(%{restore_only?: true} = s, {:frame, _mapped}, _now), do: {s, []}
+
   # Bulbs no active dest covers (the rest of a group released while
   # restoring) get their own restore: streaming won't touch them again.
+
   defp restoring(%{restore: restore} = s, {:frame, mapped}, now) do
     cancel = if restore.issued?, do: [{:cancel_restore, restore.id}], else: []
     s = %{s | phase: :streaming, restore: nil, last_frame_at: now}
@@ -680,6 +722,7 @@ defmodule UniversalProxy.LedStream.Session do
   end
 
   defp mesh(%{phase: :restoring} = s, :up, now), do: maybe_issue(s, now, [])
+  defp mesh(%{phase: :restoring} = s, :down, _now), do: {%{s | restore_only?: true}, []}
   defp mesh(%{phase: :idle} = s, :down, _now), do: {%{s | deferred: nil}, []}
   defp mesh(s, _change, _now), do: {s, []}
 
@@ -712,7 +755,15 @@ defmodule UniversalProxy.LedStream.Session do
   defp end_stream(s, now) do
     not_before = spaced(s, now + s.restore_grace_ms)
     effects = [:stop_sending | cancel_side(s)]
-    s = %{s | phase: :restoring, side: [], side_hold: hold_side(s, now)}
+
+    s = %{
+      s
+      | phase: :restoring,
+        side: [],
+        side_hold: hold_side(s, now),
+        restore_only?: s.restore_only? or not s.mesh_up?
+    }
+
     begin_restore(s, now, not_before, effects)
   end
 
@@ -861,7 +912,8 @@ defmodule UniversalProxy.LedStream.Session do
         active_set: MapSet.new(),
         persist: nil,
         side: [],
-        side_hold: %{}
+        side_hold: %{},
+        restore_only?: false
     }
 
   # A persist after a failed one keeps its backoff.

@@ -1971,6 +1971,9 @@ defmodule UniversalProxyWeb.TuyaMeshComponent do
   defp upload_error(:external_client_failure), do: "The upload failed. Try again."
 
   # TuyaMesh.preview/1 and upload/2
+  defp upload_error(:led_stream_active),
+    do: "An LED stream is using the bulbs. Upload the dump once it has ended."
+
   defp upload_error({:invalid_inventory, reason}),
     do: "That file isn't a usable mesh dump: " <> inventory_error(reason)
 
@@ -2019,6 +2022,10 @@ defmodule UniversalProxyWeb.TuyaMeshComponent do
 
   defp group_error(:unknown_bulb, _socket), do: "That bulb is no longer in the mesh."
   defp group_error(:not_member, _socket), do: "That bulb isn't in the group any more."
+
+  defp group_error(:led_stream_active, _socket),
+    do: "An LED stream is using the bulbs. Try again once it has ended."
+
   defp group_error(reason, _socket), do: change_error(reason)
 
   defp inventory_error(:too_large), do: "it is larger than 64 KB."

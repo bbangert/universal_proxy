@@ -194,8 +194,8 @@ defmodule UniversalProxy.TuyaMesh.Commander do
 
   An LED stream Hub drives bulbs in music mode (DP2 3, colours on DP13)
   outside this process, so their views here keep the pre-stream state. It
-  reports which bulbs it holds with `streaming/2` (`held`: in a stream or
-  awaiting its restore; `streaming`: streaming now, pushed with the
+  reports which bulbs it holds with `streaming/2` (`held`: in a stream's
+  snapshot, from when it was taken until its restore; `streaming`: streaming now, pushed with the
   effect "Streaming"), along with its pid (`:owner`) and how to ask it to
   let bulbs go (`:release`); the views are what its `led_snapshot/3`
   reads. This module knows the Hub only through that report.
@@ -250,7 +250,11 @@ defmodule UniversalProxy.TuyaMesh.Commander do
     * **A restarted Commander** starts with nothing held, released or
       owed: like every other queued command, what was waiting is lost.
       The Hub's next overlay report (every few seconds) holds its bulbs
-      again.
+      again. An HA command received since it started makes a restore of
+      a bulb no stream took here stale (the stream that took it is
+      older), and that bulb is taken back from the Hub, as after a cold
+      boot, when the Hub's recovered snapshot is older than every
+      command.
   """
 
   use GenServer
@@ -294,6 +298,20 @@ defmodule UniversalProxy.TuyaMesh.Commander do
 
   @typedoc "How a Hub is asked to let bulbs go (see `streaming/2`)."
   @type release :: ([String.t()], reply_to() -> any())
+
+  @doc """
+  Whether an LED stream holds any bulb (from its snapshot to its restore):
+  it streams one, or holds one still in the inventory (a mesh cleared
+  under a stream that ended can't hold up the next upload while the
+  restore waits for it); `false` when the Commander isn't running
+  (CLAUDE.md `catch :exit`).
+  """
+  @spec led_holding?(GenServer.server()) :: boolean()
+  def led_holding?(server \\ __MODULE__) do
+    GenServer.call(server, :led_holding?)
+  catch
+    :exit, _ -> false
+  end
 
   @doc """
   The kept DP state (`Commands.snapshot_dps/1`) of each of `macs`, for
@@ -472,6 +490,11 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   def handle_cast(_msg, state), do: {:noreply, state}
 
   @impl GenServer
+  def handle_call(:led_holding?, _from, state) do
+    present = in_mesh(state)
+    {:reply, LedOverride.holding?(state.led, &(present.(&1) == :gone)), state}
+  end
+
   def handle_call({:led_snapshot, macs}, _from, state) do
     {led, owed} = LedOverride.snapshot(state.led, macs)
     state = %{state | led: led}

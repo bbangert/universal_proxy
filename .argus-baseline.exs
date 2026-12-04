@@ -331,5 +331,15 @@
       "UniversalProxy.MilkDrop.Index registers with UniversalProxy.MilkDrop.Store when it starts, and UniversalProxy.MilkDrop.Store keeps a monitor or link for it. Both are children of the one_for_one supervisor UniversalProxy.MilkDrop.Supervisor, which restarts either alone. When UniversalProxy.MilkDrop.Store restarts, its init/1 starts it afresh without what UniversalProxy.MilkDrop.Index put there, and UniversalProxy.MilkDrop.Index, which is not restarted with it, never registers again. When UniversalProxy.MilkDrop.Index restarts, it registers a second time beside what its old process left.",
     reason:
       "False positive: Index only reads the Store (settings/1, selection/1, skipped/2) and subscribes to its PubSub topics; the Store's monitor is for the in-flight record's owner (mark_in_flight/5's caller, Display.MilkDrop), never Index. A Store restart loses nothing of Index's: every successful table open (start or retry) broadcasts {:milkdrop_store, :opened}, on which Index re-reads all Store state (index_test 're-reads the Store when its table opens'); a restarted Index subscribes and reads afresh, holding nothing in the Store."
+  },
+  %{
+    analysis: "mailbox",
+    file: "lib/universal_proxy/led_stream/backend/tuya_mesh.ex",
+    title: "Entry dropped while its process stays monitored",
+    at_label: "monitored here; the entry is dropped elsewhere",
+    detail:
+      "UniversalProxy.LedStream.Backend.TuyaMesh.restore/3 runs again and again: each run monitors a process and records it in UniversalProxy.LedStream.Backend.TuyaMesh. Another of UniversalProxy.LedStream.Backend.TuyaMesh's callbacks drops that record while the process may still be alive (a delete, an unsubscribe, a reset) and does not demonitor it. The monitor outlives the entry it stood for: when the same process registers again it is monitored again, and the old monitors pile up until it exits.",
+    reason:
+      "False positive: the back end is a stateless callback module run in the Hub's process; restore/3 returns its monitor on the Commander to the Hub, which keeps it in its restores map and demonitors it (with :flush) wherever that entry is dropped: on the answer, a cancel, a timeout, a rebuild, or the monitor's own DOWN. The record cancel_restore/2 drops is the Commander's reply_to, which never held the monitor. Restore ids are fresh per session (Session.take_id/1), so no entry is overwritten. hub_test 'no restore leaves its monitor behind' checks the Hub's monitors through answer, timeout and cancel."
   }
 ]

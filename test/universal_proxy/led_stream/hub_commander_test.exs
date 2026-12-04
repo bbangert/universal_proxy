@@ -1,0 +1,575 @@
+defmodule UniversalProxy.LedStream.HubCommanderTest do
+  # The Hub and its Tuya back end against the real Commander (and its
+  # `LedOverride`): only Lights and the Resolver are stand-ins.
+  use ExUnit.Case, async: true
+
+  @moduletag :capture_log
+  @moduletag :tmp_dir
+
+  alias Espex.Proto.LightCommandRequest, as: Req
+  alias UniversalProxy.LedStream.{Backend, Hub, Store}
+  alias UniversalProxy.TuyaMesh.{Commander, Commands, LedOverride}
+
+  @a "DC23530FB34A"
+  @b "DC23533FCD62"
+  @c "DC2353000001"
+  @group {:group, 1}
+  @settings %{min_mireds: 154, max_mireds: 370, invert: false}
+  @ids %{{:bulb, @a} => 5, {:bulb, @b} => 7, {:bulb, @c} => 8, {:group, 1} => 6}
+  @state_a %{1 => true, 2 => 0, 3 => 500, 4 => 200}
+  @state_b %{1 => true, 2 => 1, 11 => <<120::16, 100, 80>>}
+  @state_c %{1 => false, 2 => 0}
+  @saved %{@a => @state_a, @b => @state_b, @c => @state_c}
+
+  # The Commander's Lights: every bulb frame goes to the test, refused
+  # for capacity while the Agent says so (the refused ones are kept
+  # there), rejected outright for a bulb in its `fail` list.
+  defmodule FakeLights do
+    def set(mac, batch, opts), do: frame(opts, mac, {:set, mac, batch})
+    def group_set(gid, batch, opts), do: frame(opts, nil, {:group_set, gid, batch})
+    def all(_opts), do: {:error, :not_here}
+    def status(_mac, _opts), do: {:ok, %{dps: %{}}}
+
+    defp frame(opts, mac, frame) do
+      server = Keyword.fetch!(opts, :server)
+      %{test: test, refuse?: refuse?, fail: fail} = Agent.get(server, & &1)
+
+      cond do
+        refuse? ->
+          Agent.update(server, &%{&1 | refused: [frame | &1.refused]})
+          {:error, :queue_full}
+
+        mac in fail ->
+          {:error, :rejected}
+
+        true ->
+          send(test, {:lights, frame})
+          :ok
+      end
+    end
+  end
+
+  # The Resolver (`:status`) and Lights' stream server (`{:stream, …}`):
+  # every frame is answered and aired at once, and reported to the test.
+  defmodule FakeMesh do
+    use GenServer
+
+    def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
+
+    @impl true
+    def init(opts), do: {:ok, Map.new(opts)}
+
+    @impl true
+    def handle_call(:status, _from, s) do
+      status = %{
+        state: :running,
+        lights_running: true,
+        radio: %{ready: true},
+        bulbs: for(mac <- s.macs, do: %{mac: mac, label: nil}),
+        groups: [%{local_id: 1, name: "all", members: s.macs}]
+      }
+
+      {:reply, status, s}
+    end
+
+    def handle_call(:groups, _from, s),
+      do: {:reply, {:ok, %{groups: [%{local_id: 1, holders: s.macs}]}}, s}
+
+    def handle_call({:macs, macs}, _from, s), do: {:reply, :ok, %{s | macs: macs}}
+
+    def handle_call({:stream, dest, _dps, _window_ms, {pid, ref}}, _from, s) do
+      send(s.test, {:mesh, :stream, dest})
+      send(pid, {:radio_tx, ref, :aired})
+      {:reply, {:ok, 1}, s}
+    end
+  end
+
+  setup %{tmp_dir: tmp_dir} do
+    test = self()
+    pubsub = :"led_hc_pubsub_#{System.unique_integer([:positive])}"
+    start_supervised!({Phoenix.PubSub, name: pubsub})
+    tasks = start_supervised!({Task.Supervisor, []})
+    mesh = start_supervised!({FakeMesh, test: test, macs: [@a, @b, @c]})
+    # Presence: its casts are ignored.
+    quiet = start_supervised!({Task, fn -> Process.sleep(:infinity) end}, id: :quiet)
+
+    lights =
+      start_supervised!(
+        {Agent, fn -> %{test: test, refuse?: false, refused: [], fail: []} end},
+        id: :lights
+      )
+
+    # The bulbs in the stored inventory, as the Commander reads them.
+    inventory = start_supervised!({Agent, fn -> {:ok, [@a, @b, @c]} end}, id: :inventory)
+
+    store =
+      start_supervised!(
+        {Store,
+         name: nil,
+         table: :"led_hc_#{System.unique_integer([:positive])}",
+         dets_path: Path.join(tmp_dir, "led.dets"),
+         pubsub: pubsub}
+      )
+
+    # A quiet stream stays up for the length of any test.
+    :ok =
+      Store.put_settings(
+        %{pixel_map: %{mode: :map, pixels: [@group]}, silence_ms: 60_000},
+        store
+      )
+
+    commander_opts =
+      [
+        name: nil,
+        lights: FakeLights,
+        lights_opts: [server: lights],
+        members: fn
+          1 -> {:ok, [@a, @b, @c]}
+          _ -> :error
+        end,
+        device_ids: fn -> @ids end,
+        inventory: fn -> Agent.get(inventory, & &1) end,
+        saved_states: fn -> @saved end,
+        save_state: fn _mac, _dps -> :ok end,
+        states_table: false,
+        push: fn _response -> :ok end,
+        radio_status: fn -> {:ok, %{queued: 0}} end,
+        radio_poll_ms: 10,
+        push_debounce_ms: 60_000,
+        settings: fn -> @settings end,
+        subscribe: false,
+        window_ms: 20,
+        retry_ms: 1,
+        max_retry_ms: 5,
+        followup_gap_ms: 0,
+        max_followups: 0,
+        presence: quiet,
+        # The Hub answers a release by message: a long wait costs nothing.
+        release_timeout_ms: 2_000,
+        owed_retry_ms: 20
+      ]
+
+    commander =
+      start_supervised!(%{id: :commander, start: {Commander, :start_link, [commander_opts]}})
+
+    backend =
+      {Backend.TuyaMesh,
+       resolver: mesh,
+       commander: commander,
+       lights: mesh,
+       presence: quiet,
+       pubsub: pubsub,
+       task_supervisor: tasks}
+
+    %{
+      store: store,
+      pubsub: pubsub,
+      mesh: mesh,
+      commander: commander,
+      lights: lights,
+      inventory: inventory,
+      backend: backend
+    }
+  end
+
+  # Supervised, so it stops before the Store and PubSub; temporary, as
+  # some tests kill it. Frames reach it by its name.
+  defp start_hub(ctx, session_opts \\ []) do
+    name = :"led_hc_hub_#{System.unique_integer([:positive])}"
+
+    opts = [
+      name: name,
+      backend: ctx.backend,
+      store: ctx.store,
+      pubsub: ctx.pubsub,
+      session_opts:
+        Keyword.merge(
+          [
+            restore_grace_ms: 0,
+            restore_interval_ms: 0,
+            retry_ms: 50,
+            holdoff_ms: 50,
+            max_holdoff_ms: 1_000
+          ],
+          session_opts
+        ),
+      overlay_interval_ms: 20
+    ]
+
+    start_supervised!(%{id: name, start: {Hub, :start_link, [opts]}, restart: :temporary})
+  end
+
+  defp name_of(hub), do: elem(Process.info(hub, :registered_name), 1)
+
+  # Frames until the group streams and the Commander holds every bulb.
+  defp streaming(ctx, hub) do
+    wait_until(fn ->
+      Hub.frame(<<255, 0, 0>>, name_of(hub))
+      match?(%{phase: :streaming}, Hub.status(hub))
+    end)
+
+    assert_receive {:mesh, :stream, @group}, 2_000
+    wait_until(fn -> Enum.all?([@a, @b, @c], &LedOverride.owner_holds?(led(ctx), &1)) end)
+  end
+
+  defp led(ctx), do: :sys.get_state(ctx.commander).led
+
+  defp command(ctx, target, request) do
+    Commander.command(
+      %{
+        target: target,
+        key: 77,
+        device_id: Map.fetch!(@ids, target),
+        settings: @settings,
+        request: request
+      },
+      ctx.commander
+    )
+  end
+
+  defp off, do: %Req{has_state: true, state: false}
+  defp on, do: %Req{has_state: true, state: true}
+
+  # Every bulb frame so far: {mac, batch}, in order.
+  defp sets(acc \\ []) do
+    receive do
+      {:lights, {:set, mac, batch}} -> sets([{mac, batch} | acc])
+    after
+      0 -> Enum.reverse(acc)
+    end
+  end
+
+  # What a bulb shows after `sets` (each frame's values over the last).
+  defp shown(sets, mac) do
+    for({^mac, batch} <- sets, do: batch) |> Enum.reduce(%{}, &Map.merge(&2, Map.new(&1)))
+  end
+
+  defp restored(dps), do: dps |> Commands.restore_batches() |> List.flatten() |> Map.new()
+
+  # Nothing held, owed or awaited, and no job left.
+  defp settled(ctx) do
+    wait_until(fn ->
+      state = :sys.get_state(ctx.commander)
+      state.jobs == %{} and LedOverride.idle?(state.led)
+    end)
+  end
+
+  defp wait_until(fun, deadline \\ System.monotonic_time(:millisecond) + 5_000) do
+    cond do
+      fun.() ->
+        :ok
+
+      System.monotonic_time(:millisecond) > deadline ->
+        flunk("condition never met")
+
+      true ->
+        Process.sleep(10)
+        wait_until(fun, deadline)
+    end
+  end
+
+  # The first traced message the Hub received that matches, in order.
+  defp hub_heard(hub, match?) do
+    receive do
+      {:trace, ^hub, :receive, message} ->
+        if match?.(message), do: message, else: hub_heard(hub, match?)
+    after
+      2_000 -> flunk("the Hub never heard it")
+    end
+  end
+
+  # A's frames so far, flattened, taken out of the mailbox (others stay).
+  defp a_frames(acc \\ []) do
+    receive do
+      {:lights, {:set, @a, batch}} -> a_frames(acc ++ batch)
+    after
+      0 -> acc
+    end
+  end
+
+  defp flush_mesh do
+    receive do
+      {:mesh, _, _} -> flush_mesh()
+    after
+      0 -> :ok
+    end
+  end
+
+  test "an HA command on one bulb of a streamed group: it is released, the rest restored here",
+       ctx do
+    hub = start_hub(ctx)
+    streaming(ctx, hub)
+    sets()
+
+    command(ctx, {:bulb, @a}, off())
+
+    # The Hub stops streaming the group; B and C get their pre-stream
+    # states from the Hub's own restore; A gets HA's command over its own.
+    wait_until(fn -> match?(%{active_dests: []}, Hub.status(hub)) end)
+    wait_until(fn -> not LedOverride.owner_holds?(led(ctx), @b) end)
+    settled(ctx)
+    sent = sets()
+
+    assert shown(sent, @b) == restored(@state_b)
+    assert shown(sent, @c) == restored(@state_c)
+    assert %{on: false} = shown(sent, @a)
+
+    # Anything the Hub asked of Lights before is in: then nothing new.
+    :sys.get_state(ctx.mesh)
+    flush_mesh()
+    Hub.frame(<<0, 255, 0>>, name_of(hub))
+    Hub.status(hub)
+    refute_receive {:mesh, :stream, _}, 100
+  end
+
+  test "a Hub killed mid-stream: the Commander restores its bulbs; a later HA command stands",
+       ctx do
+    hub = start_hub(ctx)
+    streaming(ctx, hub)
+    sets()
+
+    Process.exit(hub, :kill)
+    settled(ctx)
+    sent = sets()
+    for {mac, dps} <- @saved, do: assert(shown(sent, mac) == restored(dps))
+
+    command(ctx, {:bulb, @a}, off())
+    settled(ctx)
+    assert %{on: false} = shown(sets(), @a)
+
+    # The next Hub restores the snapshot it finds; A's restore is stale
+    # (HA commanded it since the stream took it) and never sent.
+    hub2 = start_hub(ctx)
+    wait_until(fn -> Store.snapshot(ctx.store) == {:ok, nil} end)
+    assert %{phase: :idle} = Hub.status(hub2)
+    settled(ctx)
+    sent = sets()
+
+    refute Enum.any?(for {@a, batch} <- sent, do: Keyword.get(batch, :on) == true)
+    # B and C, never commanded, get their (unchanged) state again.
+    assert shown(sent, @b) == restored(@state_b)
+    assert shown(sent, @c) == restored(@state_c)
+  end
+
+  test "a restore an HA command supersedes is answered :ok and never sent", ctx do
+    hub = start_hub(ctx)
+    streaming(ctx, hub)
+    sets()
+
+    Agent.update(ctx.lights, &%{&1 | refuse?: true})
+    Hub.terminated(hub)
+    wait_until(fn -> LedOverride.restore_askers(led(ctx)) != [] end)
+
+    # What the Hub is told, in order.
+    1 = :erlang.trace(hub, true, [:receive])
+    command(ctx, @group, on())
+
+    # The Hub's restore is answered :ok (HA's command took every bulb
+    # over) before a single frame went out, and before the Hub is asked
+    # to let the bulbs go.
+    assert {{:led_stream_restore, _gen, _id}, :ok} =
+             hub_heard(hub, fn
+               {{:led_stream_restore, _, _}, _answer} -> true
+               {:"$gen_cast", {:release, _, _}} -> true
+               _other -> false
+             end)
+
+    wait_until(fn -> Store.snapshot(ctx.store) == {:ok, nil} end)
+    assert %{phase: :idle} = Hub.status(hub)
+    # The Commander was trying all along: Lights refused it.
+    assert Agent.get(ctx.lights, & &1.refused) != []
+
+    Agent.update(ctx.lights, &%{&1 | refuse?: false})
+    settled(ctx)
+    sent = sets()
+
+    # What went out once Lights took frames: HA's command, never a
+    # restore (C's turns it off).
+    for mac <- [@a, @b, @c] do
+      assert %{on: true} = shown(sent, mac)
+      refute Enum.any?(for {^mac, batch} <- sent, do: Keyword.get(batch, :on) == false)
+    end
+  end
+
+  test "an HA brightness on a held bulb: released, out of music mode at that brightness", ctx do
+    hub = start_hub(ctx)
+    streaming(ctx, hub)
+    sets()
+
+    command(ctx, {:bulb, @a}, %Req{has_brightness: true, brightness: 1.0})
+    wait_until(fn -> match?(%{active_dests: []}, Hub.status(hub)) end)
+    settled(ctx)
+
+    # The full pre-stream state (a mode, so out of music mode) with the
+    # requested brightness over it.
+    assert shown(sets(), @a) == Map.put(restored(@state_a), :brightness, 1_000)
+  end
+
+  test "a restore failing while the inventory can't be read is retried until it lands", ctx do
+    hub = start_hub(ctx)
+    streaming(ctx, hub)
+    sets()
+
+    Agent.update(ctx.inventory, fn _ -> {:error, :not_running} end)
+    1 = :erlang.trace(hub, true, [:receive])
+    Hub.terminated(hub)
+
+    assert {{:led_stream_restore, _gen, _id}, {:error, {:failed, failed}}} =
+             hub_heard(hub, &match?({{:led_stream_restore, _, _}, _}, &1))
+
+    assert Enum.sort(failed) == Enum.sort([@a, @b, @c])
+    assert sets() == []
+    assert {:ok, %{bulbs: _}} = Store.snapshot(ctx.store)
+
+    Agent.update(ctx.inventory, fn _ -> {:ok, [@a, @b, @c]} end)
+    wait_until(fn -> Store.snapshot(ctx.store) == {:ok, nil} end)
+    assert %{phase: :idle} = Hub.status(hub)
+    settled(ctx)
+    sent = sets()
+    for {mac, dps} <- @saved, do: assert(shown(sent, mac) == restored(dps))
+  end
+
+  # A mesh with no bulb yet: no stream to nothing; the snapshot is taken
+  # again once the bulbs are there, and they are streamed.
+  test "no bulb to snapshot: held off, streamed once the bulbs appear", ctx do
+    :ok = GenServer.call(ctx.mesh, {:macs, []})
+    hub = start_hub(ctx)
+    wait_until(fn -> match?(%{recovered?: true}, Hub.status(hub)) end)
+    1 = :erlang.trace(hub, true, [:receive])
+    Hub.frame(<<255, 0, 0>>, name_of(hub))
+    assert {_tag, {:error, :no_bulbs}} = hub_heard(hub, &match?({_, {:error, :no_bulbs}}, &1))
+    assert %{phase: :idle} = Hub.status(hub)
+    assert Store.snapshot(ctx.store) == {:ok, nil}
+
+    :ok = GenServer.call(ctx.mesh, {:macs, [@a, @b, @c]})
+    streaming(ctx, hub)
+    assert {:ok, %{bulbs: bulbs}} = Store.snapshot(ctx.store)
+    assert Enum.sort(Map.keys(bulbs)) == Enum.sort([@a, @b, @c])
+  end
+
+  # A restore answered {:failed, macs} is sent again whole: safe, as a
+  # bulb HA commanded meanwhile has a stale restore the Commander skips,
+  # and one restored already gets the same state again.
+  test "a partly failed restore is retried; a bulb HA commanded meanwhile keeps the command",
+       ctx do
+    hub = start_hub(ctx, retry_ms: 500)
+    streaming(ctx, hub)
+    sets()
+
+    Agent.update(ctx.lights, &%{&1 | fail: [@b]})
+    1 = :erlang.trace(hub, true, [:receive])
+    Hub.terminated(hub)
+
+    assert {{:led_stream_restore, _gen, _id}, {:error, {:failed, [@b]}}} =
+             hub_heard(hub, &match?({{:led_stream_restore, _, _}, _}, &1))
+
+    assert {:ok, %{bulbs: _}} = Store.snapshot(ctx.store)
+    command(ctx, {:bulb, @a}, off())
+    wait_until(fn -> {:on, false} in a_frames() end)
+
+    Agent.update(ctx.lights, &%{&1 | fail: []})
+    wait_until(fn -> Store.snapshot(ctx.store) == {:ok, nil} end)
+    settled(ctx)
+    sent = sets()
+
+    assert shown(sent, @a) == %{}
+    assert shown(sent, @b) == restored(@state_b)
+  end
+
+  # A cold boot: the stream that left the snapshot is older than this
+  # Commander, and HA commands A before the Hub can read the Store.
+  test "a command before boot recovery reads the Store stands over its restore", ctx do
+    :ok = Store.put_snapshot(%{bulbs: @saved, dests: %{@group => [@a, @b, @c]}}, ctx.store)
+    :ok = :sys.suspend(ctx.store)
+    hub = start_hub(ctx)
+
+    command(ctx, {:bulb, @a}, off())
+    settled(ctx)
+    assert %{on: false} = shown(sets(), @a)
+
+    :ok = :sys.resume(ctx.store)
+    wait_until(fn -> Store.snapshot(ctx.store) == {:ok, nil} end)
+    assert %{phase: :idle} = Hub.status(hub)
+    settled(ctx)
+    sent = sets()
+
+    # HA's off stands: taken back from the recovering Hub, never turned on.
+    refute Enum.any?(for {@a, batch} <- sent, do: Keyword.get(batch, :on) == true)
+    assert shown(sent, @b) == restored(@state_b)
+    assert shown(sent, @c) == restored(@state_c)
+  end
+
+  # Clearing the mesh takes every bulb out of the inventory and the mesh
+  # down: whatever phase the stream was in, once its sender stops the
+  # guard on mesh edits lets go, so a new mesh can be uploaded.
+  for phase <- [:streaming, :restoring, :entering] do
+    test "a mesh cleared while #{phase}: once the sender stops, an upload is accepted", ctx do
+      hub = start_hub(ctx)
+      enter_phase(ctx, hub, unquote(phase))
+      assert Commander.led_holding?(ctx.commander)
+
+      clear_mesh(ctx)
+      if unquote(phase) == :entering, do: :ok = :sys.resume(ctx.store)
+      # While it still streams, the guard stands.
+      if unquote(phase) == :streaming, do: assert(Commander.led_holding?(ctx.commander))
+      Hub.terminated(hub)
+
+      wait_until(fn -> not Commander.led_holding?(ctx.commander) end)
+      assert {:ok, :new_mesh} = upload(ctx)
+    end
+  end
+
+  defp enter_phase(ctx, hub, :streaming), do: streaming(ctx, hub)
+
+  defp enter_phase(ctx, hub, :restoring) do
+    streaming(ctx, hub)
+    Hub.terminated(hub)
+    wait_until(fn -> match?(%{phase: :restoring}, Hub.status(hub)) end)
+  end
+
+  # The snapshot taken, its write held up.
+  defp enter_phase(ctx, hub, :entering) do
+    wait_until(fn -> match?(%{recovered?: true, mesh_up?: true}, Hub.status(hub)) end)
+    :ok = :sys.suspend(ctx.store)
+
+    wait_until(fn ->
+      Hub.frame(<<255, 0, 0>>, name_of(hub))
+      match?(%{held: [_ | _]}, :sys.get_state(hub).overlay)
+    end)
+
+    wait_until(fn -> Commander.led_holding?(ctx.commander) end)
+  end
+
+  # As `TuyaMesh.clear/1` leaves it: no bulbs stored, the mesh stopped.
+  defp clear_mesh(ctx) do
+    Agent.update(ctx.inventory, fn _ -> {:ok, []} end)
+    send(ctx.commander, {:tuya_mesh_store, :inventory_changed})
+
+    Phoenix.PubSub.broadcast(
+      ctx.pubsub,
+      UniversalProxy.TuyaMesh.topic(),
+      {:tuya_mesh_status, %{state: :idle, lights_running: false, radio: %{ready: false}}}
+    )
+  end
+
+  # An upload with no mesh running, past the LED stream guard.
+  defp upload(ctx) do
+    store =
+      start_supervised!(
+        {UniversalProxy.TuyaMesh.Store,
+         name: nil,
+         enabled: true,
+         table: :"led_hc_mesh_#{System.unique_integer([:positive])}",
+         dets_path: Path.join(ctx.tmp_dir, "mesh.dets")}
+      )
+
+    fixture = Path.join([__DIR__, "..", "..", "fixtures", "tuya_beacon_mesh"])
+
+    UniversalProxy.TuyaMesh.upload(File.read!(Path.join(fixture, "example_inventory.json")),
+      store: store,
+      resolver: :"led_hc_no_resolver_#{System.unique_integer([:positive])}",
+      mesh_processes: [],
+      commander: ctx.commander
+    )
+  end
+end
