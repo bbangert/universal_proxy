@@ -11,7 +11,17 @@ defmodule UniversalProxy.LedStream.Supervisor do
        running one's restores, see `Session.recover/4`);
     3. `LedStream.Receivers` — the UDP receivers (off until the settings
        enable them); a `:transient` child that gives up quietly on a
-       crash loop of its own (see its "Containment").
+       crash loop of its own (see its "Containment");
+    4. `LedStream.Advertiser` — the `_wled._tcp` mDNS service while the
+       WLED face is up. Last, because nothing depends on it: its crash
+       restarts only itself, never ending a stream (a restart of anything
+       before it restarts it too: a goodbye and a fresh announcement).
+       Shut down first, so its goodbye goes out while the receivers still
+       run. It runs under a one-child supervisor of its own (3 restarts
+       per 60 s, a `:transient` child here): a crash loop of it gives up
+       there (each crash logged by the advertiser) and never draws on
+       this subtree's budget, so it can't stop the Hub; it comes back
+       with the next restart of anything before it.
 
   Outside the mesh's own subtree, which restarts on hotplug, upload or a
   wedge: the session outlives it and re-asserts music mode when it comes
@@ -28,13 +38,13 @@ defmodule UniversalProxy.LedStream.Supervisor do
   snapshot the old one left.
 
   `opts`: `:enabled` (default `UniversalProxy.Bluetooth.supported?/0`;
-  `:ignore` when false), `:store`, `:hub` and `:receivers` (child
-  options), `:name`.
+  `:ignore` when false), `:store`, `:hub`, `:receivers` and `:advertiser`
+  (child options), `:name`.
   """
 
   use Supervisor
 
-  alias UniversalProxy.LedStream.{Hub, Receivers, Store}
+  alias UniversalProxy.LedStream.{Advertiser, Hub, Receivers, Store}
 
   @doc "A `:temporary` supervisor child (see \"Isolation\")."
   @spec child_spec(keyword()) :: Supervisor.child_spec()
@@ -60,9 +70,28 @@ defmodule UniversalProxy.LedStream.Supervisor do
     children = [
       {Store, Keyword.get(opts, :store, [])},
       {Hub, Keyword.get(opts, :hub, [])},
-      {Receivers, Keyword.get(opts, :receivers, [])}
+      {Receivers, Keyword.get(opts, :receivers, [])},
+      advertiser_spec(Keyword.get(opts, :advertiser, []))
     ]
 
     Supervisor.init(children, strategy: :rest_for_one, max_restarts: 10, max_seconds: 60)
+  end
+
+  # Past its own budget the inner supervisor exits `:shutdown`, which a
+  # `:transient` child isn't restarted for (see the moduledoc's item 4).
+  # Unregistered: it traps exits, so one whose supervisor was killed may
+  # still be withdrawing when the replacement starts, and a taken name
+  # would fail that start against this subtree's budget.
+  defp advertiser_spec(opts) do
+    opts = Keyword.put_new(opts, :name, nil)
+
+    %{
+      id: Advertiser,
+      start:
+        {Supervisor, :start_link,
+         [[{Advertiser, opts}], [strategy: :one_for_one, max_restarts: 3, max_seconds: 60]]},
+      type: :supervisor,
+      restart: :transient
+    }
   end
 end

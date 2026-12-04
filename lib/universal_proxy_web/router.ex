@@ -35,6 +35,26 @@ defmodule UniversalProxyWeb.Router do
     end
   end
 
+  # The WLED JSON API face for LED stream clients (LedFx, xLights). No
+  # session, no CSRF, and no `accepts`: those clients send no or any
+  # Accept header. No bare "/json" route on purpose (see LedStream.Wled).
+  pipeline :wled do
+    plug(:put_format, "json")
+    # nosniff and friends (no session needed); JSON loads nothing.
+    plug(:put_secure_browser_headers, %{
+      "content-security-policy" => "default-src 'none'; frame-ancestors 'none'"
+    })
+  end
+
+  scope "/json", UniversalProxyWeb do
+    pipe_through(:wled)
+
+    get("/info", WledController, :info)
+    get("/cfg", WledController, :cfg)
+    get("/state", WledController, :state)
+    post("/state", WledController, :update_state)
+  end
+
   # Other scopes may use custom stacks.
   # scope "/api", UniversalProxyWeb do
   #   pipe_through :api

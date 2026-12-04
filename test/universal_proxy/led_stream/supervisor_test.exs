@@ -4,22 +4,47 @@ defmodule UniversalProxy.LedStream.SupervisorTest do
   @moduletag :capture_log
   @moduletag :tmp_dir
 
-  alias UniversalProxy.LedStream.{Guard, Hub, Receivers, Store}
+  alias UniversalProxy.LedStream.{Advertiser, Guard, Hub, Receivers, Store}
   alias UniversalProxy.LedStream.Supervisor, as: LedSupervisor
+
+  import ExUnit.CaptureLog
+
+  # Stands in for MdnsLite: the tree's advertiser must never register a
+  # real service from a test.
+  defmodule NoMdns do
+    def add_mdns_service(_service), do: :ok
+    def remove_mdns_service(_id), do: :ok
+    def goodbye_service(_id), do: :ok
+    def announce_all, do: :ok
+  end
+
+  # The subtree registers global names (Store, Hub, ...): one left over
+  # from another module would break every test here.
+  setup do
+    for name <- [LedSupervisor, Store, Hub, Receivers],
+        do: assert(Process.whereis(name) == nil, "#{inspect(name)} is already running")
+
+    :ok
+  end
+
+  defp tree_opts(tmp_dir) do
+    [
+      enabled: true,
+      store: [table: :led_sup_test, dets_path: Path.join(tmp_dir, "led.dets")],
+      advertiser: [mdns_module: NoMdns, table_fun: fn -> nil end]
+    ]
+  end
 
   test "off Bluetooth targets the subtree is not started" do
     assert LedSupervisor.start_link(enabled: false) == :ignore
   end
 
-  test "Store, Hub and Receivers start rest_for_one: a restart takes what follows, only",
+  test "Store, Hub, Receivers and Advertiser start rest_for_one: a restart takes what follows, only",
        %{tmp_dir: tmp_dir} do
-    sup =
-      start_supervised!(
-        {LedSupervisor,
-         enabled: true, store: [table: :led_sup_test, dets_path: Path.join(tmp_dir, "led.dets")]}
-      )
+    sup = start_supervised!({LedSupervisor, tree_opts(tmp_dir)})
 
     assert [
+             {Advertiser, _advertiser, :supervisor, _},
              {Receivers, _receivers, :supervisor, _},
              {Hub, hub, :worker, _},
              {Store, store, :worker, _}
@@ -32,7 +57,12 @@ defmodule UniversalProxy.LedStream.SupervisorTest do
     assert_receive {:DOWN, ^ref, :process, ^hub, _}, 1_000
 
     # The supervisor restarts Store, Hub and Receivers before it answers.
-    assert [{Receivers, receivers2, _, _}, {Hub, hub2, _, _}, {Store, store2, _, _}] =
+    assert [
+             {Advertiser, _, _, _},
+             {Receivers, receivers2, _, _},
+             {Hub, hub2, _, _},
+             {Store, store2, _, _}
+           ] =
              Supervisor.which_children(sup)
 
     assert hub2 != hub
@@ -41,7 +71,12 @@ defmodule UniversalProxy.LedStream.SupervisorTest do
     # The Hub's restart leaves the Store alone (not :one_for_all) ...
     restart(sup, hub2)
 
-    assert [{Receivers, receivers3, _, _}, {Hub, hub3, _, _}, {Store, ^store2, _, _}] =
+    assert [
+             {Advertiser, advertiser3, _, _},
+             {Receivers, receivers3, _, _},
+             {Hub, hub3, _, _},
+             {Store, ^store2, _, _}
+           ] =
              Supervisor.which_children(sup)
 
     assert hub3 != hub2
@@ -50,10 +85,31 @@ defmodule UniversalProxy.LedStream.SupervisorTest do
     # ... and the receivers' leaves the Hub alone.
     restart(sup, receivers3)
 
-    assert [{Receivers, receivers4, _, _}, {Hub, ^hub3, _, _}, {Store, ^store2, _, _}] =
+    assert [
+             {Advertiser, advertiser4, _, _},
+             {Receivers, receivers4, _, _},
+             {Hub, ^hub3, _, _},
+             {Store, ^store2, _, _}
+           ] =
              Supervisor.which_children(sup)
 
     assert receivers4 != receivers3
+    assert advertiser4 != advertiser3
+
+    # The advertiser, last, restarts alone (under its own supervisor).
+    {^advertiser4, worker} = advertiser(sup)
+    restart(advertiser4, worker)
+
+    assert [
+             {Advertiser, ^advertiser4, _, _},
+             {Receivers, ^receivers4, _, _},
+             {Hub, ^hub3, _, _},
+             {Store, ^store2, _, _}
+           ] = Supervisor.which_children(sup)
+
+    assert {^advertiser4, worker2} = advertiser(sup)
+    assert worker2 != worker
+    assert Process.whereis(Advertiser) == nil
   end
 
   # Kills a child and waits for its supervisor to have restarted it.
@@ -64,11 +120,50 @@ defmodule UniversalProxy.LedStream.SupervisorTest do
     sync_sup(sup)
   end
 
-  defp start_tree(tmp_dir) do
-    start_supervised!(
-      {LedSupervisor,
-       enabled: true, store: [table: :led_sup_test, dets_path: Path.join(tmp_dir, "led.dets")]}
-    )
+  defp start_tree(tmp_dir), do: start_supervised!({LedSupervisor, tree_opts(tmp_dir)})
+
+  defp advertiser(sup) do
+    [{Advertiser, inner, :supervisor, _}] =
+      Enum.filter(Supervisor.which_children(sup), &match?({Advertiser, _, _, _}, &1))
+
+    case inner do
+      pid when is_pid(pid) ->
+        [{Advertiser, worker, :worker, _}] = Supervisor.which_children(inner)
+        {inner, worker}
+
+      other ->
+        {other, nil}
+    end
+  end
+
+  test "an advertiser crash loop gives up alone, logging, never stopping the stream",
+       %{tmp_dir: tmp_dir} do
+    sup = start_tree(tmp_dir)
+    hub = Process.whereis(Hub)
+    receivers = Process.whereis(Receivers)
+    {inner, _} = advertiser(sup)
+    inner_ref = Process.monitor(inner)
+
+    log =
+      capture_log(fn ->
+        for _ <- 1..4 do
+          {^inner, worker} = advertiser(sup)
+          ref = Process.monitor(worker)
+          # No handle_cast: a crash inside a callback, so terminate/2 runs.
+          GenServer.cast(worker, :boom)
+          assert_receive {:DOWN, ^ref, :process, ^worker, _}, 1_000
+          sync_sup(inner)
+        end
+
+        assert_receive {:DOWN, ^inner_ref, :process, ^inner, :shutdown}, 1_000
+        sync_sup(sup)
+      end)
+
+    assert log =~ "LedStream.Advertiser crashed"
+    assert {:undefined, nil} = advertiser(sup)
+    assert Process.whereis(Hub) == hub
+    assert Process.whereis(Receivers) == receivers
+    assert Process.alive?(sup)
   end
 
   test "the receivers supervisor can start unregistered" do
@@ -112,10 +207,7 @@ defmodule UniversalProxy.LedStream.SupervisorTest do
   test "a subtree that gave up is started again by the Guard under its root", %{
     tmp_dir: tmp_dir
   } do
-    opts = [
-      enabled: true,
-      store: [table: :led_sup_test, dets_path: Path.join(tmp_dir, "led.dets")]
-    ]
+    opts = tree_opts(tmp_dir)
 
     root =
       start_supervised!(%{
@@ -170,11 +262,20 @@ defmodule UniversalProxy.LedStream.SupervisorTest do
     :exit, _ -> :ok
   end
 
+  # Polls (10 ms apart, 5 s at most) a state no message announces.
   defp assert_eventually(fun, deadline \\ System.monotonic_time(:millisecond) + 5_000) do
     cond do
-      fun.() -> :ok
-      System.monotonic_time(:millisecond) > deadline -> flunk("condition never held")
-      true -> Process.sleep(10) && assert_eventually(fun, deadline)
+      fun.() ->
+        :ok
+
+      System.monotonic_time(:millisecond) > deadline ->
+        flunk("condition never held")
+
+      true ->
+        receive do
+        after
+          10 -> assert_eventually(fun, deadline)
+        end
     end
   end
 end

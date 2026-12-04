@@ -1,0 +1,329 @@
+defmodule UniversalProxy.LedStream.Advertiser do
+  @moduledoc """
+  Owns the `_wled._tcp` mDNS advertisement of the WLED face
+  (`UniversalProxy.LedStream.Wled`): port 80 (the web UI's, which serves
+  `/json/*`), TXT `mac=<12 hex digits>` as WLED's own, under the ESPHome
+  node name. Registered only while the face is up (`Wled.available?/1`:
+  the receivers enabled with DDP among their protocols). Last in
+  `UniversalProxy.LedStream.Supervisor`, under a give-up of its own, so
+  it can never restart or stop the Hub or the receivers.
+
+  **Settings.** Read (`Store.fetch_settings/2`) at start and on every
+  `{:led_stream_store, :settings_changed}`, like
+  `UniversalProxy.LedStream.Receivers.Manager`: a failed read changes
+  nothing (none at start: nothing is advertised) and arms one retry
+  (`:settings_retry_ms` 1 s, doubling per failed retry to
+  `:max_settings_retry_ms` 30 s; a notice meanwhile reads but arms no
+  second timer). A subscription that can't be made (PubSub not running)
+  is retried every `:resubscribe_ms` (1 s), then the settings read again.
+  Unlike the Manager this process traps exits (to say goodbye on
+  shutdown), so the link a subscription makes to the PubSub registry
+  doesn't take it down when the registry restarts: the `{:EXIT, ...}`
+  drops the subscription, which is made again (and the settings re-read)
+  the same way, without withdrawing the advertisement in between.
+
+  **mDNS** (as `UniversalProxy.ESPHome.ZWaveProxy.Advertiser`, every call
+  through `UniversalProxy.SafeMdns`): registering removes any entry under
+  our id first (a predecessor killed before `terminate/2`; MdnsLite keeps
+  whole maps in a set, so a differing one would duplicate), adds and
+  announces; a failed add is retried with backoff (`:retry_ms` 5 s,
+  doubling to `:max_retry_ms` 60 s). A first read that finds the face
+  down withdraws once anyway, for the same predecessor. While registered
+  the MdnsLite table owner is monitored: if it restarts, the dynamic
+  service is gone, so it is registered again (and retried if the table
+  is gone right after the add). Withdrawing says goodbye (TTL 0) BEFORE
+  removing, since removing strips the service the goodbye is built from.
+  `terminate/2` withdraws within `:withdraw_timeout_ms` (5 s) at most, so
+  a wedged MdnsLite can't stall the subtree's shutdown; an entry left
+  behind is removed by the next advertiser's first read.
+
+  The node name is read at each registration: a rename shows at the next
+  one (a toggle or a restart).
+
+  Options: `:name`, `:store`, `:pubsub`, `:mdns_module` (default
+  `MdnsLite`), `:config_fun` (yields `%{name: name | nil, mac: mac | nil}`,
+  default `Wled.identity/0`), `:table_fun` (the pid holding MdnsLite's
+  dynamic services, or nil), `:port` (80), `:send_after`
+  (`(pid, message, ms) -> term`), and the intervals above.
+  """
+
+  # The supervisor's shutdown budget: a handler in flight can spend a
+  # settings read (5 s) and three MdnsLite calls (remove, add, announce:
+  # 15 s), then terminate/2 its bounded withdrawal (5 s): 25 s.
+  use GenServer, shutdown: 30_000
+
+  require Logger
+
+  alias UniversalProxy.ESPHome.MdnsAdapter
+  alias UniversalProxy.LedStream.{Store, Wled}
+  alias UniversalProxy.SafeMdns
+
+  @service_id :led_stream_wled
+
+  @doc "Starts the advertiser (see the moduledoc for `opts`)."
+  @spec start_link(keyword()) :: GenServer.on_start()
+  def start_link(opts \\ []) do
+    case Keyword.get(opts, :name, __MODULE__) do
+      nil -> GenServer.start_link(__MODULE__, opts)
+      name -> GenServer.start_link(__MODULE__, opts, name: name)
+    end
+  end
+
+  @doc "The mDNS service for `config` (`%{name:, mac:}`) on `port`."
+  @spec service(map(), :inet.port_number()) :: map()
+  def service(config, port) do
+    mac = Wled.mac_hex(Map.get(config, :mac))
+
+    %{
+      id: @service_id,
+      instance_name: MdnsAdapter.instance_name(Map.get(config, :name)),
+      protocol: "wled",
+      transport: "tcp",
+      port: port,
+      txt_payload: if(mac == "", do: [], else: ["mac=" <> mac])
+    }
+  end
+
+  @doc false
+  @spec table_pid() :: pid() | nil
+  def table_pid do
+    case Process.whereis(MdnsLite.TableServer) do
+      pid when is_pid(pid) -> pid
+      nil -> nil
+    end
+  end
+
+  # -- Server --
+
+  @impl GenServer
+  def init(opts) do
+    # So terminate/2 runs on a supervisor shutdown and can withdraw.
+    Process.flag(:trap_exit, true)
+
+    state = %{
+      store: Keyword.get(opts, :store, Store),
+      pubsub: Keyword.get(opts, :pubsub, UniversalProxy.PubSub),
+      mdns: Keyword.get(opts, :mdns_module, MdnsLite),
+      config_fun: Keyword.get(opts, :config_fun, &Wled.identity/0),
+      table_fun: Keyword.get(opts, :table_fun, &__MODULE__.table_pid/0),
+      port: Keyword.get(opts, :port, 80),
+      send_after: Keyword.get(opts, :send_after, &Process.send_after/3),
+      retry_ms: Keyword.get(opts, :retry_ms, 5_000),
+      max_retry_ms: Keyword.get(opts, :max_retry_ms, 60_000),
+      settings_retry_ms: Keyword.get(opts, :settings_retry_ms, 1_000),
+      max_settings_retry_ms: Keyword.get(opts, :max_settings_retry_ms, 30_000),
+      resubscribe_ms: Keyword.get(opts, :resubscribe_ms, 1_000),
+      withdraw_timeout_ms: Keyword.get(opts, :withdraw_timeout_ms, 5_000),
+      subscribed?: false,
+      resubscribe_pending?: false,
+      settings_failures: 0,
+      settings_retry: nil,
+      # nil until the first good read, then whether the face is up.
+      wanted?: nil,
+      registered?: false,
+      failures: 0,
+      retry: nil,
+      table_ref: nil
+    }
+
+    {:ok, state, {:continue, :start}}
+  end
+
+  @impl GenServer
+  def handle_continue(:start, state), do: {:noreply, state |> subscribe() |> read_settings()}
+
+  @impl GenServer
+  def handle_info({:led_stream_store, :settings_changed}, state),
+    do: {:noreply, read_settings(state)}
+
+  def handle_info({:read_settings, ref}, %{settings_retry: ref} = state),
+    do: {:noreply, read_settings(%{state | settings_retry: nil})}
+
+  def handle_info({:retry, ref}, %{retry: ref} = state),
+    do: {:noreply, register(%{state | retry: nil})}
+
+  def handle_info(:resubscribe, %{subscribed?: true} = state),
+    do: {:noreply, %{state | resubscribe_pending?: false}}
+
+  def handle_info(:resubscribe, state) do
+    case subscribe(%{state | resubscribe_pending?: false}) do
+      %{subscribed?: true, settings_retry: nil} = state -> {:noreply, read_settings(state)}
+      state -> {:noreply, state}
+    end
+  end
+
+  # The only link is the subscription's, to the PubSub registry (the
+  # parent's exit is handled by GenServer itself).
+  def handle_info({:EXIT, _pid, _reason}, state),
+    do: {:noreply, schedule_resubscribe(%{state | subscribed?: false})}
+
+  def handle_info({:DOWN, ref, :process, dead, reason}, %{table_ref: ref} = state) do
+    Logger.debug("LedStream: mDNS table owner went down (#{inspect(reason)}); re-registering")
+    state = %{state | table_ref: nil, registered?: false, failures: 0}
+
+    # Only against a live replacement: the lookup may still name the dead
+    # owner (or nothing), and registering then would spin.
+    case safe_table_pid(state.table_fun) do
+      pid when is_pid(pid) and pid != dead ->
+        if Process.alive?(pid), do: {:noreply, register(state)}, else: {:noreply, backoff(state)}
+
+      _ ->
+        {:noreply, backoff(state)}
+    end
+  end
+
+  def handle_info(_message, state), do: {:noreply, state}
+
+  @impl GenServer
+  def terminate(reason, state) do
+    if crash?(reason) do
+      Logger.error(
+        "LedStream.Advertiser crashed (#{inspect(reason, limit: 10)}); it is restarted " <>
+          "up to 3 times a minute, then stays off until the LED stream subtree restarts"
+      )
+    end
+
+    if withdraw?(state) do
+      task = Task.async(fn -> withdraw(state.mdns) end)
+      _ = Task.yield(task, state.withdraw_timeout_ms) || Task.shutdown(task, :brutal_kill)
+    end
+
+    :ok
+  end
+
+  # -- Settings --
+
+  defp read_settings(state) do
+    case Store.fetch_settings(state.store) do
+      {:ok, settings} ->
+        state = %{state | settings_failures: 0, settings_retry: nil}
+        apply_wanted(state, Wled.available?(settings))
+
+      {:error, reason} ->
+        if state.settings_failures == 0,
+          do:
+            Logger.warning(
+              "LedStream.Advertiser: can't read the settings (#{inspect(reason)}); retrying"
+            )
+
+        if state.settings_retry, do: state, else: schedule_read(state)
+    end
+  end
+
+  defp schedule_read(state) do
+    delay =
+      min(
+        state.max_settings_retry_ms,
+        state.settings_retry_ms * Integer.pow(2, min(state.settings_failures, 16))
+      )
+
+    ref = make_ref()
+    state.send_after.(self(), {:read_settings, ref}, delay)
+    %{state | settings_failures: state.settings_failures + 1, settings_retry: ref}
+  end
+
+  defp apply_wanted(%{wanted?: wanted} = state, wanted), do: state
+  defp apply_wanted(state, true), do: register(%{state | wanted?: true})
+  defp apply_wanted(state, false), do: unregister(state)
+
+  # PubSub's registry raises ArgumentError when it isn't running.
+  defp subscribe(state) do
+    :ok = Phoenix.PubSub.subscribe(state.pubsub, Store.topic())
+    %{state | subscribed?: true}
+  rescue
+    ArgumentError -> schedule_resubscribe(state)
+  end
+
+  defp schedule_resubscribe(%{resubscribe_pending?: true} = state), do: state
+
+  defp schedule_resubscribe(state) do
+    state.send_after.(self(), :resubscribe, state.resubscribe_ms)
+    %{state | resubscribe_pending?: true}
+  end
+
+  # -- mDNS --
+
+  defp register(%{wanted?: true} = state) do
+    state = state |> demonitor_table() |> Map.put(:retry, nil)
+    mdns = state.mdns
+    _ = SafeMdns.call(mdns, & &1.remove_mdns_service(@service_id))
+
+    with {:ok, service} <- build_service(state),
+         :ok <- SafeMdns.call(mdns, & &1.add_mdns_service(service)) do
+      # Announce so passive peers see it now rather than at their next poll.
+      _ = SafeMdns.call(mdns, & &1.announce_all())
+      monitor_table(%{state | registered?: true, failures: 0})
+    else
+      other -> backoff(state, other)
+    end
+  end
+
+  defp register(state), do: state
+
+  defp backoff(state, reason \\ nil) do
+    if reason,
+      do:
+        Logger.log(
+          if(state.failures == 0, do: :warning, else: :debug),
+          "LedStream _wled._tcp registration failed (#{inspect(reason)}); retrying"
+        )
+
+    delay = min(state.max_retry_ms, state.retry_ms * Integer.pow(2, min(state.failures, 16)))
+    ref = make_ref()
+    state.send_after.(self(), {:retry, ref}, delay)
+    %{state | registered?: false, failures: state.failures + 1, retry: ref}
+  end
+
+  # The first read finding the face down withdraws too (`wanted?` nil):
+  # a predecessor killed before terminate/2 may have left the service.
+  defp unregister(state) do
+    state = demonitor_table(state)
+    if withdraw?(state) or state.wanted? == nil, do: withdraw(state.mdns)
+    %{state | wanted?: false, registered?: false, failures: 0, retry: nil}
+  end
+
+  # A failed add may still have landed (a call timeout), so a pending
+  # retry also warrants the goodbye and remove.
+  defp withdraw?(state), do: state.registered? or state.failures > 0
+
+  defp withdraw(mdns) do
+    _ = SafeMdns.call(mdns, & &1.goodbye_service(@service_id))
+    _ = SafeMdns.call(mdns, & &1.remove_mdns_service(@service_id))
+    :ok
+  end
+
+  defp build_service(state) do
+    {:ok, service(state.config_fun.(), state.port)}
+  rescue
+    e -> {:error, {:config_unavailable, Exception.message(e)}}
+  catch
+    :exit, reason -> {:error, {:config_unavailable, reason}}
+  end
+
+  # No table right after a successful add: it went down in between,
+  # taking the service, so register again later.
+  defp monitor_table(state) do
+    case safe_table_pid(state.table_fun) do
+      pid when is_pid(pid) -> %{state | table_ref: Process.monitor(pid)}
+      _ -> backoff(state, :no_table)
+    end
+  end
+
+  defp demonitor_table(%{table_ref: nil} = state), do: state
+
+  defp demonitor_table(state) do
+    Process.demonitor(state.table_ref, [:flush])
+    %{state | table_ref: nil}
+  end
+
+  defp safe_table_pid(fun) do
+    fun.()
+  rescue
+    _ -> nil
+  end
+
+  defp crash?(:normal), do: false
+  defp crash?(:shutdown), do: false
+  defp crash?({:shutdown, _}), do: false
+  defp crash?(_reason), do: true
+end
