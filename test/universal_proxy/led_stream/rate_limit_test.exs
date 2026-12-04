@@ -9,6 +9,10 @@ defmodule UniversalProxy.LedStream.RateLimitTest do
     rl
   end
 
+  defp spend_keys(rl, keys, now) do
+    Enum.map_reduce(keys, rl, fn key, rl -> RateLimit.check(rl, key, now) end)
+  end
+
   defp spend(rl, key, now, n) do
     Enum.reduce(1..n, {[], rl}, fn _, {acc, rl} ->
       {result, rl} = RateLimit.check(rl, key, now)
@@ -54,6 +58,56 @@ defmodule UniversalProxy.LedStream.RateLimitTest do
     assert RateLimit.size(rl) == 2
     # :a was evicted, so it starts from a full bucket.
     assert {[:ok], _} = spend(rl, :a, 3, 1)
+  end
+
+  test "the key to keep is never evicted" do
+    rl = limiter(rate: 1, burst: 1, max_keys: 2)
+    {[:ok], rl} = spend(rl, :a, 0, 1)
+    {[:ok], rl} = spend(rl, :b, 1, 1)
+    {:ok, rl} = RateLimit.check(rl, :c, 2, :a)
+    # :b went instead of the older :a, which is still spent.
+    assert {:limited, _} = RateLimit.check(rl, :a, 3, :a)
+  end
+
+  test "a table holding only the kept key refuses newcomers" do
+    rl = limiter(max_keys: 1)
+    {[:ok], rl} = spend(rl, :a, 0, 1)
+    assert {:limited, rl} = RateLimit.check(rl, :b, 0, :a)
+    assert RateLimit.size(rl) == 1
+  end
+
+  test "evictions are limited to max_keys a second" do
+    rl = limiter(rate: 1, burst: 1, max_keys: 2)
+    {[:ok, :ok], rl} = spend_keys(rl, [:a, :b], 0)
+
+    # A full table: two evictions (the burst), then new keys are refused.
+    assert {[:ok, :ok, :limited, :limited], rl} = spend_keys(rl, [:c, :d, :e, :f], 0)
+    assert RateLimit.size(rl) == 2
+    assert {[:limited], rl} = spend_keys(rl, [:g], 499)
+    assert {[:ok], rl} = spend_keys(rl, [:g], 500)
+    assert {[:limited], _} = spend_keys(rl, [:h], 500)
+  end
+
+  test "the eviction budget works on a negative clock" do
+    rl = limiter(max_keys: 1)
+    {[:ok, :ok, :limited], rl} = spend_keys(rl, [:a, :b, :c], -10_000)
+    assert {[:ok], _} = spend_keys(rl, [:c], -9_000)
+  end
+
+  property "the table never outgrows max_keys, however many keys arrive" do
+    check all(
+            max_keys <- integer(1..8),
+            keys <- list_of(integer(0..1_000), max_length: 300),
+            keep <- integer(0..1_000)
+          ) do
+      rl = limiter(max_keys: max_keys)
+
+      Enum.reduce(Enum.with_index(keys), rl, fn {key, t}, rl ->
+        {_result, rl} = RateLimit.check(rl, key, t, keep)
+        assert RateLimit.size(rl) <= max_keys
+        rl
+      end)
+    end
   end
 
   test "validates options" do

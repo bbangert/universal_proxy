@@ -2,7 +2,7 @@ defmodule UniversalProxy.LedStream.SourceArbiterTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
-  alias UniversalProxy.LedStream.SourceArbiter
+  alias UniversalProxy.LedStream.{RateLimit, SourceArbiter}
 
   @ip_a {192, 168, 1, 10}
   @ip_b {192, 168, 1, 11}
@@ -237,12 +237,54 @@ defmodule UniversalProxy.LedStream.SourceArbiterTest do
       assert {{:reject, :terminate_pending}, _} = e131(a, @ip_b, [seq: 3, terminated?: true], 12)
     end
 
-    test "an out-of-order terminated packet doesn't count" do
+    test "an older terminated packet doesn't count; one repeating the last number does" do
       {:took_over, a} = e131(arb(), @ip_b, [universe: 1, seq: 10], 0)
       {{:reject, :terminate_pending}, a} = e131(a, @ip_b, [seq: 11, terminated?: true], 1)
-      assert {{:reject, :out_of_order}, a} = e131(a, @ip_b, [seq: 11, terminated?: true], 2)
+      assert {{:reject, :out_of_order}, a} = e131(a, @ip_b, [seq: 10, terminated?: true], 2)
       assert SourceArbiter.active(a) == {@ip_b, :e131}
-      assert {:terminated, _} = e131(a, @ip_b, [seq: 12, terminated?: true], 3)
+      assert {:terminated, _} = e131(a, @ip_b, [seq: 11, terminated?: true], 3)
+    end
+
+    test "three terminated packets under one number: the second ends the stream" do
+      {:took_over, a} = e131(arb(), @ip_b, [universe: 1, seq: 5], 0)
+      assert {{:reject, :terminate_pending}, a} = e131(a, @ip_b, [seq: 5, terminated?: true], 1)
+      assert {:terminated, a} = e131(a, @ip_b, [seq: 5, terminated?: true], 2)
+      assert {{:reject, :not_active}, _} = e131(a, @ip_b, [seq: 5, terminated?: true], 3)
+    end
+
+    test "three numbered terminated packets: the second ends, the third is refused" do
+      {:took_over, a} = e131(arb(), @ip_b, [universe: 1, seq: 5], 0)
+      {{:reject, :terminate_pending}, a} = e131(a, @ip_b, [seq: 6, terminated?: true], 1)
+      assert {:terminated, a} = e131(a, @ip_b, [seq: 7, terminated?: true], 2)
+      assert {{:reject, :not_active}, _} = e131(a, @ip_b, [seq: 8, terminated?: true], 3)
+    end
+
+    test "a repeated or older data packet is still refused" do
+      {:took_over, a} = e131(arb(), @ip_b, [universe: 1, seq: 5], 0)
+      assert {{:reject, :out_of_order}, a} = e131(a, @ip_b, [seq: 5], 1)
+      assert {{:reject, :out_of_order}, _} = e131(a, @ip_b, [seq: 4], 2)
+    end
+
+    test "the window works on a negative clock" do
+      t = -5_000_000
+      a = arb(terminate_window_ms: 100)
+      {:took_over, a} = e131(a, @ip_b, [universe: 1], t)
+      {{:reject, :terminate_pending}, a} = e131(a, @ip_b, [seq: 1, terminated?: true], t + 10)
+      assert {:terminated, _} = e131(a, @ip_b, [seq: 2, terminated?: true], t + 110)
+
+      assert {{:reject, :terminate_pending}, _} =
+               e131(a, @ip_b, [seq: 2, terminated?: true], t + 111)
+    end
+
+    test "a takeover clears pending terminates" do
+      {:took_over, a} = e131(arb(), @ip_b, [universe: 1], 0)
+      {{:reject, :terminate_pending}, a} = e131(a, @ip_b, [seq: 1, terminated?: true], 10)
+      {:took_over, a} = SourceArbiter.admit_ddp(a, @ip_a, 2_100)
+      assert {:took_over, a} = e131(a, @ip_b, [universe: 1, seq: 2], 4_200)
+      assert a.active.terminating == %{}
+
+      assert {{:reject, :terminate_pending}, _} =
+               e131(a, @ip_b, [seq: 3, terminated?: true], 4_201)
     end
 
     test "pending terminates are tracked only for universes the source sent" do
@@ -266,9 +308,40 @@ defmodule UniversalProxy.LedStream.SourceArbiterTest do
       {:accept, a} = e131(a, @ip_b, [universe: 2], 1)
       {:accept, a} = e131(a, @ip_b, [universe: 3], 2)
       assert {{:reject, :universe_limit}, a2} = e131(a, @ip_b, [universe: 4], 3)
-      assert MapSet.size(a2.active.universes) == 3
+      assert map_size(a2.active.universes) == 3
       # Known universes carry on.
       assert {:accept, _} = e131(a2, @ip_b, [universe: 2, seq: 1], 4)
+    end
+
+    test "a universe idle for universe_idle_ms makes room for a new one" do
+      a = arb(max_universes: 2, universe_idle_ms: 100)
+      {:took_over, a} = e131(a, @ip_b, [universe: 1], 0)
+      {:accept, a} = e131(a, @ip_b, [universe: 2], 50)
+      {:accept, a} = e131(a, @ip_b, [universe: 1, seq: 1], 60)
+      # Universe 2 (seen at 50) is the least recent; idle 99 ms: no room.
+      assert {{:reject, :universe_limit}, _} = e131(a, @ip_b, [universe: 3], 149)
+      assert {:accept, a} = e131(a, @ip_b, [universe: 3], 150)
+      assert a.active.universes |> Map.keys() |> Enum.sort() == [1, 3]
+      # Universe 1 is idle by 160 and makes room for universe 2 again,
+      # whose numbering was forgotten: seq 0 a second time is accepted.
+      assert {{:reject, :universe_limit}, _} = e131(a, @ip_b, [universe: 2, seq: 0], 159)
+      assert {:accept, _} = e131(a, @ip_b, [universe: 2, seq: 0], 160)
+    end
+
+    test "the idle rule works on a negative clock" do
+      t = -5_000_000
+      a = arb(max_universes: 1, universe_idle_ms: 100)
+      {:took_over, a} = e131(a, @ip_b, [universe: 1], t)
+      assert {{:reject, :universe_limit}, _} = e131(a, @ip_b, [universe: 2], t + 99)
+      assert {:accept, a} = e131(a, @ip_b, [universe: 2], t + 100)
+      assert Map.keys(a.active.universes) == [2]
+    end
+
+    test "a stream ends once its remaining universes terminate" do
+      a = arb(max_universes: 1, universe_idle_ms: 100, terminate_packets: 1)
+      {:took_over, a} = e131(a, @ip_b, [universe: 1], 0)
+      {:accept, a} = e131(a, @ip_b, [universe: 2], 100)
+      assert {:terminated, _} = e131(a, @ip_b, [universe: 2, seq: 1, terminated?: true], 101)
     end
 
     test "a flood of universes stays bounded at the default limit" do
@@ -280,7 +353,7 @@ defmodule UniversalProxy.LedStream.SourceArbiterTest do
           a
         end)
 
-      assert MapSet.size(a.active.universes) == 64
+      assert map_size(a.active.universes) == 64
     end
   end
 
@@ -398,14 +471,49 @@ defmodule UniversalProxy.LedStream.SourceArbiterTest do
     end
 
     test "the per-IP limit comes first: a flooding host doesn't spend the global budget" do
-      a = arb(rate: 10, burst: 10, global_rate: 10, global_burst: 20)
+      a = arb(rate: 10, burst: 10, global_rate: 1, global_burst: 20)
+      {:took_over, a} = SourceArbiter.admit_ddp(a, @ip_a, 0)
 
-      {_, a} =
+      # B is never active: its 10 per-IP tokens let 10 packets reach the
+      # global budget, the other 990 stop at its own limit.
+      {results, a} =
         Enum.map_reduce(1..1_000, a, fn _, a -> SourceArbiter.admit_ddp(a, @ip_b, 0) end)
 
-      # B used 10 global tokens; a newcomer still finds the rest.
-      assert {:took_over, _} =
-               SourceArbiter.admit_ddp(SourceArbiter.release(a, {@ip_b, :ddp}), @ip_a, 0)
+      assert Enum.count(results, &(&1 == {:reject, :not_active})) == 10
+
+      # A spent 1 global token, B 10: a newcomer still finds one.
+      a = SourceArbiter.release(a, {@ip_a, :ddp})
+      assert {:took_over, _} = SourceArbiter.admit_ddp(a, {192, 168, 1, 12}, 0)
+    end
+
+    test "a flood of new addresses never resets the active source's own bucket" do
+      a = arb(rate: 1, burst: 5, max_ips: 4, global_rate: 10_000, global_burst: 10_000)
+      {:took_over, a} = SourceArbiter.admit_ddp(a, @ip_a, 0)
+
+      {_, a} =
+        Enum.map_reduce(1..4, a, fn _, a -> SourceArbiter.admit_ddp(a, @ip_a, 0) end)
+
+      assert {{:reject, :rate_limited}, a} = SourceArbiter.admit_ddp(a, @ip_a, 0)
+
+      # Within 250 ms; the eviction budget has refilled by 900 ms.
+      a =
+        Enum.reduce(1..500, a, fn i, a ->
+          {_, a} = SourceArbiter.admit_ddp(a, {10, 0, div(i, 256), rem(i, 256)}, div(i, 2))
+          a
+        end)
+
+      assert RateLimit.size(a.limiter) <= 4
+      # 900 ms refilled 0.9 of a token: still limited, not a fresh burst.
+      assert {{:reject, :rate_limited}, _} = SourceArbiter.admit_ddp(a, @ip_a, 900)
+    end
+
+    test "the ceiling holds the active source too" do
+      a = arb(rate: 1_000, burst: 1_000, ceiling_rate: 1, ceiling_burst: 3)
+      {:took_over, a} = SourceArbiter.admit_ddp(a, @ip_a, 0)
+      {:accept, a} = SourceArbiter.admit_ddp(a, @ip_a, 0)
+      {:accept, a} = SourceArbiter.admit_ddp(a, @ip_a, 0)
+      assert {{:reject, :rate_limited}, a} = SourceArbiter.admit_ddp(a, @ip_a, 0)
+      assert {:accept, _} = SourceArbiter.admit_ddp(a, @ip_a, 1_000)
     end
 
     test "the active source is exempt from the global limit" do
@@ -433,41 +541,130 @@ defmodule UniversalProxy.LedStream.SourceArbiterTest do
     end
   end
 
-  property "an active source at 80 pps keeps its stream while another host floods" do
+  # The documented bound with the default limits: ceiling_burst +
+  # ceiling_rate per second.
+  @ceiling_per_second 300 + 1_250
+  # And for the active IP, its own bucket's: burst + rate.
+  @active_ip_per_second 100 + 250
+
+  # The attack an LRU-evicted active bucket would allow: 64 new spoofed
+  # addresses push the active IP's bucket out of the table, then a burst
+  # from the active IP finds a fresh one; 15 times in a second.
+  test "spoofed addresses can't refill the active IP's bucket" do
+    for proto <- [:ddp, :e131] do
+      {:took_over, a} = admit(arb(), proto, @ip_a, @cid_a, 0, 0)
+
+      {active, total, _a} =
+        Enum.reduce(0..14, {0, 0, a}, fn cycle, acc ->
+          t0 = cycle * 65 + 1
+
+          acc =
+            Enum.reduce(0..63, acc, fn i, {active, total, a} ->
+              {r, a} = admit(a, proto, spoofed_ip(cycle * 64 + i), @cid_b, 0, t0 + i)
+              {active, total + passed(r), a}
+            end)
+
+          Enum.reduce(0..119, acc, fn i, {active, total, a} ->
+            {r, a} = admit(a, proto, @ip_a, @cid_a, rem(cycle * 120 + i + 1, 256), t0 + 64)
+            {active + passed(r), total + passed(r), a}
+          end)
+        end)
+
+      assert active <= @active_ip_per_second
+      assert total <= @ceiling_per_second
+    end
+  end
+
+  defp passed({:reject, :rate_limited}), do: 0
+  defp passed(_result), do: 1
+
+  property "an active source at 80 pps keeps its stream while spoofed hosts flood" do
     check all(
-            flood_pps <- integer(1_000..5_000),
-            spoofed? <- boolean(),
+            flood_pps <- integer(1_000..20_000),
+            spoofed <- integer(1..500),
             proto <- member_of([:ddp, :e131]),
-            max_runs: 25
+            max_runs: 20
           ) do
       {:took_over, a} = admit(arb(), proto, @ip_a, @cid_a, 0, 0)
 
-      # 10 s: the active source every 12.5 ms, the flood in between.
-      flood_gap = 1_000_000 / flood_pps
+      # 3 s: the active source every 12.5 ms, the flood in between from
+      # `spoofed` rotating addresses (never the active one).
+      {delivered, admitted, a} =
+        flood(a, proto, 3, flood_pps, fn i -> spoofed_ip(rem(i, spoofed)) end)
 
-      events =
-        Enum.map(1..800, &{round(&1 * 12.5), :real, &1}) ++
-          Enum.map(1..(flood_pps * 10), &{round(&1 * flood_gap / 1_000), :flood, &1})
-
-      {delivered, _} =
-        events
-        |> Enum.sort()
-        |> Enum.reduce({0, a}, fn
-          {t, :real, i}, {n, a} ->
-            case admit(a, proto, @ip_a, @cid_a, rem(i, 256), t) do
-              {:accept, a} -> {n + 1, a}
-              {_other, a} -> {n, a}
-            end
-
-          {t, :flood, i}, {n, a} ->
-            ip = if spoofed?, do: {10, 0, div(rem(i, 65_536), 256), rem(i, 256)}, else: @ip_b
-            {_result, a} = admit(a, proto, ip, @cid_b, rem(i, 256), t)
-            {n, a}
-        end)
-
-      assert delivered >= 760
+      assert delivered >= 228
+      assert Enum.all?(admitted.all, &(&1 <= @ceiling_per_second))
+      assert RateLimit.size(a.limiter) <= 64
     end
   end
+
+  property "nothing gets more than the ceiling past the limits, spoofing the active source or not" do
+    check all(
+            flood_pps <- integer(1_000..20_000),
+            spoofed <- one_of([integer(1..64), integer(65..500)]),
+            proto <- member_of([:ddp, :e131]),
+            active_every <- one_of([constant(0), integer(1..10), integer(65..600)]),
+            max_runs: 30
+          ) do
+      {:took_over, a} = admit(arb(), proto, @ip_a, @cid_a, 0, 0)
+
+      # Every `active_every`-th flood packet (none for 0) claims the active
+      # IP: often, or once per cycle of the rotating addresses, which is
+      # what would let an LRU table evict the active IP's bucket.
+      ip = fn i ->
+        if active_every > 0 and rem(i, active_every) == 0,
+          do: @ip_a,
+          else: spoofed_ip(rem(i, spoofed))
+      end
+
+      {_delivered, admitted, a} = flood(a, proto, 2, flood_pps, ip)
+      assert Enum.all?(admitted.all, &(&1 <= @ceiling_per_second))
+      assert Enum.all?(admitted.a, &(&1 <= @active_ip_per_second))
+      assert RateLimit.size(a.limiter) <= 64
+    end
+  end
+
+  defp spoofed_ip(n), do: {10, 0, div(n, 256), rem(n, 256)}
+
+  # Runs `seconds` of the active source at 80 pps plus a flood at
+  # `flood_pps` from `ip.(i)`: the active source's accepted packets, the
+  # packets that got past the limits in each whole second, the arbiter.
+  defp flood(a, proto, seconds, flood_pps, ip) do
+    flood_gap = 1_000_000 / flood_pps
+
+    events =
+      Enum.map(1..(80 * seconds), &{round(&1 * 12.5), :real, &1}) ++
+        Enum.map(1..(flood_pps * seconds), &{round(&1 * flood_gap / 1_000), :flood, &1})
+
+    {delivered, admitted, a} =
+      events
+      |> Enum.sort()
+      |> Enum.reduce({0, %{}, a}, fn {t, who, i}, {n, admitted, a} ->
+        {source, cid} = if who == :real, do: {@ip_a, @cid_a}, else: {ip.(i), @cid_b}
+        cid = if who == :flood and source == @ip_a, do: @cid_a, else: cid
+        {result, a} = admit(a, proto, source, cid, rem(i, 256), t)
+
+        admitted =
+          cond do
+            result == {:reject, :rate_limited} ->
+              admitted
+
+            source == @ip_a ->
+              admitted |> bump({:all, div(t, 1_000)}) |> bump({:a, div(t, 1_000)})
+
+            true ->
+              bump(admitted, {:all, div(t, 1_000)})
+          end
+
+        n = if who == :real and result == :accept, do: n + 1, else: n
+        {n, admitted, a}
+      end)
+
+    per_second = fn which -> for {{^which, _}, count} <- admitted, do: count end
+    {delivered, %{all: per_second.(:all), a: per_second.(:a)}, a}
+  end
+
+  defp bump(map, key), do: Map.update(map, key, 1, &(&1 + 1))
 
   defp admit(a, :ddp, ip, _cid, _seq, now), do: SourceArbiter.admit_ddp(a, ip, now)
 
@@ -487,6 +684,11 @@ defmodule UniversalProxy.LedStream.SourceArbiterTest do
              SourceArbiter.new(terminate_window_ms: 0)
 
     assert {:error, {:bad_option, :max_universes}} = SourceArbiter.new(max_universes: 0)
+    assert {:error, {:bad_option, :universe_idle_ms}} = SourceArbiter.new(universe_idle_ms: 0)
+    assert {:error, {:bad_option, :ceiling_rate}} = SourceArbiter.new(ceiling_rate: 0)
+    assert {:error, {:bad_option, :ceiling_burst}} = SourceArbiter.new(ceiling_burst: nil)
+    assert {:ok, %{ceiling: %{rate: 1_250, burst: 300}}} = SourceArbiter.new()
+    assert {:ok, %{ceiling: %{rate: 1_010, burst: 220}}} = SourceArbiter.new(rate: 10, burst: 20)
     assert {:ok, %{limiter: %{max_keys: 8}}} = SourceArbiter.new(max_ips: 8)
     assert {:ok, %{global: %{rate: 5, burst: 200}}} = SourceArbiter.new(global_rate: 5)
   end
