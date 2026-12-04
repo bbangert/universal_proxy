@@ -149,7 +149,9 @@ defmodule UniversalProxy.LedStream.Hub do
   Store by message and applied once the session is idle and no frame is
   in flight, rebuilding the pixel map, session, scheduler and playout.
   The read is bounded by `:store_timeout_ms` like any other; a newer
-  notice replaces a read still out. The new session keeps the hold-off
+  notice replaces a read still out. The Store notifies only on a write,
+  so a read that fails or times out is read again `:store_retry_ms`
+  later, doubling up to a minute, until the settings are in. The new session keeps the hold-off
   of the one that ended (`Session.carry_over/2`), so a change never
   lets a source that churns snapshot again sooner.
 
@@ -191,6 +193,7 @@ defmodule UniversalProxy.LedStream.Hub do
   alias UniversalProxy.LedStream.{Backend, PixelMap, Playout, Scheduler, Session, Store}
 
   @refused_pause_ms 100
+  @max_settings_backoff_ms 60_000
 
   @timeouts [
     reply_timeout_ms: 5_000,
@@ -305,6 +308,8 @@ defmodule UniversalProxy.LedStream.Hub do
           settings: Store.defaults(),
           pending_settings: nil,
           settings_req: nil,
+          settings_retry_at: nil,
+          settings_backoff: nil,
           recovered?: false,
           recovery_req: nil,
           recovery_at: nil,
@@ -554,7 +559,29 @@ defmodule UniversalProxy.LedStream.Hub do
   defp read_settings(state, now) do
     abandon(state.settings_req)
     req = Store.request(:settings, state.store)
-    %{state | settings_req: %{req: req, deadline: now + state.store_timeout_ms}}
+
+    %{
+      state
+      | settings_req: %{req: req, deadline: now + state.store_timeout_ms},
+        settings_retry_at: nil
+    }
+  end
+
+  # The Store notifies only on a write: a read that failed or timed out
+  # is read again, `:store_retry_ms` later, doubling up to a minute.
+  defp settings_failed(state, now) do
+    backoff =
+      case state.settings_backoff do
+        nil -> state.store_retry_ms
+        ms -> min(ms * 2, @max_settings_backoff_ms)
+      end
+
+    %{
+      state
+      | settings_req: nil,
+        settings_backoff: backoff,
+        settings_retry_at: now + backoff
+    }
   end
 
   defp check_availability(state) do
@@ -907,11 +934,13 @@ defmodule UniversalProxy.LedStream.Hub do
   defp on_store(state, :recovery, _req, result, now),
     do: state |> recovered(result, now) |> finish(now)
 
-  defp on_store(state, :settings, _req, %{} = settings, now),
-    do: finish(%{state | settings_req: nil, pending_settings: settings}, now)
+  defp on_store(state, :settings, _req, %{} = settings, now) do
+    state = %{state | settings_req: nil, pending_settings: settings, settings_backoff: nil}
+    finish(state, now)
+  end
 
   defp on_store(state, :settings, _req, _error, now),
-    do: finish(%{state | settings_req: nil}, now)
+    do: finish(settings_failed(state, now), now)
 
   defp on_store(state, :write, req, result, now) do
     {entry, reqs} = Map.pop(state.store_reqs, req)
@@ -1019,10 +1048,16 @@ defmodule UniversalProxy.LedStream.Hub do
       case state.settings_req do
         %{deadline: at} = req when at <= now ->
           abandon(req)
-          %{state | settings_req: nil}
+          settings_failed(state, now)
 
         _ ->
           state
+      end
+
+    state =
+      case state.settings_retry_at do
+        at when is_integer(at) and at <= now -> read_settings(state, now)
+        _ -> state
       end
 
     case state.recovery_req do
@@ -1321,6 +1356,7 @@ defmodule UniversalProxy.LedStream.Hub do
       state.snapshot_req && state.snapshot_req.deadline,
       state.recovery_req && state.recovery_req.deadline,
       state.settings_req && state.settings_req.deadline,
+      state.settings_retry_at,
       state.recovery_at,
       state.clear_retry_at,
       state.resub_at,

@@ -1413,6 +1413,39 @@ defmodule UniversalProxy.LedStream.HubTest do
       :ok = :sys.resume(ctx.store)
     end
 
+    # The Store only notifies on a write: a read given up is read again,
+    # every store_retry_ms doubling, until the settings are in.
+    test "a settings read that times out is retried, backing off, until applied", ctx do
+      hub = start_hub(ctx, store_timeout_ms: 500, store_retry_ms: 1_000)
+      :ok = :sys.suspend(hub)
+      :ok = Store.put_settings(%{silence_ms: 3_000}, ctx.store)
+      :ok = :sys.suspend(ctx.store)
+      :ok = :sys.resume(hub)
+      Hub.status(hub)
+      assert %{settings_req: %{}} = :sys.get_state(hub)
+
+      advance(ctx, 500)
+      wake(hub)
+      assert %{settings_req: nil, settings_retry_at: at} = :sys.get_state(hub)
+      assert at == :atomics.get(ctx.clock, 1) + 1_000
+
+      advance(ctx, 1_000)
+      wake(hub)
+      assert %{settings_req: %{}} = :sys.get_state(hub)
+      advance(ctx, 500)
+      wake(hub)
+      assert %{settings_retry_at: at} = :sys.get_state(hub)
+      assert at == :atomics.get(ctx.clock, 1) + 2_000
+
+      :ok = :sys.resume(ctx.store)
+      advance(ctx, 2_000)
+      wake(hub)
+      sync(hub)
+
+      assert %{settings: %{silence_ms: 3_000}, settings_retry_at: nil} =
+               :sys.get_state(hub)
+    end
+
     test "a second change notice replaces the read still out", ctx do
       hub = start_hub(ctx)
       :ok = :sys.suspend(ctx.store)
