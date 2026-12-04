@@ -458,6 +458,18 @@ defmodule UniversalProxy.TuyaBeaconMesh.Lights do
          do: call_server(server, {:group_set, name_or_id, dps, opts})
   end
 
+  @doc """
+  Broadcast DP set to every bulb (`FF FF`, keyed with the mesh key like
+  `group_set/3`). `dps` and `opts` as in `set/3`. Not every bulb hears
+  every broadcast, and one whose `beaconKey` overrides the mesh key
+  can't open it: confirm by its report, as for a group frame.
+  """
+  @spec broadcast_set(keyword() | map() | [Dp.dp()], keyword()) :: :ok | {:error, term()}
+  def broadcast_set(dps, opts \\ []) do
+    with {:ok, server, opts} <- split_server(opts),
+         do: call_server(server, {:broadcast_set, dps, opts})
+  end
+
   @typedoc "Where `stream/4` sends: one bulb (MAC or label), a group (name or local id), or every bulb."
   @type stream_dest :: {:node, String.t()} | {:group, String.t() | byte()} | :broadcast
 
@@ -930,6 +942,17 @@ defmodule UniversalProxy.TuyaBeaconMesh.Lights do
       transmit(state, build, coalesce: {:group_set, id, dp_ids(dp_list)})
     else
       {:error, reason} -> {:reply, {:error, reason}, state}
+    end
+  end
+
+  defp do_call({:broadcast_set, dps, opts}, state) do
+    case Control.friendly_dps(dps) do
+      {:ok, dp_list} ->
+        build = &Control.broadcast_set(&1, dp_list, mesh_key(state), opts)
+        transmit(state, build, coalesce: {:broadcast_set, dp_ids(dp_list)})
+
+      {:error, reason} ->
+        {:reply, {:error, reason}, state}
     end
   end
 

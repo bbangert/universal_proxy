@@ -51,6 +51,8 @@ defmodule UniversalProxy.TuyaMesh.Commander do
       `:followup_gap_ms`. A DP is confirmed only by a DP report after the
       command that carried it with the wanted value (Lights stamps each
       reported DP, `dp_reported_at`; a ping reply stamps none).
+    * **Broadcast:** `Lights.broadcast_set/2`, only for a shared restore
+      frame to every bulb (see "LED stream"), confirmed the same way.
 
   `{:error, :busy}` and `{:error, :queue_full}` wait for capacity (see
   "Backlog"); any other error stops the command. A direct send that fails
@@ -215,7 +217,8 @@ defmodule UniversalProxy.TuyaMesh.Commander do
       then merged, in the order they were received, over the pre-stream
       state kept here (else the one it answered) and sent in full to
       each bulb. Every command for a bulb the stream touched (a group's
-      included, member by member) goes out as a bulb job.
+      included, member by member) goes out as a bulb job, behind a
+      shared frame where several bulbs are owed the same frames (below).
     * **Effects.** A light reports the effect "Streaming" while the Hub
       streams it (a group: any member) and "None" otherwise, pushed when
       that changes (a bulb the Hub answered a release for stops at
@@ -242,9 +245,42 @@ defmodule UniversalProxy.TuyaMesh.Commander do
       its pre-stream state. A bulb the Hub stopped holding with nothing
       accepted since (a Hub that died, or dropped it) gets its
       pre-stream state here.
-    * **Restore.** `restore/3` sends each bulb its state as a bulb job and
-      answers `{tag, :ok}` once every bulb's frames were accepted (or a
-      newer command took the bulb over), else `{tag, {:error, {:failed,
+    * **Shared frames.** Each frame airs alone for 3 s, so bulb jobs
+      alone restore ten bulbs over about 30 s. The bulb jobs one event
+      starts to put bulbs back (a restore, a Hub's answer or death, a
+      report without them, a None: never an HA command's own frames,
+      which go per bulb as ever) are partitioned by their frames (`SharedPlan`),
+      and two or more bulbs owed the same frames get them first as one
+      shared frame: a broadcast when they are every bulb the Store's
+      inventory and Lights (`Lights.all/1`) both know, else one group
+      frame per group whose reach (its members and the bulbs Lights
+      says may still hold it, `Lights.groups/1`) lies wholly inside
+      them (disjoint, largest first). A shared frame never reaches a
+      bulb not owed exactly those frames: each of its frames goes only
+      while every bulb it was planned for still waits behind it (no
+      newer command or restore replaced its job) and, read again just
+      before, its target still reaches exactly them; else no more of
+      it goes. Its bulb jobs wait behind it (no action, no staleness
+      bound of their own). The check comes `:window_ms` (6 s) after its
+      last frame was accepted, plus `:followup_gap_ms` (one frame's
+      airtime) for each frame the Radio then held ahead of it: a bulb
+      whose DP report since the moment before its first frame went
+      shows every DP of a frame (as for a group command) has that frame
+      as if its own job had sent it, and sends only the rest; a bulb
+      whose report times couldn't be read then confirms nothing. Every
+      frame not confirmed (a missed frame, a report lost to the others'
+      replies, a key the broadcast can't open, a frame never sent) goes
+      as the bulb's own, as before. So in the common case the Radio
+      holds one frame, not one per bulb. A shared frame dropped,
+      failed or out of time before anything went lets its bulb jobs go
+      on at once, with a fresh staleness bound; once a frame went, they
+      wait for the check. An accepted frame can't be recalled: a
+      stream taking a bulb back in the meantime (the Radio's queue,
+      seconds) still sees it aired, as for a bulb's own frame.
+    * **Restore.** `restore/3` sends each bulb its state as a bulb job
+      (behind a shared frame, above) and answers `{tag, :ok}` once every
+      bulb's frames were accepted, or its report confirmed a shared
+      frame (or a newer command took the bulb over), else `{tag, {:error, {:failed,
       macs}}}`. A restore of a bulb an HA command was received for since
       the stream took it (`led_snapshot/3`) is stale: it counts as done
       and isn't sent, so it never overwrites a newer command. A state
@@ -274,7 +310,16 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   alias Espex.Proto
   alias UniversalProxy.TuyaBeaconMesh.{Lights, Radio}
   alias UniversalProxy.TuyaMesh
-  alias UniversalProxy.TuyaMesh.{Commands, Entities, GroupState, LedOverride, Presence, Store}
+
+  alias UniversalProxy.TuyaMesh.{
+    Commands,
+    Entities,
+    GroupState,
+    LedOverride,
+    Presence,
+    SharedPlan,
+    Store
+  }
 
   @retryable [:busy, :queue_full]
   @states_table Module.concat(__MODULE__, States)
@@ -436,7 +481,9 @@ defmodule UniversalProxy.TuyaMesh.Commander do
       backoff_ms: Keyword.get(opts, :retry_ms, 500),
       signalled_at: nil,
       next_followup_at: nil,
-      dispatch: nil
+      dispatch: nil,
+      # Shared frames (see "LED stream"), by id; kept apart from `jobs`.
+      shared: %{}
     }
 
     {:ok, state, {:continue, :start}}
@@ -622,7 +669,9 @@ defmodule UniversalProxy.TuyaMesh.Commander do
       ready_at: now(),
       deadline: now() + state.stale_ms,
       # {mac, attempt} of an LedOverride job (see "LED stream").
-      led: led
+      led: led,
+      # The shared frame (its job id) this bulb job waits behind.
+      wait: nil
     }
 
     macs = if match?({:bulb, _}, target), do: [elem(target, 1)], else: members
@@ -641,6 +690,8 @@ defmodule UniversalProxy.TuyaMesh.Commander do
 
   # Every step starts at the execution boundary: a light that is no longer
   # the one commanded gets nothing more.
+  defp step(state, %{target: {:shared, _}} = job), do: run_shared(state, job)
+
   defp step(state, job) do
     if current?(state, job), do: run(state, job), else: abandon(state, job)
   end
@@ -776,6 +827,9 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   defp lights_send(state, {:group, gid}, batch),
     do: state.lights.group_set(gid, batch, [ack: true] ++ state.lights_opts)
 
+  defp lights_send(state, :broadcast, batch),
+    do: state.lights.broadcast_set(batch, [ack: true] ++ state.lights_opts)
+
   # No capacity: the frame stays first in line and every frame waits.
   defp hold(state, job) do
     state = %{
@@ -784,8 +838,13 @@ defmodule UniversalProxy.TuyaMesh.Commander do
         backoff_ms: min(state.backoff_ms * 2, state.max_retry_ms)
     }
 
-    %{state | jobs: Map.put(state.jobs, job.target, job)}
+    put_job(state, job)
   end
+
+  defp put_job(state, %{target: {:shared, id}} = job),
+    do: %{state | shared: Map.put(state.shared, id, job)}
+
+  defp put_job(state, job), do: %{state | jobs: Map.put(state.jobs, job.target, job)}
 
   defp accepted_frame(state), do: %{state | blocked_until: nil, backoff_ms: state.retry_ms}
 
@@ -855,23 +914,8 @@ defmodule UniversalProxy.TuyaMesh.Commander do
 
   defp followups_for(mac, bulb, job) do
     before = Map.get(job.snapshot, mac, %{})
-    Commands.split(Commands.unconfirmed(job.sent, reported_since(bulb, before)))
+    Commands.split(Commands.unconfirmed(job.sent, SharedPlan.reported_since(bulb, before)))
   end
-
-  # The DPs a report carried after the command: Lights stamps each DP a DP
-  # report carries (`dp_reported_at`), and a ping reply none, so a DP is
-  # confirmed only when its stamp moved and its value is the one sent.
-  defp reported_since(%{dps: dps, dp_reported_at: stamps}, before)
-       when is_map(dps) and is_map(stamps) do
-    for {dp, at} <- stamps,
-        is_integer(at),
-        later?(at, Map.fetch(before, dp)),
-        Map.has_key?(dps, dp),
-        into: %{},
-        do: {dp, dps[dp]}
-  end
-
-  defp reported_since(_bulb, _before), do: %{}
 
   defp later?(_at, :error), do: true
   defp later?(at, {:ok, before}), do: at > before
@@ -896,18 +940,20 @@ defmodule UniversalProxy.TuyaMesh.Commander do
         do: %{job | ready_at: ready_at, deadline: ready_at + state.stale_ms},
         else: %{job | ready_at: ready_at}
 
-    %{state | jobs: Map.put(state.jobs, job.target, job)}
+    put_job(state, job)
   end
 
   # ── Dispatch ─────────────────────────────────────────────────────────
 
-  # One action per dispatch, and at most one Lights call: commands that
-  # arrived meanwhile (even during that call) are admitted, and supersede,
-  # before the next frame. Every path that has made a call returns here
-  # through `continue/3` rather than trying the next frame itself.
+  # One action per dispatch: commands that arrived meanwhile (even during
+  # its calls) are admitted, and supersede, before the next frame. An
+  # action makes at most one Lights call, except a shared frame's (up to
+  # three: `Lights.all/1`, `Lights.groups/1` and the send; its check one).
+  # Every path that has made a call returns here through `continue/3`
+  # rather than trying the next frame itself.
   defp dispatch(state) do
     now = now()
-    state = state |> expire(now) |> signal_activity(false)
+    state = state |> wake_waiters() |> expire(now) |> signal_activity(false)
 
     case next_job(state, now) do
       nil ->
@@ -942,11 +988,18 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   defp default_radio_status, do: Radio.status(timeout: 500)
 
   defp next_job(state, now) do
-    state.jobs
-    |> Map.values()
+    (active_jobs(state) ++ Map.values(state.shared))
     |> Enum.filter(&(available_at(state, &1) <= now))
     |> Enum.min_by(&{priority(&1), &1.id}, fn -> nil end)
   end
+
+  # Every job but the bulb jobs waiting behind a shared frame: those have
+  # no action due and no deadline until it is done (`wake_waiters/1`).
+  defp active_jobs(state), do: state.jobs |> Map.values() |> Enum.reject(&waiting?(state, &1))
+
+  defp waiting?(state, %{wait: id}) when is_integer(id), do: Map.has_key?(state.shared, id)
+
+  defp waiting?(_state, _job), do: false
 
   # When a job's next action may run: frames not during a capacity hold,
   # follow-up frames not before the shared follow-up pacing allows.
@@ -978,14 +1031,17 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   # The next wake-up: the earliest due action (frames not before the
   # capacity hold), the earliest staleness bound, and, with work left, the
   # Presence keepalive (due `:keepalive_ms` after the last signal).
-  defp reschedule(%{jobs: jobs} = state) when map_size(jobs) == 0, do: arm(state, nil)
+  defp reschedule(%{jobs: jobs, shared: shared} = state)
+       when map_size(jobs) == 0 and map_size(shared) == 0,
+       do: arm(state, nil)
 
   defp reschedule(state) do
     now = now()
+    active = active_jobs(state) ++ Map.values(state.shared)
 
-    due = for job <- Map.values(state.jobs), do: available_at(state, job)
+    due = for job <- active, do: available_at(state, job)
 
-    deadlines = for job <- Map.values(state.jobs), do: job.deadline + 1
+    deadlines = for job <- active, do: job.deadline + 1
 
     # From the last signal, so re-arming (every status does) never
     # postpones the keepalive past the Presence hold.
@@ -1010,12 +1066,19 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   # A command that couldn't be sent in time is dropped: nothing runs
   # absurdly late. What did go out is still pushed.
   defp expire(state, now) do
-    state.jobs
-    |> Map.values()
+    (active_jobs(state) ++ Map.values(state.shared))
     |> Enum.filter(&(&1.deadline < now))
-    |> Enum.reduce(state, fn job, state ->
-      # A light that is no longer the one commanded gets no push.
-      if current?(state, job), do: expire_job(state, job), else: abandon(state, job)
+    |> Enum.reduce(state, fn
+      %{target: {:shared, _}, phase: :send} = job, state ->
+        Logger.info("TuyaMesh.Commander: #{describe(job.dest)} shared frame out of time")
+        shared_stopped(state, job)
+
+      %{target: {:shared, _}} = job, state ->
+        done(state, job)
+
+      job, state ->
+        # A light that is no longer the one commanded gets no push.
+        if current?(state, job), do: expire_job(state, job), else: abandon(state, job)
     end)
   end
 
@@ -1039,7 +1102,7 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   defp signal_activity(state, force?) do
     now = now()
 
-    if force? or (state.jobs != %{} and stale_signal?(state, now)) do
+    if force? or ((state.jobs != %{} or state.shared != %{}) and stale_signal?(state, now)) do
       Presence.command_activity(state.presence, state.activity_hold_ms)
       %{state | signalled_at: now}
     else
@@ -1049,6 +1112,9 @@ defmodule UniversalProxy.TuyaMesh.Commander do
 
   defp stale_signal?(%{signalled_at: nil}, _now), do: true
   defp stale_signal?(state, now), do: now - state.signalled_at >= div(state.keepalive_ms, 2)
+
+  defp done(state, %{target: {:shared, id}}),
+    do: wake_waiters(%{state | shared: Map.delete(state.shared, id)})
 
   defp done(state, job) do
     case Map.get(state.jobs, job.target) do
@@ -1065,6 +1131,11 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   defp current?(state, job), do: valid?(read_ids(state), job.target, job.command.device_id)
 
   defp valid?(ids, target, device_id), do: Map.get(ids, target) == device_id
+
+  # A broadcast has no sub-device: what it reaches is checked before
+  # every frame (`shared_reaches?/3`).
+  defp shared_current?(_ids, %{dest: :broadcast}), do: true
+  defp shared_current?(ids, job), do: valid?(ids, job.dest, job.device_id)
 
   defp abandon(state, job) do
     Logger.info(
@@ -1084,6 +1155,9 @@ defmodule UniversalProxy.TuyaMesh.Commander do
       Map.split_with(state.jobs, fn {target, job} ->
         Map.get(ids, target) == job.command.device_id
       end)
+
+    # A shared group frame whose group changed is dropped; its bulbs go on.
+    shared = Map.filter(state.shared, fn {_id, job} -> shared_current?(ids, job) end)
 
     if stale != %{} do
       Logger.info("TuyaMesh.Commander: mesh changed; dropped #{map_size(stale)} commands")
@@ -1111,11 +1185,12 @@ defmodule UniversalProxy.TuyaMesh.Commander do
 
     taken = stale |> Map.values() |> Enum.flat_map(& &1.resolved)
 
-    %{state | jobs: jobs, views: views}
+    %{state | jobs: jobs, views: views, shared: shared}
     |> forget_pushed(stale_pushed)
     |> mark_dirty(renewed ++ unpushed)
     |> mark_taken(Enum.uniq(taken))
     |> led_reconciled(Map.values(stale), ids)
+    |> wake_waiters()
   end
 
   defp read_ids(state) do
@@ -1633,6 +1708,7 @@ defmodule UniversalProxy.TuyaMesh.Commander do
 
     effects
     |> Enum.reduce(%{state | led: led}, &led_effect(&2, &1, command))
+    |> share(effects)
     |> demonitor_idle()
     |> arm_led()
   end
@@ -1645,8 +1721,9 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   end
 
   # A bulb job carrying the whole state: it leaves music mode whatever
-  # the state sets. It replaces the bulb's job, even when it can't start.
-  defp led_effect(state, {:send, mac, attempt, _seq, dps, batches}, _command) do
+  # the state sets. It replaces the bulb's job, even when it can't start
+  # (and so any shared frame planned with it, see `share/2`).
+  defp led_effect(state, {:send, mac, attempt, _seq, dps, batches, _kind}, _command) do
     target = {:bulb, mac}
 
     case in_mesh(state).(mac) do
@@ -1752,6 +1829,266 @@ defmodule UniversalProxy.TuyaMesh.Commander do
     do: led(state, {:job, mac, attempt, if(pending == [], do: :ok, else: :failed)})
 
   defp led_outcome(state, _job), do: state
+
+  # ── Shared frames ────────────────────────────────────────────────────
+
+  # A shared frame (see "LED stream"), kept in `state.shared` by id, never
+  # in `jobs`: `dest`, the bulb jobs waiting behind it (`waiters`, MAC =>
+  # job id), the frames they are all owed (`batches`, which each waiter's
+  # `pending` still equals), those left to send (`pending`) and those
+  # accepted (`sent`, whole batches in order), and each waiter's report
+  # times just before the first frame went (`snapshot`).
+  @typep shared :: %{
+           id: pos_integer(),
+           target: {:shared, pos_integer()},
+           dest: SharedPlan.dest(),
+           device_id: non_neg_integer() | nil,
+           waiters: %{String.t() => pos_integer()},
+           batches: [Commands.batch()],
+           pending: [Commands.batch()],
+           sent: [Commands.batch()],
+           snapshot: %{String.t() => SharedPlan.stamps() | :unknown} | nil,
+           phase: :send | :check,
+           ready_at: integer(),
+           deadline: integer()
+         }
+
+  @shareable [:restore, :own, :let_go]
+
+  # The restore jobs one event started (never an HA command's), planned
+  # into shared frames by `SharedPlan`; their bulb jobs wait behind them.
+  defp share(state, effects) do
+    started =
+      for {:send, mac, attempt, _seq, _dps, batches, kind} <- effects,
+          kind in @shareable,
+          match?(
+            %{led: {^mac, ^attempt}, sent: [], wait: nil},
+            Map.get(state.jobs, {:bulb, mac})
+          ),
+          do: {mac, batches}
+
+    case SharedPlan.partition(started) do
+      [] -> state
+      partitions -> plan_shared(state, partitions)
+    end
+  end
+
+  # Lights and the Store are read only for what a partition can use.
+  defp plan_shared(state, partitions) do
+    inventory = read_inventory(state)
+    whole? = Enum.any?(partitions, fn {_batches, macs} -> SharedPlan.same?(macs, inventory) end)
+    known = if whole?, do: known_bulbs(state.lights.all(state.lights_opts))
+    broadcast? = &SharedPlan.broadcast?(elem(&1, 1), inventory, known)
+    reach = if Enum.all?(partitions, broadcast?), do: [], else: group_reach(state)
+
+    partitions
+    |> SharedPlan.targets(inventory, known, reach)
+    |> Enum.reduce(state, &start_shared(&2, &1))
+  end
+
+  defp known_bulbs({:ok, bulbs}) when is_list(bulbs), do: for(%{mac: mac} <- bulbs, do: mac)
+  defp known_bulbs(_unknown), do: nil
+
+  # Every live group with a sub-device id (or only `gid`), and every
+  # bulb a frame to it may reach: its members and the bulbs Lights says
+  # may still hold it.
+  defp group_reach(state, only \\ nil) do
+    ids = read_ids(state)
+
+    case state.lights.groups(state.lights_opts) do
+      {:ok, %{groups: groups}} ->
+        for %{local_id: gid, deleted: false, members: members, holders: holders} <- groups,
+            only == nil or gid == only,
+            is_integer(Map.get(ids, {:group, gid})),
+            do: {gid, members ++ holders}
+
+      _unknown ->
+        []
+    end
+  end
+
+  defp read_inventory(state) do
+    case state.inventory.() do
+      {:ok, macs} when is_list(macs) -> macs
+      _unknown -> nil
+    end
+  end
+
+  # Every waiter has a fresh bulb job here: `SharedPlan.targets/4` only
+  # returns bulbs of the partitions `share/2` built from them.
+  defp start_shared(state, {dest, macs, batches}) do
+    id = state.next_id
+
+    job = %{
+      id: id,
+      target: {:shared, id},
+      dest: dest,
+      device_id: Map.get(read_ids(state), dest),
+      waiters: Map.new(macs, &{&1, state.jobs[{:bulb, &1}].id}),
+      batches: batches,
+      phase: :send,
+      pending: batches,
+      sent: [],
+      snapshot: nil,
+      ready_at: now(),
+      deadline: now() + state.stale_ms
+    }
+
+    wait = fn bulb_job -> %{bulb_job | wait: id} end
+    jobs = Enum.reduce(macs, state.jobs, &Map.update!(&2, {:bulb, &1}, wait))
+    Logger.debug("TuyaMesh.Commander: #{length(macs)} bulbs share a frame (#{describe(dest)})")
+    %{state | next_id: id + 1, jobs: jobs, shared: Map.put(state.shared, id, job)}
+  end
+
+  # Each frame goes only while it reaches exactly the bulbs still waiting
+  # for it. The waiters' report times are read right before the first,
+  # so only a report after it can confirm it (unreadable: none can).
+  @spec run_shared(map(), shared()) :: map()
+  defp run_shared(state, %{phase: :send, pending: []} = job), do: shared_stopped(state, job)
+
+  defp run_shared(state, %{phase: :send, pending: [batch | rest]} = job) do
+    read = if job.sent == [] or job.dest == :broadcast, do: state.lights.all(state.lights_opts)
+
+    job =
+      if job.sent == [],
+        do: %{job | snapshot: SharedPlan.baseline(read, Map.keys(job.waiters))},
+        else: job
+
+    if shared_intact?(state, job, read),
+      do: send_shared(state, job, batch, rest),
+      else: shared_stopped(state, job)
+  end
+
+  defp run_shared(state, %{phase: :check} = job) do
+    state =
+      case state.lights.all(state.lights_opts) do
+        {:ok, bulbs} ->
+          by_key = SharedPlan.by_key(bulbs)
+          Enum.reduce(job.waiters, state, &confirm_waiter(&2, job, &1, by_key))
+
+        {:error, reason} ->
+          Logger.debug("TuyaMesh.Commander: shared frame unconfirmed (#{inspect(reason)})")
+          state
+      end
+
+    done(state, job)
+  end
+
+  defp send_shared(state, job, batch, rest) do
+    case lights_send(state, job.dest, batch) do
+      :ok ->
+        job = %{job | pending: rest, sent: job.sent ++ [batch]}
+        state = accepted_frame(state)
+        if rest == [], do: to_check(state, job), else: continue(state, job, 0)
+
+      {:error, reason} when reason in @retryable ->
+        hold(state, job)
+
+      {:error, reason} ->
+        Logger.info("TuyaMesh.Commander: #{describe(job.dest)} failed: #{inspect(reason)}")
+        shared_stopped(state, job)
+    end
+  end
+
+  # No more frames go: what was accepted is still confirmed (the rest of
+  # each waiter's frames go out as its own); with nothing accepted the
+  # waiters go on at once.
+  defp shared_stopped(state, %{sent: []} = job) do
+    Logger.debug("TuyaMesh.Commander: #{describe(job.dest)} shared frame dropped")
+    done(state, job)
+  end
+
+  defp shared_stopped(state, job), do: to_check(state, %{job | pending: []})
+
+  # The check comes `:window_ms` after the frame airs: the frames the
+  # Radio holds when it is accepted (each `:followup_gap_ms`, one frame's
+  # airtime) air first. An unknown queue counts as empty: a check that
+  # comes too early only leaves the bulbs unconfirmed.
+  defp to_check(state, job) do
+    queued =
+      case radio_status(state) do
+        {:ok, %{queued: n}} when is_integer(n) and n > 0 -> n
+        _empty_or_unknown -> 0
+      end
+
+    ready_at = now() + state.window_ms + queued * state.followup_gap_ms
+
+    put_job(state, %{job | phase: :check, ready_at: ready_at, deadline: ready_at + state.stale_ms})
+  end
+
+  defp radio_status(state) do
+    state.radio_status.()
+  catch
+    :exit, _reason -> {:error, :unknown}
+  end
+
+  # A waiter whose report shows every frame confirmed is done as if its
+  # own job had sent them; one with some confirmed keeps only the rest.
+  # Its `pending` is still the shared frames it waited for (it never ran).
+  defp confirm_waiter(state, job, {mac, job_id}, by_key) do
+    case Map.get(state.jobs, {:bulb, mac}) do
+      %{id: ^job_id, wait: wait, pending: pending} = waiter
+      when wait == job.id and pending == job.batches ->
+        bulb = Map.get(by_key, SharedPlan.key(mac))
+        rest = SharedPlan.remaining(pending, job.sent, Map.fetch!(job.snapshot, mac), bulb)
+        landed = pending -- rest
+        state = Enum.reduce(landed, state, &record(&2, waiter, &1))
+
+        cond do
+          landed == [] -> state
+          rest == [] -> done(push(state, waiter), %{waiter | pending: []})
+          true -> put_job(state, %{waiter | pending: rest})
+        end
+
+      _replaced ->
+        state
+    end
+  end
+
+  defp shared_intact?(state, job, read) do
+    waiting? = Enum.all?(Map.keys(job.waiters), &waiting_behind?(state, job, &1))
+    waiting? and shared_reaches?(state, job, read)
+  end
+
+  # Whether `mac`'s bulb job is still the one planned behind `job`.
+  defp waiting_behind?(state, job, mac) do
+    %{id: shared_id, waiters: %{^mac => job_id}} = job
+    match?(%{id: ^job_id, wait: ^shared_id}, Map.get(state.jobs, {:bulb, mac}))
+  end
+
+  # A broadcast reaches exactly the bulbs the Store and Lights know; a
+  # group frame its members and possible holders.
+  defp shared_reaches?(state, %{dest: :broadcast} = job, read),
+    do: SharedPlan.broadcast?(Map.keys(job.waiters), read_inventory(state), known_bulbs(read))
+
+  defp shared_reaches?(state, %{dest: {:group, gid} = dest} = job, _read) do
+    case group_reach(state, gid) do
+      [{^gid, reach}] ->
+        valid?(read_ids(state), dest, job.device_id) and
+          SharedPlan.reaches?(Map.keys(job.waiters), reach)
+
+      _gone ->
+        false
+    end
+  end
+
+  # Bulb jobs whose shared frame is gone go on alone, from now.
+  defp wake_waiters(state) do
+    now = now()
+
+    jobs =
+      Map.new(state.jobs, fn
+        {target, %{wait: id} = job} when is_integer(id) ->
+          if Map.has_key?(state.shared, id),
+            do: {target, job},
+            else: {target, %{job | wait: nil, ready_at: now, deadline: now + state.stale_ms}}
+
+        other ->
+          other
+      end)
+
+    %{state | jobs: jobs}
+  end
 
   # After a Store change: dropped LED jobs failed, queued commands for a
   # light that lost its sub-device id are revoked (as its own job would
@@ -1973,4 +2310,5 @@ defmodule UniversalProxy.TuyaMesh.Commander do
 
   defp describe({:bulb, mac}), do: "bulb #{mac}"
   defp describe({:group, gid}), do: "group #{gid}"
+  defp describe(:broadcast), do: "broadcast"
 end
