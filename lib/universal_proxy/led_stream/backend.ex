@@ -52,8 +52,11 @@ defmodule UniversalProxy.LedStream.Backend do
   """
   @callback check_available(reply_to(), config()) :: :ok
 
-  @doc "Subscribes the caller to the back end's availability events."
-  @callback subscribe(config()) :: :ok
+  @doc """
+  Subscribes the caller to the back end's availability events; an error
+  when that can't be done now (the Hub tries again).
+  """
+  @callback subscribe(config()) :: :ok | {:error, term()}
 
   @doc "`{:available, up?}` for an availability event, `:ignore` for anything else."
   @callback availability(message :: term(), config()) :: {:available, boolean()} | :ignore

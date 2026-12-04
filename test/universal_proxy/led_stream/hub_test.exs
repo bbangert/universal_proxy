@@ -26,7 +26,11 @@ defmodule UniversalProxy.LedStream.HubTest do
     end
 
     @impl true
-    def subscribe(c), do: tell(c, :subscribe)
+    # `subscribe: {:error, reason}` in the Agent fails it.
+    def subscribe(c) do
+      tell(c, :subscribe)
+      Agent.get(c.agent, &Map.get(&1, :subscribe, :ok))
+    end
 
     @impl true
     def availability({:fake_mesh, up?}, _c), do: {:available, up?}
@@ -1405,6 +1409,47 @@ defmodule UniversalProxy.LedStream.HubTest do
       for v <- 1..30, do: frame(hub, <<v, 0, 0, 0, v, 0>>)
       assert %{playout_dropped: dropped} = Hub.status(hub)
       assert dropped > 0
+    end
+  end
+
+  describe "subscriptions" do
+    test "with PubSub down at start, both are retried; once made, settings and mesh catch up",
+         ctx do
+      pubsub = :"led_hub_late_pubsub_#{System.unique_integer([:positive])}"
+      Agent.update(ctx.agent, &Map.merge(&1, %{subscribe: {:error, :no_pubsub}, up?: false}))
+      hub = start_hub(ctx, pubsub: pubsub)
+      assert %{unsubscribed: [_, _], resub_at: at} = :sys.get_state(hub)
+      assert is_integer(at)
+
+      # Missed while unsubscribed: a settings change and the mesh coming up.
+      :ok = Store.put_settings(%{silence_ms: 4_000}, ctx.store)
+      Agent.update(ctx.agent, &Map.merge(&1, %{subscribe: :ok, up?: true}))
+      start_supervised!({Phoenix.PubSub, name: pubsub}, id: :late_pubsub)
+
+      advance(ctx, 1_000)
+      wake(hub)
+      assert_receive {:backend, :subscribe}, 1_000
+      assert %{unsubscribed: [], resub_at: nil} = :sys.get_state(hub)
+      assert %{mesh_up?: true} = sync(hub)
+      assert %{settings: %{silence_ms: 4_000}} = :sys.get_state(hub)
+
+      # Subscribed for real: the next change arrives by itself.
+      :ok = Store.put_settings(%{silence_ms: 5_000}, ctx.store)
+      Phoenix.PubSub.broadcast(pubsub, Store.topic(), {:led_stream_store, :settings_changed})
+      until(hub, &(&1.settings.silence_ms == 5_000))
+    end
+
+    # Its supervisor starts it again, subscribing afresh (or retrying).
+    test "a PubSub restart takes the subscribed Hub down with it", ctx do
+      pubsub = :"led_hub_restarting_pubsub_#{System.unique_integer([:positive])}"
+      start_supervised!({Phoenix.PubSub, name: pubsub}, id: :restarting_pubsub)
+      hub = start_hub(ctx, pubsub: pubsub)
+      assert %{unsubscribed: []} = :sys.get_state(hub)
+      Process.unlink(hub)
+      ref = Process.monitor(hub)
+
+      stop_supervised!(:restarting_pubsub)
+      assert_receive {:DOWN, ^ref, :process, ^hub, :shutdown}, 1_000
     end
   end
 

@@ -359,7 +359,7 @@ defmodule UniversalProxy.LedStream.Backend.TuyaMeshTest do
     refute_received {:commander, _}
   end
 
-  test "status broadcasts reach a subscriber; no PubSub is no error" do
+  test "status broadcasts reach a subscriber; no PubSub is an error to retry" do
     pubsub = :"led_backend_pubsub_#{System.unique_integer([:positive])}"
     start_supervised!({Phoenix.PubSub, name: pubsub})
     assert :ok = TuyaMesh.subscribe(pubsub: pubsub)
@@ -372,7 +372,7 @@ defmodule UniversalProxy.LedStream.Backend.TuyaMeshTest do
 
     assert_receive {:tuya_mesh_status, @status}, 1_000
 
-    assert :ok = TuyaMesh.subscribe(pubsub: :no_such_pubsub)
+    assert {:error, :no_pubsub} = TuyaMesh.subscribe(pubsub: :no_such_pubsub)
   end
 
   test "dests are every dest the Resolver's status offers" do

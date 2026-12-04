@@ -88,7 +88,11 @@ defmodule UniversalProxy.LedStream.Hub do
   without sending it.
 
   Availability is asked for once, by message (`Backend.check_available/2`),
-  then follows the back end's events.
+  then follows the back end's events. A subscription (to those events, or
+  to the Store's change notices) that can't be made at start, PubSub
+  not running, is retried every `:resubscribe_ms` (1 000); once made,
+  availability is asked again and the settings read again, for what
+  was missed meanwhile.
 
   ## Home Assistant overrides
 
@@ -172,7 +176,8 @@ defmodule UniversalProxy.LedStream.Hub do
     store_retry_ms: 5_000,
     keepalive_ms: 2_000,
     overlay_interval_ms: 1_000,
-    overlay_refresh_ms: 5_000
+    overlay_refresh_ms: 5_000,
+    resubscribe_ms: 1_000
   ]
 
   @type status :: %{
@@ -268,6 +273,8 @@ defmodule UniversalProxy.LedStream.Hub do
           clock: clock,
           session_opts: Keyword.get(opts, :session_opts, []),
           live_session_opts: [],
+          unsubscribed: [:backend, :store],
+          resub_at: nil,
           scheduler_opts: Keyword.get(opts, :scheduler_opts, []),
           gen: 0,
           settings: Store.defaults(),
@@ -315,16 +322,9 @@ defmodule UniversalProxy.LedStream.Hub do
 
   @impl GenServer
   def handle_continue(:start, state) do
-    :ok = backend(state, :subscribe, [])
-    subscribe_store(state)
-    check = make_ref()
-    :ok = backend(state, :check_available, [{self(), {:led_stream_available, check}}])
     now = now(state)
-
-    state =
-      %{state | availability_check: check}
-      |> request_recovery(now)
-
+    {state, _made} = subscribe(state, now)
+    state = state |> check_availability() |> request_recovery(now)
     {:noreply, finish(state, now)}
   end
 
@@ -447,11 +447,8 @@ defmodule UniversalProxy.LedStream.Hub do
   def handle_info({{:led_stream_available, _ref}, _up?}, state), do: {:noreply, state}
 
   def handle_info({:led_stream_store, :settings_changed}, state) do
-    abandon(state.settings_req)
-    req = Store.request(:settings, state.store)
     now = now(state)
-    state = %{state | settings_req: %{req: req, deadline: now + state.store_timeout_ms}}
-    {:noreply, finish(state, now)}
+    {:noreply, state |> read_settings(now) |> finish(now)}
   end
 
   def handle_info({:DOWN, monitor, :process, _pid, reason} = message, state) do
@@ -499,10 +496,45 @@ defmodule UniversalProxy.LedStream.Hub do
 
   # -- Setup --
 
-  defp subscribe_store(state) do
-    Phoenix.PubSub.subscribe(state.pubsub, Store.topic())
+  # The back end's events and the Store's change notices. One that can't
+  # be made (PubSub not running) is retried every `:resubscribe_ms`; made
+  # late, each catches up on what it missed: the settings are read, the
+  # availability asked again. A subscription links the Hub to the PubSub
+  # registry, so a PubSub restart restarts the Hub, which subscribes
+  # afresh.
+  defp subscribe(state, now) do
+    {made, left} = Enum.split_with(state.unsubscribed, &subscribed?(state, &1))
+    resub_at = if left != [], do: now + state.resubscribe_ms
+    {%{state | unsubscribed: left, resub_at: resub_at}, made}
+  end
+
+  defp subscribed?(state, :backend), do: backend(state, :subscribe, []) == :ok
+
+  # Registry raises (not exits) when PubSub isn't started.
+  defp subscribed?(state, :store) do
+    Phoenix.PubSub.subscribe(state.pubsub, Store.topic()) == :ok
   rescue
-    ArgumentError -> :ok
+    ArgumentError -> false
+  end
+
+  defp resubscribe(%{resub_at: at} = state, now) when is_integer(at) and at <= now do
+    {state, made} = subscribe(state, now)
+    state = if :store in made, do: read_settings(state, now), else: state
+    if :backend in made, do: check_availability(state), else: state
+  end
+
+  defp resubscribe(state, _now), do: state
+
+  defp read_settings(state, now) do
+    abandon(state.settings_req)
+    req = Store.request(:settings, state.store)
+    %{state | settings_req: %{req: req, deadline: now + state.store_timeout_ms}}
+  end
+
+  defp check_availability(state) do
+    check = make_ref()
+    :ok = backend(state, :check_available, [{self(), {:led_stream_available, check}}])
+    %{state | availability_check: check}
   end
 
   # (Re)builds everything that follows from the settings; only while idle.
@@ -925,7 +957,8 @@ defmodule UniversalProxy.LedStream.Hub do
   end
 
   defp expire(state, now) do
-    state = state |> expire_flight(now) |> expire_store(now) |> retry_store(now)
+    state =
+      state |> expire_flight(now) |> expire_store(now) |> retry_store(now) |> resubscribe(now)
 
     {state, events} =
       case state.snapshot_req do
@@ -1255,6 +1288,7 @@ defmodule UniversalProxy.LedStream.Hub do
       state.settings_req && state.settings_req.deadline,
       state.recovery_at,
       state.clear_retry_at,
+      state.resub_at,
       keepalive,
       overlay
       | deadlines

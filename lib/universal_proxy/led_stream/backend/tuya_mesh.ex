@@ -72,7 +72,7 @@ defmodule UniversalProxy.LedStream.Backend.TuyaMesh do
     Phoenix.PubSub.subscribe(opt(config, :pubsub, UniversalProxy.PubSub), TuyaMesh.topic())
   rescue
     # Registry raises (not exits) when PubSub isn't started.
-    ArgumentError -> :ok
+    ArgumentError -> {:error, :no_pubsub}
   end
 
   @impl Backend
