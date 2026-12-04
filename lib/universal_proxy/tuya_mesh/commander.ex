@@ -250,7 +250,11 @@ defmodule UniversalProxy.TuyaMesh.Commander do
     * **A restarted Commander** starts with nothing held, released or
       owed: like every other queued command, what was waiting is lost.
       The Hub's next overlay report (every few seconds) holds its bulbs
-      again.
+      again. An HA command received since it started makes a restore of
+      a bulb no stream took here stale (the stream that took it is
+      older), and that bulb is taken back from the Hub, as after a cold
+      boot, when the Hub's recovered snapshot is older than every
+      command.
   """
 
   use GenServer

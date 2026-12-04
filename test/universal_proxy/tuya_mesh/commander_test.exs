@@ -2122,6 +2122,8 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
       Commander.command(cmd({:bulb, @a}, warm_full_on()), pid)
       idle(pid)
       sets()
+      # The stream takes A after that command, as the Hub's snapshot does.
+      {:ok, _} = Commander.led_snapshot([@a], pid)
       hub = hub_process()
       hold_for(pid, hub, [@a], [@a])
       kill_hub(pid, hub)
@@ -2464,6 +2466,7 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
       Commander.command(cmd({:bulb, @a}, warm_full_on()), pid)
       idle(pid)
       sets()
+      {:ok, _} = Commander.led_snapshot([@a], pid)
       hold(pid, [@a], [@a])
 
       # Let go with nothing owed: restored here, its frame held back...

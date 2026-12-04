@@ -472,4 +472,27 @@ defmodule UniversalProxy.LedStream.HubCommanderTest do
     assert shown(sent, @a) == %{}
     assert shown(sent, @b) == restored(@state_b)
   end
+
+  # A cold boot: the stream that left the snapshot is older than this
+  # Commander, and HA commands A before the Hub can read the Store.
+  test "a command before boot recovery reads the Store stands over its restore", ctx do
+    :ok = Store.put_snapshot(%{bulbs: @saved, dests: %{@group => [@a, @b, @c]}}, ctx.store)
+    :ok = :sys.suspend(ctx.store)
+    hub = start_hub(ctx)
+
+    command(ctx, {:bulb, @a}, off())
+    settled(ctx)
+    assert %{on: false} = shown(sets(), @a)
+
+    :ok = :sys.resume(ctx.store)
+    wait_until(fn -> Store.snapshot(ctx.store) == {:ok, nil} end)
+    assert %{phase: :idle} = Hub.status(hub)
+    settled(ctx)
+    sent = sets()
+
+    # HA's off stands: taken back from the recovering Hub, never turned on.
+    refute Enum.any?(for {@a, batch} <- sent, do: Keyword.get(batch, :on) == true)
+    assert shown(sent, @b) == restored(@state_b)
+    assert shown(sent, @c) == restored(@state_c)
+  end
 end

@@ -201,6 +201,21 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
       assert {_t, [{:answer, :r, :ok}]} = ev(t, {:restore, :r, %{@a => @white}})
     end
 
+    # A snapshot left by a stream before this state began (boot recovery,
+    # a restarted Commander): every command since is newer than it.
+    test "a restore of a bulb no stream took here is stale after any command here" do
+      {t, [:pass]} = cmd(new(), [@a], off())
+      assert {_t, [{:answer, :r, :ok}]} = ev(t, {:restore, :r, %{@a => @white}})
+
+      # Held again by the recovering owner: taken back for HA.
+      {t, [:pass]} = cmd(new(), [@a], off())
+      assert {_t, [{:release, _id, [@a]}]} = overlay(t, [@a], [], %{@a => @white})
+
+      # Never commanded: restored.
+      {_t, fx} = ev(new(), {:restore, :r, %{@a => @white}})
+      assert send_to(fx, @a)
+    end
+
     test "4. a timed-out release whose send failed stays owed while the owner still reports it" do
       {t, _} = overlay(new(), [@a], [@a], %{@a => @white})
       {t, _} = cmd(t, [@a], off())

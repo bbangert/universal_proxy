@@ -58,15 +58,22 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
 
   Every map here is bounded by the bulbs, never by the number of events
   or the time elapsed: one record, `taken`, `quiet` entry and outstanding
-  release per bulb at most (`taken` is kept per bulb a stream took until
-  it leaves the mesh), one restore per bulb still pending for it, and a
+  release per bulb at most (`taken` is kept per bulb a stream took or a
+  command was received for, until it leaves the mesh), one restore per
+  bulb still pending for it, and a
   floor per bulb and DP until a newer report of that DP.
   Only `queued` grows with commands, and only within one
   `release_timeout_ms`.
 
   A restore is stale (acknowledged as done, never sent) when any HA
   command for the bulb was received since the stream took it
-  (`snapshot/2`), whether or not a restore completed in between.
+  (`snapshot/2`), whether or not a restore completed in between. For a
+  bulb no stream took since this state began (a snapshot left by a
+  stream before it: boot recovery, a restarted Commander), any command
+  received since it began counts: it is newer than that stream. A
+  command received before a restart is not known here; one for a held
+  bulb was answered by the Hub's release, which drops the bulb from
+  its snapshot.
 
   ## Events
 
@@ -337,14 +344,9 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
   defp event(t, {:command, origin, macs, request, settings, views}, now, fx) do
     {seq, t} = next(t)
 
-    taken =
-      Enum.reduce(macs, t.taken, fn mac, taken ->
-        if Map.has_key?(taken, mac) or Map.has_key?(t.bulbs, mac),
-          do: Map.put(taken, mac, :commanded),
-          else: taken
-      end)
-
-    t = %{t | taken: taken}
+    # Every commanded bulb, taken by a stream here or not: a snapshot
+    # left by a stream before this state began is older than the command.
+    t = %{t | taken: Enum.reduce(macs, t.taken, &Map.put(&2, &1, :commanded))}
 
     if involved?(t, macs) do
       cmd = {seq, request, settings, origin}
