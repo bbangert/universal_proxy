@@ -149,6 +149,12 @@ defmodule UniversalProxy.TuyaBeaconMesh.RadioTransportTest do
     status
   end
 
+  # Fires the retry the Radio would run on its backoff timer. Tests that
+  # inspect the not-ready state park the timer far away (retry_ms /
+  # wedge_retry_ms of 60 s) and drive the retry through here, so the
+  # state they read cannot be replaced by a timer firing under load.
+  defp retry_now(ctx), do: send(ctx.pid, :retry_setup)
+
   defp events(ctx, events) do
     send(ctx.pid, {:fake, events})
     status!(ctx)
@@ -207,8 +213,8 @@ defmodule UniversalProxy.TuyaBeaconMesh.RadioTransportTest do
       a = frame(41)
       b = frame(42)
 
-      :ok = Radio.send_frame(a, 40, server: ctx.radio)
-      :ok = Radio.send_frame(b, 40, server: ctx.radio)
+      :ok = Radio.send_frame(a, 500, server: ctx.radio)
+      :ok = Radio.send_frame(b, 500, server: ctx.radio)
       ad_a = Carrier.ad_bytes(a)
       ad_b = Carrier.ad_bytes(b)
 
@@ -216,10 +222,10 @@ defmodule UniversalProxy.TuyaBeaconMesh.RadioTransportTest do
       assert %{tx: %{class: :normal, instance: 1}, queued: 1, last_tx_sn: 41} = status!(ctx)
       refute_received {:transport, {:transmit, _, _}}
 
-      assert_receive {:transport, {:stop_transmit, 1}}, 500
+      assert_receive {:transport, {:stop_transmit, 1}}, 2_000
       assert_receive {:transport, {:transmit, 2, ^ad_b}}
       assert %{last_tx_sn: 42} = status!(ctx)
-      assert_receive {:transport, {:stop_transmit, 2}}, 500
+      assert_receive {:transport, {:stop_transmit, 2}}, 2_000
       wait_until(fn -> status!(ctx).tx == nil end)
     end
 
@@ -237,7 +243,7 @@ defmodule UniversalProxy.TuyaBeaconMesh.RadioTransportTest do
     end
 
     test "an uncertain transmit re-runs setup" do
-      ctx = ready!(start_radio())
+      ctx = ready!(start_radio(retry_ms: 60_000))
       set(ctx, :transmit, {:uncertain, :gone})
 
       capture_log(fn ->
@@ -247,6 +253,8 @@ defmodule UniversalProxy.TuyaBeaconMesh.RadioTransportTest do
       assert_receive {:transport, :teardown}
       assert %{ready: false, last_error: {:advertise, :gone}} = status!(ctx)
       clear(ctx, :transmit)
+      refute_receive {:transport, {:setup, _}}, 50
+      retry_now(ctx)
       assert_receive {:transport, {:setup, false}}
       wait_until(fn -> status!(ctx).ready end)
     end
@@ -263,19 +271,27 @@ defmodule UniversalProxy.TuyaBeaconMesh.RadioTransportTest do
     end
 
     test "an advert that won't come off air re-runs setup" do
-      ctx = ready!(start_radio())
+      ctx = ready!(start_radio(retry_ms: 60_000))
       set(ctx, :stop_transmit, {:uncertain, :stuck})
       :ok = Radio.send_frame(frame(1), 60_000, server: ctx.radio)
 
       capture_log(fn -> :ok = Radio.stop_tx(server: ctx.radio) end)
+      assert_receive {:transport, :teardown}
       assert %{ready: false, last_error: {:stop_advertising, :stuck}} = status!(ctx)
+
+      # Setup is re-run on the retry, and the radio comes back.
+      clear(ctx, :stop_transmit)
+      refute_receive {:transport, {:setup, _}}, 50
+      retry_now(ctx)
+      assert_receive {:transport, {:setup, false}}
+      wait_until(fn -> status!(ctx).ready end)
     end
   end
 
   describe "wedge counting" do
     @tag :capture_log
     test "fault events count like controller-fault refusals and wedge it" do
-      ctx = ready!(start_radio(wedge_retry_ms: 30))
+      ctx = ready!(start_radio(wedge_retry_ms: 60_000))
 
       events(ctx, [{:fault, :hardware_error}])
       set(ctx, :transmit, {:fault, :cmd_timeout})
@@ -298,6 +314,7 @@ defmodule UniversalProxy.TuyaBeaconMesh.RadioTransportTest do
 
       # The next setup asks for a reset; the reset it reports counts.
       clear(ctx, :transmit)
+      retry_now(ctx)
       assert_receive {:transport, {:setup, true}}, 500
       wait_until(fn -> status!(ctx).ready end)
       assert %{recoveries: 1, wedge_streak: 1, last_recovery_at: %DateTime{}} = status!(ctx)
@@ -337,7 +354,7 @@ defmodule UniversalProxy.TuyaBeaconMesh.RadioTransportTest do
   describe "losses and health" do
     @tag :capture_log
     test "a lost event tears down and retries setup, keeping subscriptions" do
-      ctx = ready!(start_radio())
+      ctx = ready!(start_radio(retry_ms: 60_000))
       :ok = Radio.subscribe(self(), :all, server: ctx.radio)
       :ok = Radio.send_frame(frame(1), 60_000, server: ctx.radio)
       :ok = Radio.send_frame(frame(2), 60_000, server: ctx.radio)
@@ -347,6 +364,7 @@ defmodule UniversalProxy.TuyaBeaconMesh.RadioTransportTest do
       assert_receive {:transport, :teardown}
       assert {:error, :not_ready} = Radio.send_frame(frame(3), 40, server: ctx.radio)
 
+      retry_now(ctx)
       assert_receive {:transport, {:setup, false}}
       wait_until(fn -> status!(ctx).ready end)
       assert %{subscribers: 1, queued: 0, tx: nil} = status!(ctx)

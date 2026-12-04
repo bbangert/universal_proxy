@@ -20,6 +20,12 @@ defmodule UniversalProxy.ESPHome.BluetoothScannerTest do
   # this one (or both go async: false).
   @mode_key {Bluez.Client, :configured_mode}
 
+  # Positive assertions that cross a spawned relay process, and polling for
+  # asynchronous Registry cleanup, get a generous ceiling so a loaded
+  # full-suite run cannot starve them; they return as soon as the event
+  # arrives, so the ceiling costs nothing on a healthy run.
+  @relay_timeout 2_000
+
   # Stands in for Bluez.Client on the host: registers under
   # the real module name (never started outside the rpi3 target) and answers
   # {:set_mode, mode} with a canned reply.
@@ -74,7 +80,7 @@ defmodule UniversalProxy.ESPHome.BluetoothScannerTest do
     # Unsupervised + infinite receive loop — kill it at test end so these
     # don't leak across the suite.
     on_exit(fn -> Process.exit(pid, :kill) end)
-    assert_receive {:ready, ^tag}
+    assert_receive {:ready, ^tag}, @relay_timeout
     pid
   end
 
@@ -86,15 +92,27 @@ defmodule UniversalProxy.ESPHome.BluetoothScannerTest do
     end
   end
 
-  defp wait_until(fun, retries \\ 50)
-  defp wait_until(_fun, 0), do: flunk("condition not met in time")
+  # Polls `fun` until it returns true or `timeout` ms elapse (monotonic
+  # deadline, so a descheduled test process cannot burn the budget on sleeps
+  # alone). `fun` returns `{done?, observed}`; the last observed value is
+  # reported on failure.
+  defp wait_until(fun, timeout \\ @relay_timeout) do
+    deadline = System.monotonic_time(:millisecond) + timeout
+    do_wait_until(fun, deadline)
+  end
 
-  defp wait_until(fun, retries) do
-    if fun.() do
-      :ok
-    else
-      Process.sleep(10)
-      wait_until(fun, retries - 1)
+  defp do_wait_until(fun, deadline) do
+    case fun.() do
+      {true, _observed} ->
+        :ok
+
+      {false, observed} ->
+        if System.monotonic_time(:millisecond) > deadline do
+          flunk("condition not met in time; last observed: #{inspect(observed)}")
+        else
+          Process.sleep(5)
+          do_wait_until(fun, deadline)
+        end
     end
   end
 
@@ -140,25 +158,30 @@ defmodule UniversalProxy.ESPHome.BluetoothScannerTest do
 
       BluetoothScanner.on_advertisement(device())
 
-      assert_receive {:a, {:espex_ble_advertisement, _, _, _, _}}
-      assert_receive {:b, {:espex_ble_advertisement, _, _, _, _}}
+      assert_receive {:a, {:espex_ble_advertisement, _, _, _, _}}, @relay_timeout
+      assert_receive {:b, {:espex_ble_advertisement, _, _, _, _}}, @relay_timeout
     end
 
     test "a dead subscriber is auto-removed; survivors keep receiving" do
       registry = BluetoothScanner.registry_name()
       pid_a = start_subscriber(self(), :a)
-      start_subscriber(self(), :b)
+      pid_b = start_subscriber(self(), :b)
 
       assert Registry.count(registry) == 2
 
+      ref = Process.monitor(pid_a)
       Process.exit(pid_a, :kill)
-      # Registry monitors registered pids and removes them asynchronously.
-      wait_until(fn -> Registry.count(registry) == 1 end)
+      assert_receive {:DOWN, ^ref, :process, ^pid_a, :killed}, @relay_timeout
+      # Registry removes the dead pid asynchronously (its partition process
+      # handles the exit signal on its own schedule).
+      wait_until(fn ->
+        pids = for {pid, _} <- Registry.lookup(registry, :subscribers), do: pid
+        {pids == [pid_b], pids}
+      end)
 
       BluetoothScanner.on_advertisement(device())
 
-      assert_receive {:b, {:espex_ble_advertisement, _, _, _, _}}
-      refute_receive {:a, {:espex_ble_advertisement, _, _, _, _}}
+      assert_receive {:b, {:espex_ble_advertisement, _, _, _, _}}, @relay_timeout
     end
   end
 
@@ -213,13 +236,13 @@ defmodule UniversalProxy.ESPHome.BluetoothScannerTest do
       start_subscriber(self(), :a)
       start_subscriber(self(), :b)
       # Initial subscribe states — drain so the broadcast assertion is clean.
-      assert_receive {:a, {:espex_ble_scanner_state, :running, _, _}}
-      assert_receive {:b, {:espex_ble_scanner_state, :running, _, _}}
+      assert_receive {:a, {:espex_ble_scanner_state, :running, _, _}}, @relay_timeout
+      assert_receive {:b, {:espex_ble_scanner_state, :running, _, _}}, @relay_timeout
 
       assert :ok = BluetoothScanner.set_scanner_mode(:active)
 
-      assert_receive {:a, {:espex_ble_scanner_state, :running, :active, :active}}
-      assert_receive {:b, {:espex_ble_scanner_state, :running, :active, :active}}
+      assert_receive {:a, {:espex_ble_scanner_state, :running, :active, :active}}, @relay_timeout
+      assert_receive {:b, {:espex_ble_scanner_state, :running, :active, :active}}, @relay_timeout
     end
 
     test "a Client error passes through and nothing is broadcast" do
