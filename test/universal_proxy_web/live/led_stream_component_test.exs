@@ -831,6 +831,20 @@ defmodule UniversalProxyWeb.LedStreamComponentTest do
       assert has_element?(view, "#led-stream-map-add option[value='bulb:#{@mac2}']")
     end
 
+    test "a bulb stored by a MAC spelled another way is that bulb", %{conn: conn} do
+      :ok =
+        LedStream.Store.put_settings(%{
+          pixel_map: %{mode: :map, pixels: [{:node, "dc:23:53:0f:b3:4a"}]}
+        })
+
+      view = mount_tab(conn)
+
+      assert rows(view) == ["path light 2"]
+      refute has_element?(view, "#led-stream-map-add option[value='bulb:#{@mac2}']")
+      push(view, "map_add", %{"dest" => "bulb:#{@mac2}"})
+      assert rows(view) == ["path light 2"]
+    end
+
     test "crafted adds, duplicates and malformed rows change nothing", %{conn: conn} do
       view = mount_tab(conn)
       add(view, "bulb:#{@mac2}")
@@ -1090,6 +1104,32 @@ defmodule UniversalProxyWeb.LedStreamComponentTest do
       :ok
     end
 
+    test "a configured receiver in restart backoff reads as restarting", %{conn: conn} do
+      start_supervised!({FakeHub, {self(), hub_status(%{phase: :idle})}})
+
+      # The manager lists only running receivers: E1.31 is between restarts.
+      start_supervised!(
+        {FakeManager, %{protocols: [:ddp, :e131], receivers: %{ddp: receiver_status()}}}
+      )
+
+      view = mount_tab(conn)
+      assert has_element?(view, "#led-stream-lines", "DDP: listening on UDP 4048.")
+      assert has_element?(view, "#led-stream-lines", "E1.31: restarting.")
+      assert has_element?(view, "#led-stream-state", "Listening")
+    end
+
+    test "with no configured receiver listening the card doesn't say Listening",
+         %{conn: conn} do
+      start_supervised!({FakeHub, {self(), hub_status(%{phase: :idle})}})
+      start_supervised!({FakeManager, %{protocols: [:ddp, :e131], receivers: %{}}})
+
+      view = mount_tab(conn)
+      assert has_element?(view, "#led-stream-lines", "DDP: restarting.")
+      assert has_element?(view, "#led-stream-lines", "E1.31: restarting.")
+      assert has_element?(view, "#led-stream-state", "Not listening")
+      refute has_element?(view, "#led-stream-state", "Listening")
+    end
+
     test "the source is the claiming receiver's, not a silent one's old sender",
          %{conn: conn} do
       start_supervised!(
@@ -1230,6 +1270,7 @@ defmodule UniversalProxyWeb.LedStreamComponentTest do
 
     test "other phases and states of the Hub", %{conn: conn} do
       start_supervised!({FakeHub, {self(), hub_status(%{phase: :entering})}})
+      start_supervised!({FakeManager, %{protocols: [:ddp], receiver: receiver_status()}})
       view = mount_tab(conn)
       assert has_element?(view, "#led-stream-state", "Starting")
 
@@ -1283,6 +1324,7 @@ defmodule UniversalProxyWeb.LedStreamComponentTest do
     test "one sample at a time: refreshes while one is out are dropped", %{conn: conn} do
       put_ui_env(status_timeout_ms: 30_000)
       start_supervised!({FakeHub, {self(), :hold}})
+      start_supervised!({FakeManager, %{protocols: [:ddp], receiver: receiver_status()}})
 
       {:ok, view, _html} = live(conn, "/bluetooth")
       assert_receive :hub_status_call, 1_000
@@ -1324,7 +1366,7 @@ defmodule UniversalProxyWeb.LedStreamComponentTest do
       view = mount_tab(conn)
 
       assert has_element?(view, "#led-stream-lines", "DDP: not answering.")
-      assert has_element?(view, "#led-stream-state", "Listening")
+      assert has_element?(view, "#led-stream-state", "Not listening")
     end
 
     test "with no Hub or receivers running, an enabled stream reads Unavailable",

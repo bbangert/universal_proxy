@@ -42,6 +42,23 @@ defmodule UniversalProxy.LedStream.PixelMapTest do
       assert {:ok, _} = PixelMap.new(%{mode: :map, pixels: Enum.take(too_many, 255)})
     end
 
+    test "one bulb's MAC spelled two ways is a duplicate; labels stay exact" do
+      assert {:error, {:duplicate_dest, 1}} =
+               PixelMap.new(%{
+                 mode: :map,
+                 pixels: [{:node, "dc:23:53:0f:b3:4a"}, {:node, "DC23530FB34A"}]
+               })
+
+      assert {:error, {:duplicate_dest, 1}} =
+               PixelMap.new(%{
+                 mode: :mirror,
+                 pixels: [{:node, "DC-23-53-0F-B3-4A"}, {:node, "dc23530fb34a"}]
+               })
+
+      assert {:ok, _} =
+               PixelMap.new(%{mode: :map, pixels: [{:node, "Porch"}, {:node, "porch"}]})
+    end
+
     test "mirror lists are validated the same way" do
       too_many = for i <- 0..255, do: {:group, i}
       assert {:error, :too_many_pixels} = PixelMap.new(%{mode: :mirror, pixels: too_many})

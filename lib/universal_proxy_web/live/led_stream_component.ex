@@ -63,6 +63,7 @@ defmodule UniversalProxyWeb.LedStreamComponent do
   }
 
   alias UniversalProxy.LedStream.Receivers.Manager
+  alias UniversalProxy.TuyaBeaconMesh.Inventory
 
   @protocols [ddp: "DDP", e131: "E1.31"]
   @timing_fields ~w(delay_ms silence_ms window_ms allowed_sources)
@@ -438,9 +439,10 @@ defmodule UniversalProxyWeb.LedStreamComponent do
 
   # A bulb by MAC, a group by local id, when the mesh knows them.
   defp canonical({:node, who} = dest, assigns) do
-    case Enum.find(assigns.bulbs, &(&1.mac == who or &1.label == who)) do
-      %{mac: mac} -> {:node, mac}
-      nil -> dest
+    case {find_bulb(who, assigns.bulbs), Inventory.normalize_mac(who)} do
+      {%{mac: mac}, _} -> {:node, mac}
+      {nil, {:ok, mac}} -> {:node, mac}
+      {nil, :error} -> dest
     end
   end
 
@@ -452,6 +454,17 @@ defmodule UniversalProxyWeb.LedStreamComponent do
   end
 
   defp canonical(dest, _assigns), do: dest
+
+  # As the backend resolves a bulb: by MAC however written, else by label.
+  defp find_bulb(who, bulbs) do
+    by_mac =
+      case Inventory.normalize_mac(who) do
+        {:ok, mac} -> Enum.find(bulbs, &(&1.mac == mac))
+        :error -> nil
+      end
+
+    by_mac || Enum.find(bulbs, &(&1.label == who))
+  end
 
   defp dest_key(:broadcast), do: "all"
   defp dest_key({:node, who}), do: "bulb:" <> who
@@ -465,7 +478,7 @@ defmodule UniversalProxyWeb.LedStreamComponent do
   defp dest_label(:broadcast, _assigns), do: "Every bulb"
 
   defp dest_label({:node, who}, assigns) do
-    case Enum.find(assigns.bulbs, &(&1.mac == who or &1.label == who)) do
+    case find_bulb(who, assigns.bulbs) do
       %{label: label} when is_binary(label) -> label
       %{mac: mac} -> mac
       nil -> "#{who} (not in the mesh)"
@@ -1154,7 +1167,7 @@ defmodule UniversalProxyWeb.LedStreamComponent do
       ])
 
   defp status_view(%{sample: %{hub: hub} = sample, rates: rates, settings: settings}) do
-    {variant, label} = phase_badge(hub.phase, settings)
+    {variant, label} = phase_badge(hub.phase, settings, sample.receivers)
 
     %{
       variant: variant,
@@ -1170,11 +1183,26 @@ defmodule UniversalProxyWeb.LedStreamComponent do
   defp unavailable_view(_settings, lines),
     do: %{variant: :neutral, label: "Off", lines: lines, stats: nil}
 
-  defp phase_badge(:streaming, _settings), do: {:success, "Streaming"}
-  defp phase_badge(:entering, _settings), do: {:accent, "Starting"}
-  defp phase_badge(:restoring, _settings), do: {:accent, "Restoring bulbs"}
-  defp phase_badge(_idle, %{enabled?: true}), do: {:accent, "Listening"}
-  defp phase_badge(_idle, _settings), do: {:neutral, "Off"}
+  defp phase_badge(:streaming, _settings, _receivers), do: {:success, "Streaming"}
+  defp phase_badge(:entering, _settings, _receivers), do: {:accent, "Starting"}
+  defp phase_badge(:restoring, _settings, _receivers), do: {:accent, "Restoring bulbs"}
+
+  defp phase_badge(_idle, %{enabled?: true}, receivers) do
+    if listening?(receivers),
+      do: {:accent, "Listening"},
+      else: {:warning, "Not listening"}
+  end
+
+  defp phase_badge(_idle, _settings, _receivers), do: {:neutral, "Off"}
+
+  # Some configured receiver has its UDP port bound.
+  defp listening?({:ok, %{protocols: configured, receivers: receivers}}) do
+    Enum.any?(configured, fn protocol ->
+      match?({:ok, %{port: port}} when is_integer(port), Map.get(receivers, protocol))
+    end)
+  end
+
+  defp listening?(_unreadable), do: false
 
   defp hub_lines(hub) do
     recovering =
@@ -1201,13 +1229,18 @@ defmodule UniversalProxyWeb.LedStreamComponent do
 
   defp receiver_lines({:ok, %{enabled?: false}}), do: []
 
-  defp receiver_lines({:ok, %{enabled?: true, settings_error: error, receivers: receivers}}) do
+  # The manager lists only running receivers: a configured one missing is
+  # between restarts (or not started yet).
+  defp receiver_lines(
+         {:ok,
+          %{enabled?: true, settings_error: error, protocols: configured, receivers: receivers}}
+       ) do
     settings_line =
       if error, do: ["The receivers couldn't read the settings; retrying."], else: []
 
     settings_line ++
-      for {protocol, label} <- @protocols, Map.has_key?(receivers, protocol) do
-        receiver_line(label, Map.fetch!(receivers, protocol))
+      for {protocol, label} <- @protocols, protocol in configured do
+        receiver_line(label, Map.get(receivers, protocol, {:error, :not_running}))
       end
   end
 
