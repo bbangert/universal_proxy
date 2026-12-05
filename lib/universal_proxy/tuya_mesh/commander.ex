@@ -1070,7 +1070,6 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   # One whose fate is unknown (a timeout) isn't followed: its late report
   # is ignored.
   defp tracked_send(state, dest, batch, carried) do
-    state = prune_airing(state)
     ref = make_ref()
 
     case lights_send(state, dest, batch, notify: {self(), ref}) do
@@ -1219,10 +1218,12 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   # action makes at most one Lights call, except a shared frame's (up to
   # three: `Lights.all/1`, `Lights.groups/1` and the send; its check one).
   # Every path that has made a call returns here through `continue/3`
-  # rather than trying the next frame itself.
+  # rather than trying the next frame itself. Frames given up on are
+  # lost here, before a job is picked: a loss can replace jobs, and a
+  # step writes back the job it picked.
   defp dispatch(state) do
     now = now()
-    state = state |> wake_waiters() |> expire(now) |> signal_activity(false)
+    state = state |> prune_airing() |> wake_waiters() |> expire(now) |> signal_activity(false)
 
     case next_job(state, now) do
       nil ->
@@ -1418,7 +1419,9 @@ defmodule UniversalProxy.TuyaMesh.Commander do
       "TuyaMesh.Commander: #{describe(job.target)} is no longer the light commanded; dropped"
     )
 
-    %{done(state, job) | views: Map.delete(state.views, job.target)}
+    state = done(state, job)
+
+    %{state | views: Map.delete(state.views, job.target)}
     |> forget_pushed([job.target])
     |> mark_taken(job.resolved)
   end
@@ -2034,12 +2037,10 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   end
 
   # Held until every followed frame the Radio holds now has aired (or a
-  # replacement of it has): then the Radio holds nothing more of this
-  # restore. Bulbs whose frame was lost meanwhile turn the result into a
-  # failure for them.
+  # replacement of it has, or it was given up on): then the Radio holds
+  # nothing more of this restore. Bulbs whose frame was lost meanwhile
+  # turn the result into a failure for them.
   defp led_effect(state, {:answer, reply_to, result}, _command) do
-    state = prune_airing(state)
-
     {entry, restoring} =
       Map.pop(state.restoring, reply_to, %{macs: MapSet.new(), failed: MapSet.new()})
 
@@ -2210,7 +2211,9 @@ defmodule UniversalProxy.TuyaMesh.Commander do
 
   # A frame never reported within `:air_timeout_ms` (a killed Radio
   # reports nothing) is given up on: it counts as lost, and holds up no
-  # answer any more.
+  # answer any more. Only where no job or LED effect is in hand (a
+  # handler's start, `dispatch/1` before it picks a job): a loss can
+  # start or replace jobs, which a caller holding one would overwrite.
   defp prune_airing(state) do
     now = now()
     {gone, airing} = Map.split_with(state.airing, fn {_ref, %{until: until}} -> until <= now end)

@@ -4369,6 +4369,39 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
       wait_until(fn -> LedOverride.macs(:sys.get_state(pid).led) == [] end)
     end
 
+    test "older frames given up on as a newer command starts sending: it still lands" do
+      {pid, agent} = start(script: %{hold_air: true})
+      Commander.restore(%{@a => @state_a}, {self(), :restored}, pid)
+      accepted(pid, agent, 2)
+      Commander.command(cmd({:bulb, @a}, %Req{has_brightness: true, brightness: 0.5}), pid)
+      accepted(pid, agent, 4)
+      sets()
+
+      # Every frame so far outlives its bound, unnoticed until the next
+      # command's frames go: the loss sends that command anew, with what
+      # the lost one asked for.
+      :sys.replace_state(pid, fn s ->
+        Enum.reduce(s.airing, s, fn {ref, _e}, s -> put_in(s.airing[ref].until, now() - 1) end)
+      end)
+
+      Commander.command(cmd({:bulb, @a}, warm_full_on()), pid)
+      assert_receive {:restored, {:error, {:failed, [@a]}}}, 2_000
+      state = accepted(pid, agent, 6)
+
+      assert sets() == [
+               {@a, [on: true, mode: :white, temp: 0]},
+               {@a, [brightness: 1000]}
+             ]
+
+      # Its job finished for the attempt LedOverride is on: nothing left
+      # owed without a job or a retry.
+      assert %{desired: nil, retry_at: nil} = state.led.bulbs[@a]
+      assert state.jobs == %{}
+
+      for _ <- 1..6, do: air_next(agent)
+      wait_until(fn -> LedOverride.macs(:sys.get_state(pid).led) == [] end)
+    end
+
     test "asked again once aired, or for another state, it is sent again" do
       {pid, agent} = start(script: %{hold_air: true})
       hold(pid, [@c])
