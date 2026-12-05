@@ -211,6 +211,31 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   a full state (`Commands.restore_batches/1`, so the bulb leaves music
   mode whatever the state sets), a restore answer.
 
+  **Discharged on air.** A frame the Radio accepts may still never air
+  (dropped from its queue, refused on air, or a killed Radio), so what a
+  frame carries is discharged when it airs, never when it is accepted.
+  Every frame that carries something is followed (`notify:`,
+  `Radio.send_frame/3`) in `airing`, with what it carries: the LED job
+  it is part of (a bulb's restore, an HA command's full state, a free
+  bulb's base after a let-go or the Hub's death) and the repair entries
+  it would settle. An aired frame discharges both: the repair entries
+  leave the ledger, and an LED job whose frames all aired is discharged
+  in `LedOverride` (`{:aired, mac, attempt}`; until then a free bulb's
+  record stays). A frame replaced by a later followed one to the same
+  dest and DPs (the Radio coalesces those, so it carries at least the
+  same) hands everything it carried, and every answer waiting for it,
+  to that frame. Any other frame that never aired is lost, and
+  everything it carried is owed again: its repair entries never left;
+  its LED job fails if still sending, else `LedOverride` reinstates it
+  (`{:lost, mac, attempt}`: a free bulb's state goes again; a held bulb
+  is not restored any more, so its restore isn't skipped and its asker
+  restores it again); and its bulbs fail every unanswered restore of
+  them. What is accepted still updates the views and pushes to HA at
+  once: a loss sends the same state again, so HA already shows what the
+  bulb will show. A frame carrying nothing (an HA command for a bulb the
+  stream never touched, owed nothing) isn't followed: its loss is an
+  ordinary lost command.
+
     * **HA wins.** A command for a held bulb (or a group with a held
       member) asks the Hub to let the held bulbs go (`:release`, a
       message: this process never waits on the Hub). The commands for
@@ -230,9 +255,10 @@ defmodule UniversalProxy.TuyaMesh.Commander do
       they go back to their pre-stream state; its other bulbs get
       nothing. An effect choice that changes nothing pushes the light's
       state again. A choice with a real change is that change.
-    * **Owed until accepted.** A full state stays owed until every frame
+    * **Owed until aired.** A full state stays owed until every frame
       of it was accepted after the Hub stopped streaming the bulb (it
-      answered, reported the bulb no longer held, or died): a failed one
+      answered, reported the bulb no longer held, or died), and then
+      until they aired (see "Discharged on air"): a failed one
       is retried after `:owed_retry_ms`, doubling up to a minute; one
       sent while the Hub may still stream (no answer in time) is sent
       again once it stops, and the release is asked again meanwhile. A
@@ -267,12 +293,18 @@ defmodule UniversalProxy.TuyaMesh.Commander do
           frame briefly light a bulb to stay dark or show a wrong colour.
           The repair ledger (`repairs`) keeps this whatever happens to
           the bulb's jobs. Its invariant: from the moment a broadcast
-          frame is accepted, `repairs[mac]` holds the bulb's own saved
-          value for every value control that frame set on a bulb it
-          wasn't for, whatever that bulb's pending frames would set; an
-          entry leaves only when a frame setting that control is
-          accepted for that bulb (its own, or a group frame reaching it),
-          or when its sub-device id changes. Every reader of a bulb's
+          frame is accepted, `repairs[mac]` holds the bulb's own value
+          for every value control that frame set on a bulb it wasn't
+          for, whatever that bulb's pending frames would set; an entry
+          leaves only when a frame setting that control for that bulb
+          (its own, or a group frame reaching it) airs, or when its
+          sub-device id changes. Such a frame is followed whatever job
+          sent it; once accepted, the entry holds the value it sets
+          (the bulb's own now), until it airs. An entry owed anew by a
+          broadcast accepted after that frame (`owed_at`) stays: the
+          broadcast airs later, and the jobs it releases carry it. A
+          lost frame leaves its entries owed: an LED job's retry carries
+          them, else the bulb's next job does. Every reader of a bulb's
           own state sees its kept state overlaid with the ledger (a
           stream's snapshot, the bases kept for an overlay or a command,
           a bulb command's frames; the entries alone when nothing else
@@ -319,30 +351,27 @@ defmodule UniversalProxy.TuyaMesh.Commander do
       bulb's frames were accepted, or its report confirmed a shared
       frame (or a newer command took the bulb over): `:ok`, else
       `{:error, {:failed, macs}}`. It is answered (`{tag, result}`) once
-      the Radio holds none of the LED frames it had accepted by then
-      (shared frames, repairs and every LED bulb job's frames, an HA
-      command's for a bulb the stream touched included): every LED
-      frame is sent with `notify:` (`Radio.send_frame/3`), and each
-      `{:radio_tx, ref, _}` (aired, dropped or refused: the Radio holds
-      it no more) is waited for, so the asker's restore covers the
-      whole drain. The frames followed aren't tied to one restore: an
-      answer waits for every one followed when it is due, whichever
-      restore or command sent it. HA commands are never held by this,
-      only the answer. A frame not reported within `:air_timeout_ms`
-      (30 000, more than a full Radio queue's airtime; a killed Radio
-      reports nothing) is given up on: no answer, held or later, waits
-      for it any more, and each held answer is also sent as it stands
-      `:air_timeout_ms` after it was due. A frame reported `:dropped`
-      or refused never aired: unless a later followed frame for the
-      same bulbs is queued (it replaced this one, coalesced on the same
-      DPs), its bulbs fail every unanswered restore of them (`{:error,
-      {:failed, macs}}`, so the asker restores them again) and
-      `LedOverride` takes them as not restored (`{:lost, mac}`). A
-      restore of a bulb the owner holds, to exactly the state an
-      earlier restore put it in, while a frame carrying it (its own, or
-      a shared one) is still on air (the Hub issues its restore again
-      without a bulb an HA command took) sends nothing more for it; if
-      that frame is then lost, the bulb fails this restore too. A restore of a bulb an HA command was received for since
+      every followed frame (see "Discharged on air") in `airing` by
+      then aired, was lost, or (replaced) its replacement did, so the
+      asker's restore covers the whole drain. The frames followed
+      aren't tied to one restore: an answer waits for every one
+      followed when it is due, whichever restore or command sent it.
+      HA commands are never held by this, only the answer. A bulb an
+      LED job's frame was lost for before the answer fails it (the
+      restore's own frame, or any earlier one: at worst the asker
+      restores it once more). A frame not reported within
+      `:air_timeout_ms` (30 000, more than a full Radio queue's
+      airtime; a killed Radio reports nothing) is given up on as lost
+      (a late report of it is ignored), so no answer waits longer. A
+      shared frame carries nothing of its own (a waiter it reached is
+      confirmed by its report, or sends its own frames), so its loss
+      fails nothing. A restore of a bulb the owner holds, to exactly
+      the state an earlier restore put it in (`LedOverride.restored?/3`:
+      accepted, nothing of it lost since), while a frame carrying it
+      (its own, or a shared one) is still on air (the Hub issues its
+      restore again without a bulb an HA command took) sends nothing
+      more for it; if that frame is then lost, the bulb fails this
+      restore too. A restore of a bulb an HA command was received for since
       the stream took it (`led_snapshot/3`) is stale: it counts as done
       and isn't sent, so it never overwrites a newer command. A state
       that isn't a DP map (an older build's) is skipped.
@@ -550,19 +579,26 @@ defmodule UniversalProxy.TuyaMesh.Commander do
       # Values a broadcast changed on a bulb it wasn't for, owed back
       # (see "LED stream"): MAC => {sub-device id, entries}.
       repairs: %{},
-      # LED frames (an LED bulb job's or a shared frame's) the Radio
-      # accepted and hasn't reported off air yet: notify ref => %{macs,
-      # key (dest and DP ids, as the Radio coalesces), until (given up
-      # on then), seq (send order)}. Not tied to one
-      # restore: an answer waits for every frame here when it is due.
+      # When each bulb in `repairs` was last owed values (a broadcast
+      # went): MAC => integer, increasing.
+      owed_at: %{},
+      # Followed frames (see "Restore": an LED bulb job's, a shared
+      # frame, one settling repair entries) the Radio accepted and hasn't
+      # reported off air yet: notify ref => %{macs (every bulb it carries
+      # something to), leds ({mac, attempt} of the LED jobs it is part
+      # of), settles (MAC => {DPs it sets, the bulb's `owed_at` when
+      # sent}), key (dest and DP ids, as the Radio coalesces), until
+      # (given up on then), seq (send order)}. Not tied to one restore:
+      # an answer waits for every frame here when it is due.
       airing: %{},
+      air_timer: nil,
       # Restores not yet answered: reply_to => %{macs, failed}, `failed`
       # the bulbs whose accepted frame never aired (see "LED stream").
       restoring: %{},
       # Restore answers held until the frames they wait for aired:
       # token => %{reply_to, result, macs, failed, waiting (refs that
-      # were in `airing`, each leaving once reported or given up on),
-      # timer, order}.
+      # were in `airing`, each leaving once reported or given up on, or
+      # replaced by the frame that replaced it), order}.
       answers: %{},
       air_timeout_ms: Keyword.get(opts, :air_timeout_ms, 30_000)
     }
@@ -609,9 +645,11 @@ defmodule UniversalProxy.TuyaMesh.Commander do
     states =
       for {mac, dps} <- valid, present.(mac) != :gone, into: %{}, do: {mac, dps}
 
-    # A bulb whose restore to this very state was accepted and is still
-    # on its way to the air (the same restore asked again: the Hub
-    # re-issues it without a bulb an HA command took) needs no frame more.
+    # A bulb whose restore to this very state was accepted, with nothing
+    # of it lost since, and is still on its way to the air (the same
+    # restore asked again: the Hub re-issues it without a bulb an HA
+    # command took) needs no frame more; if that frame is lost, this
+    # restore fails it.
     state = prune_airing(state)
     airing = airing_macs(state)
     entry = %{macs: MapSet.new(Map.keys(states)), failed: MapSet.new()}
@@ -731,20 +769,9 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   def handle_info({:radio_tx, ref, outcome}, state),
     do: {:noreply, state |> aired(ref, outcome) |> demonitor_idle() |> reschedule()}
 
-  def handle_info({:air_timeout, token}, state) do
-    case Map.pop(state.answers, token) do
-      {nil, _answers} ->
-        {:noreply, state}
-
-      {held, answers} ->
-        Logger.info(
-          "TuyaMesh.Commander: #{MapSet.size(held.waiting)} restore frame(s) not seen off air " <>
-            "in #{state.air_timeout_ms} ms; answered"
-        )
-
-        {:noreply, %{state | answers: answers} |> answer(held) |> demonitor_idle()}
-    end
-  end
+  def handle_info({:air_prune, token}, %{air_timer: {token, _tref, _at}} = state),
+    do:
+      {:noreply, %{state | air_timer: nil} |> prune_airing() |> demonitor_idle() |> reschedule()}
 
   # The Hub can also be a restore's asker: each monitor has its own DOWN.
   def handle_info({:DOWN, mref, :process, pid, _reason}, state) do
@@ -984,35 +1011,79 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   # broadcast reaches this process. An LED job's frames are followed
   # until they air (see "LED stream").
   defp send_frame(state, job, dest, batch) do
-    case {current?(state, job), job} do
-      {false, _job} ->
-        {:stale, state}
+    if current?(state, job) do
+      case carried(state, job, dest, batch) do
+        %{leds: [], settles: settles} when settles == %{} ->
+          {lights_send(state, dest, batch, []), state}
 
-      {true, %{led: {mac, _attempt}, target: {:bulb, mac}}} ->
-        tracked_send(state, dest, batch, [mac])
+        carried ->
+          tracked_send(state, dest, batch, carried)
+      end
+    else
+      {:stale, state}
+    end
+  end
 
-      {true, _job} ->
-        {lights_send(state, dest, batch, []), state}
+  # What a frame of `job` carries (see "Restore"): the LED job it is part
+  # of, and the repair entries it would settle on the bulbs it reaches
+  # (those whose views it updates).
+  defp carried(state, job, dest, batch) do
+    leds =
+      case job do
+        %{led: {mac, _attempt} = led, target: {:bulb, mac}} -> [led]
+        _other -> []
+      end
+
+    sent = Commands.expected(batch)
+
+    settles =
+      for mac <- reached(state, job, dest),
+          stamp = owed_stamp(state, mac, sent),
+          stamp != nil,
+          into: %{},
+          do: {mac, {sent, stamp}}
+
+    macs = Enum.uniq(Enum.map(leds, &elem(&1, 0)) ++ Map.keys(settles))
+    %{macs: macs, leds: leds, settles: settles}
+  end
+
+  defp reached(_state, _job, {:bulb, mac}), do: [mac]
+
+  defp reached(state, job, {:group, _gid}),
+    do: Enum.reject(job.resolved, &newer_command?(state, &1, job))
+
+  # The bulb's `owed_at` when a frame setting `sent` would settle some of
+  # its repair entries, else nil.
+  defp owed_stamp(state, mac, sent) do
+    case Map.get(state.repairs, mac) do
+      {_id, owed} ->
+        if Enum.any?(owed, &Map.has_key?(sent, Commands.dp_id(&1))),
+          do: Map.get(state.owed_at, mac)
+
+      nil ->
+        nil
     end
   end
 
   # A send whose frame, once accepted, is in `airing` until the Radio
-  # reports it off air (or dropped). One whose fate is unknown (a
-  # timeout) isn't followed: its late report is ignored.
-  defp tracked_send(state, dest, batch, macs) do
+  # reports it off air (or dropped), carrying `carried` (see "Restore").
+  # One whose fate is unknown (a timeout) isn't followed: its late report
+  # is ignored.
+  defp tracked_send(state, dest, batch, carried) do
     state = prune_airing(state)
     ref = make_ref()
 
     case lights_send(state, dest, batch, notify: {self(), ref}) do
       :ok ->
-        entry = %{
-          macs: macs,
-          key: {dest, batch |> Keyword.keys() |> Enum.sort() |> Enum.uniq()},
-          until: now() + state.air_timeout_ms,
-          seq: System.unique_integer([:monotonic])
-        }
+        entry =
+          Map.merge(carried, %{
+            key: {dest, batch |> Keyword.keys() |> Enum.sort() |> Enum.uniq()},
+            until: now() + state.air_timeout_ms,
+            seq: System.unique_integer([:monotonic])
+          })
 
-        {:ok, put_in(state.airing[ref], entry)}
+        state = restate_repairs(state, carried.settles, batch)
+        {:ok, arm_air(put_in(state.airing[ref], entry))}
 
       other ->
         {other, state}
@@ -1396,7 +1467,9 @@ defmodule UniversalProxy.TuyaMesh.Commander do
     repairs =
       Map.filter(state.repairs, fn {mac, {id, _owed}} -> valid?(ids, {:bulb, mac}, id) end)
 
-    %{state | jobs: jobs, views: views, shared: shared, repairs: repairs}
+    owed_at = Map.take(state.owed_at, Map.keys(repairs))
+
+    %{state | jobs: jobs, views: views, shared: shared, repairs: repairs, owed_at: owed_at}
     |> forget_pushed(stale_pushed)
     |> mark_dirty(renewed ++ unpushed)
     |> mark_taken(Enum.uniq(taken))
@@ -1481,12 +1554,6 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   end
 
   defp record_light(state, job, sent) do
-    state =
-      case job.target do
-        {:bulb, mac} -> settle_repair(state, mac, sent)
-        _group -> state
-      end
-
     dps =
       (known(view_dps(state, job.target, job.command.device_id)) || job.base)
       |> Map.merge(sent)
@@ -1507,7 +1574,6 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   # A member whose state isn't known yet still gets the send times (and
   # no values), so a report older than the group's send can't win later.
   defp update_member_view(state, mac, sent, components, ids) do
-    state = settle_repair(state, mac, sent)
     target = {:bulb, mac}
 
     case Map.fetch(state.views, target) do
@@ -1967,9 +2033,10 @@ defmodule UniversalProxy.TuyaMesh.Commander do
     end
   end
 
-  # Held until every LED frame the Radio holds now has aired: then the
-  # Radio holds nothing more of this restore. Bulbs whose frame was
-  # lost meanwhile turn the result into a failure for them.
+  # Held until every followed frame the Radio holds now has aired (or a
+  # replacement of it has): then the Radio holds nothing more of this
+  # restore. Bulbs whose frame was lost meanwhile turn the result into a
+  # failure for them.
   defp led_effect(state, {:answer, reply_to, result}, _command) do
     state = prune_airing(state)
 
@@ -1981,23 +2048,18 @@ defmodule UniversalProxy.TuyaMesh.Commander do
       result: result,
       macs: entry.macs,
       failed: entry.failed,
-      waiting: MapSet.new(Map.keys(state.airing))
+      waiting: MapSet.new(Map.keys(state.airing)),
+      order: System.unique_integer([:monotonic])
     }
 
     state = %{state | restoring: restoring}
 
-    if MapSet.size(held.waiting) == 0 do
-      answer(state, held)
-    else
-      token = make_ref()
-      timer = Process.send_after(self(), {:air_timeout, token}, state.air_timeout_ms)
-      held = Map.merge(held, %{timer: timer, order: System.unique_integer([:monotonic])})
-      %{state | answers: Map.put(state.answers, token, held)}
-    end
+    if MapSet.size(held.waiting) == 0,
+      do: answer(state, held),
+      else: %{state | answers: Map.put(state.answers, make_ref(), held)}
   end
 
   defp answer(state, %{reply_to: {pid, tag}} = held) do
-    with %{timer: timer} <- held, do: Process.cancel_timer(timer)
     send(pid, {tag, with_failed(held.result, held.failed)})
     state
   end
@@ -2012,32 +2074,90 @@ defmodule UniversalProxy.TuyaMesh.Commander do
 
   defp merged(macs, failed), do: Enum.sort(Enum.uniq(macs ++ MapSet.to_list(failed)))
 
-  # The Radio reported `ref`. A frame dropped or refused never aired:
-  # unless a later followed frame to the same dest and DPs is queued (it
-  # replaced this one: the Radio coalesces those), its bulbs are lost.
+  # The Radio reported `ref` (see "Restore"): aired, it discharges what
+  # it carried; dropped because a later followed frame to the same dest
+  # and DPs replaced it (the Radio coalesces those), what it carried and
+  # every answer waiting for it move to that frame; else (dropped,
+  # refused) it never aired, and what it carried is owed again.
   defp aired(state, ref, outcome) do
-    {entry, airing} = Map.pop(state.airing, ref)
-    state = %{state | airing: airing}
+    case Map.pop(state.airing, ref) do
+      {nil, _airing} ->
+        prune_airing(state)
 
-    state =
-      if entry != nil and lost?(outcome, entry, airing), do: lose(state, entry.macs), else: state
+      {entry, airing} ->
+        state = %{state | airing: airing}
 
-    state |> settle([ref]) |> prune_airing()
+        case fate(outcome, entry, airing) do
+          :aired -> state |> discharge(entry) |> settle([ref])
+          {:replaced, by} -> transfer(state, ref, entry, by)
+          :lost -> state |> lose([entry]) |> settle([ref])
+        end
+        |> prune_airing()
+    end
   end
 
-  defp lost?(:aired, _entry, _airing), do: false
+  defp fate(:aired, _entry, _airing), do: :aired
 
-  defp lost?(:dropped, entry, airing),
-    do:
-      not Enum.any?(airing, fn {_ref, later} ->
-        later.key == entry.key and later.seq > entry.seq
+  defp fate(:dropped, entry, airing) do
+    later = for {ref, e} <- airing, e.key == entry.key, e.seq > entry.seq, do: {e.seq, ref}
+
+    case Enum.min(later, fn -> nil end) do
+      {_seq, by} -> {:replaced, by}
+      nil -> :lost
+    end
+  end
+
+  defp fate(_refused, _entry, _airing), do: :lost
+
+  defp transfer(state, ref, entry, by) do
+    airing =
+      Map.update!(state.airing, by, fn later ->
+        %{
+          later
+          | macs: Enum.uniq(later.macs ++ entry.macs),
+            leds: Enum.uniq(later.leds ++ entry.leds),
+            settles: Map.merge(entry.settles, later.settles)
+        }
       end)
 
-  defp lost?(_refused, _entry, _airing), do: true
+    answers =
+      Map.new(state.answers, fn {token, held} ->
+        if MapSet.member?(held.waiting, ref),
+          do: {token, %{held | waiting: held.waiting |> MapSet.delete(ref) |> MapSet.put(by)}},
+          else: {token, held}
+      end)
 
-  defp lose(state, macs) do
-    Logger.info("TuyaMesh.Commander: an LED frame for #{length(macs)} bulb(s) never aired")
-    lost = MapSet.new(macs)
+    %{state | airing: airing, answers: answers}
+  end
+
+  # An aired frame: each repair entry it was sent for is settled (unless
+  # owed anew since: the newer debt's own frames settle it), and each LED
+  # job of it whose frames all aired is discharged in `LedOverride`.
+  defp discharge(state, entry) do
+    state =
+      Enum.reduce(entry.settles, state, fn {mac, {sent, stamp}}, state ->
+        if Map.get(state.owed_at, mac) == stamp, do: settle_repair(state, mac, sent), else: state
+      end)
+
+    Enum.reduce(entry.leds, state, fn {mac, attempt} = led, state ->
+      if carried?(state, led), do: state, else: led(state, {:aired, mac, attempt})
+    end)
+  end
+
+  # An LED job with a frame still in `airing`. One still sending is
+  # discharged once done (`led_outcome/2`): `LedOverride` ignores an
+  # attempt not yet settled.
+  defp carried?(state, led), do: Enum.any?(state.airing, fn {_ref, e} -> led in e.leds end)
+
+  # Frames that never aired (or were given up on): each LED job of them
+  # is owed again (`LedOverride`), so its bulb fails every unanswered
+  # restore of it (`{:error, {:failed, macs}}`, the asker restores it
+  # again). Their repair entries were never settled: still owed.
+  defp lose(state, entries) do
+    leds = entries |> Enum.flat_map(& &1.leds) |> Enum.uniq()
+    count = entries |> Enum.flat_map(& &1.macs) |> Enum.uniq() |> length()
+    Logger.info("TuyaMesh.Commander: an LED frame for #{count} bulb(s) never aired")
+    lost = MapSet.new(leds, &elem(&1, 0))
 
     fail = fn entry ->
       %{entry | failed: MapSet.union(entry.failed, MapSet.intersection(lost, entry.macs))}
@@ -2049,7 +2169,7 @@ defmodule UniversalProxy.TuyaMesh.Commander do
         answers: Map.new(state.answers, fn {token, held} -> {token, fail.(held)} end)
     }
 
-    Enum.reduce(macs, state, &led(&2, {:lost, &1}))
+    Enum.reduce(leds, state, fn {mac, attempt}, state -> led(state, {:lost, mac, attempt}) end)
   end
 
   # `refs` are off air or given up on: no held answer waits for them.
@@ -2074,10 +2194,9 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   defp drop_asker(state, pid), do: drop_answers_by(state, &match?({^pid, _tag}, &1))
 
   defp drop_answers_by(state, asked?) do
-    {dropped, kept} = Map.split_with(state.answers, fn {_t, held} -> asked?.(held.reply_to) end)
-    for {_token, %{timer: timer}} <- dropped, do: Process.cancel_timer(timer)
+    answers = Map.reject(state.answers, fn {_t, held} -> asked?.(held.reply_to) end)
     restoring = Map.reject(state.restoring, fn {reply_to, _entry} -> asked?.(reply_to) end)
-    %{state | answers: kept, restoring: restoring}
+    %{state | answers: answers, restoring: restoring}
   end
 
   # Every bulb a frame still airing (its own, or a shared one reaching
@@ -2085,16 +2204,40 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   defp airing_macs(state),
     do: for({_ref, %{macs: macs}} <- state.airing, mac <- macs, into: MapSet.new(), do: mac)
 
-  # A frame never reported (a killed Radio reports nothing) is given up
-  # on after `:air_timeout_ms`, so it holds up no later answer, held
-  # ones included.
+  # A frame never reported within `:air_timeout_ms` (a killed Radio
+  # reports nothing) is given up on: it counts as lost, and holds up no
+  # answer any more.
   defp prune_airing(state) do
     now = now()
     {gone, airing} = Map.split_with(state.airing, fn {_ref, %{until: until}} -> until <= now end)
 
-    if gone == %{},
-      do: state,
-      else: settle(%{state | airing: airing}, Map.keys(gone))
+    state =
+      if gone == %{},
+        do: state,
+        else: %{state | airing: airing} |> lose(Map.values(gone)) |> settle(Map.keys(gone))
+
+    arm_air(state)
+  end
+
+  # One timer, for the first frame in `airing` to be given up on.
+  defp arm_air(state) do
+    at = state.airing |> Enum.map(fn {_ref, e} -> e.until end) |> Enum.min(fn -> nil end)
+
+    case state.air_timer do
+      {_token, _tref, ^at} ->
+        state
+
+      timer ->
+        with {_token, tref, _at} <- timer, do: Process.cancel_timer(tref)
+
+        if at do
+          token = make_ref()
+          tref = Process.send_after(self(), {:air_prune, token}, max(at - now(), 0))
+          %{state | air_timer: {token, tref, at}}
+        else
+          %{state | air_timer: nil}
+        end
+    end
   end
 
   defp route(state, command) do
@@ -2169,9 +2312,15 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   end
 
   # An LED job's outcome: every frame accepted, or not (failed, expired,
-  # abandoned, dropped with a stale sub-device).
-  defp led_outcome(state, %{led: {mac, attempt}, pending: pending}),
-    do: led(state, {:job, mac, attempt, if(pending == [], do: :ok, else: :failed)})
+  # abandoned, dropped with a stale sub-device). Accepted, it is
+  # discharged once its frames all aired (at once when none is followed
+  # any more: a report confirmed them).
+  defp led_outcome(state, %{led: {mac, attempt}, pending: []} = job) do
+    state = led(state, {:job, mac, attempt, :ok})
+    if carried?(state, job.led), do: state, else: led(state, {:aired, mac, attempt})
+  end
+
+  defp led_outcome(state, %{led: {mac, attempt}}), do: led(state, {:job, mac, attempt, :failed})
 
   defp led_outcome(state, _job), do: state
 
@@ -2366,7 +2515,8 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   end
 
   defp send_shared(state, job, batch, rest) do
-    {result, state} = tracked_send(state, job.dest, batch, Map.keys(job.waiters))
+    carried = %{macs: Map.keys(job.waiters), leds: [], settles: %{}}
+    {result, state} = tracked_send(state, job.dest, batch, carried)
 
     case result do
       :ok ->
@@ -2450,6 +2600,12 @@ defmodule UniversalProxy.TuyaMesh.Commander do
     rest = SharedPlan.remaining(waiter.pending, job.sent, Map.fetch!(job.snapshot, mac), bulb)
     landed = waiter.pending -- rest
     state = Enum.reduce(landed, state, &record(&2, waiter, &1))
+    # Seen in its report: aired.
+    state =
+      if landed == [],
+        do: state,
+        else: settle_repair(state, mac, Commands.expected(List.flatten(landed)))
+
     waiter = %{waiter | pending: rest, sent: waiter.sent ++ List.flatten(landed), sent_at: now()}
 
     cond do
@@ -2515,7 +2671,23 @@ defmodule UniversalProxy.TuyaMesh.Commander do
         _none_or_stale -> entries
       end
 
-    %{state | repairs: Map.put(state.repairs, mac, {id, owed})}
+    owed_at = Map.put(state.owed_at, mac, System.unique_integer([:monotonic]))
+    %{state | repairs: Map.put(state.repairs, mac, {id, owed}), owed_at: owed_at}
+  end
+
+  # A frame setting values owed to a bulb was accepted: until it airs
+  # they stay owed, at the values it sets (the bulb's own now).
+  defp restate_repairs(state, settles, batch) do
+    Enum.reduce(settles, state, fn {mac, _sent}, state ->
+      case Map.get(state.repairs, mac) do
+        {id, owed} ->
+          owed = Enum.map(owed, fn {key, v} -> {key, Keyword.get(batch, key, v)} end)
+          %{state | repairs: Map.put(state.repairs, mac, {id, owed})}
+
+        nil ->
+          state
+      end
+    end)
   end
 
   # A bulb job's frames, led by what is owed to the bulb and not set by
@@ -2533,13 +2705,20 @@ defmodule UniversalProxy.TuyaMesh.Commander do
 
   defp with_repair(_state, _group, _device_id, batches), do: batches
 
-  # An accepted frame for `mac` set `sent` (DP => value): owed no more.
+  # A frame for `mac` that set `sent` (DP => value) aired: owed no more.
   defp settle_repair(state, mac, sent) do
     case Map.get(state.repairs, mac) do
       {id, owed} ->
         case Enum.reject(owed, &Map.has_key?(sent, Commands.dp_id(&1))) do
-          [] -> %{state | repairs: Map.delete(state.repairs, mac)}
-          rest -> %{state | repairs: Map.put(state.repairs, mac, {id, rest})}
+          [] ->
+            %{
+              state
+              | repairs: Map.delete(state.repairs, mac),
+                owed_at: Map.delete(state.owed_at, mac)
+            }
+
+          rest ->
+            %{state | repairs: Map.put(state.repairs, mac, {id, rest})}
         end
 
       nil ->

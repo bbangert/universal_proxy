@@ -43,15 +43,28 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
     * `release`: the id the owner was asked to let it go under; asked
       again (on the same backoff) under the same id, so a late answer
       still counts and the outstanding ids never outnumber the bulbs.
+    * `unaired`: the attempt of the last desired state settled (every
+      frame of it accepted) whose frames haven't all aired yet; `spoiled`:
+      a frame of the job still being sent never aired.
 
   A desired state stays owed until a job carrying all of its frames is
   accepted after the owner stopped, a newer one replaces it, the bulb
   leaves the mesh, or (for `:own` only) the owner holds the bulb again.
+  Accepted is not aired: it is settled then (the bulb clean, its base
+  that state, its restore answered), but kept as `unaired` until every
+  frame of it aired (`{:aired, mac, attempt}`). A frame of it that never
+  aired (`{:lost, mac, attempt}`) undoes that: a job still sending
+  fails (an owner's restore answers the bulb failed; anything else is
+  retried), and a settled one makes the bulb dirty again (not
+  `restored?/3`; a free bulb owing nothing gets that state, its base,
+  restored here). A free bulb's record stays until its frames aired.
   A failed attempt is retried after `retry_ms`, doubling to
   `max_retry_ms`. An `:asked` bulb is asked again on the same backoff
   until the owner stops. A record is dropped once its bulb is `:free`,
   clean and owes nothing; its status reports stay ignored for
-  `release_timeout_ms` more (`quiet?/3`). A report ignored then is
+  `release_timeout_ms` more (`quiet?/3`). A record kept for frames not
+  yet aired keeps the bulb `involved?/2`: a command meanwhile carries
+  its full state. A report ignored then is
   ignored for good (`screen/4`): its DP times are kept as the bulb's
   floor, so a status repeating it later (DPs are retained with their
   times) never lets music mode into a view, whatever the view knows.
@@ -91,12 +104,12 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
       next report says otherwise.
     * `{:job, mac, attempt, :ok | :failed}`: every frame of the attempt
       was accepted, or not (failed, expired, dropped).
+    * `{:aired, mac, attempt}`: every frame of an accepted attempt aired.
     * `{:restore, reply_to, states}` / `{:cancel_restore, reply_to}`.
-    * `{:lost, mac}`: a frame accepted for `mac` never aired (dropped
-      from the Radio's queue, or refused on air): what it carried may
-      not have landed, so a bulb owing nothing is dirty again (a free
-      one gets its base restored here, a held one's next restore is
-      sent in full).
+    * `{:lost, mac, attempt}`: a frame of that attempt was accepted
+      and never aired (dropped from the Radio's queue, refused on air,
+      or given up on); see above. An older attempt's loss is ignored:
+      the newer one carries the full state.
     * `{:left_mesh, mac}` and `:tick` (due at `next_deadline/1`).
 
   ## Effects
@@ -135,7 +148,8 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
           | {:restore, reply_to(), %{mac() => dps() | nil}}
           | {:cancel_restore, reply_to()}
           | {:left_mesh, mac()}
-          | {:lost, mac()}
+          | {:lost, mac(), seq()}
+          | {:aired, mac(), seq()}
           | :tick
 
   @type effect ::
@@ -172,7 +186,9 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
           attempt: seq() | nil,
           landed: boolean(),
           retry_at: integer() | nil,
-          backoff: pos_integer()
+          backoff: pos_integer(),
+          spoiled: boolean(),
+          unaired: seq() | nil
         }
 
   @type t :: %__MODULE__{
@@ -272,7 +288,8 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
   @doc """
   Whether a restore of `mac` to `dps` would send nothing new: the owner
   holds it, its restore to exactly that state was accepted since it last
-  streamed it (clean), and nothing is owed to it since.
+  streamed it (clean), no frame of it was lost since, and nothing is
+  owed to it since.
   """
   @spec restored?(t(), mac(), dps() | nil) :: boolean()
   def restored?(%__MODULE__{bulbs: bulbs}, mac, dps) do
@@ -480,10 +497,24 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
     {%{t | bulbs: bulbs}, fx}
   end
 
-  defp event(t, {:lost, mac}, _now, fx) do
+  defp event(t, {:lost, mac, attempt}, _now, fx) do
     case t.bulbs[mac] do
-      %{desired: nil} = rec -> {put(t, mac, %{rec | dirty: true}), fx}
-      _owed_or_unknown -> {t, fx}
+      %{attempt: ^attempt, desired: %{}} = rec ->
+        {put(t, mac, %{rec | spoiled: true}), fx}
+
+      # Dirty: a free bulb owing nothing gets its base (that state) here.
+      %{unaired: ^attempt} = rec ->
+        {put(t, mac, %{rec | unaired: nil, dirty: true}), fx}
+
+      _replaced_or_unknown ->
+        {t, fx}
+    end
+  end
+
+  defp event(t, {:aired, mac, attempt}, _now, fx) do
+    case t.bulbs[mac] do
+      %{unaired: ^attempt} = rec -> {put(t, mac, %{rec | unaired: nil}), fx}
+      _other -> {t, fx}
     end
   end
 
@@ -548,7 +579,7 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
   # Drops what is owed, cancelling its job.
   defp forget(rec, fx, mac) do
     fx = if rec.attempt, do: [{:cancel, mac, rec.attempt} | fx], else: fx
-    {%{rec | desired: nil, attempt: nil, retry_at: nil, landed: false}, fx}
+    {%{rec | desired: nil, attempt: nil, retry_at: nil, landed: false, spoiled: false}, fx}
   end
 
   defp command_bulb(t, fx, asks, mac, cmd, view) do
@@ -648,6 +679,9 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
   # Accepted after the owner stopped (or, for the owner's own restore,
   # while it holds the bulb): settled. Accepted while it may still stream:
   # sent again once it stops.
+  defp job_outcome(t, fx, mac, %{spoiled: true} = rec, :ok, now),
+    do: job_outcome(t, fx, mac, rec, :failed, now)
+
   defp job_outcome(t, fx, mac, rec, :ok, _now) do
     %{desired: desired} = rec
 
@@ -660,7 +694,8 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
             dirty: false,
             attempt: nil,
             landed: false,
-            backoff: t.retry_ms
+            backoff: t.retry_ms,
+            unaired: rec.attempt
         },
         else: %{rec | attempt: nil, landed: true, desired: %{desired | reply_to: nil}}
 
@@ -713,7 +748,7 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
     send_desired(put(t, mac, %{rec | desired: desired}), fx, mac)
   end
 
-  defp normalize_bulb(t, fx, mac, %{phase: :free, desired: nil}, now) do
+  defp normalize_bulb(t, fx, mac, %{phase: :free, desired: nil, unaired: nil}, now) do
     t = %{t | bulbs: Map.delete(t.bulbs, mac)}
     {%{t | quiet: Map.put(t.quiet, mac, now + t.release_timeout_ms)}, fx}
   end
@@ -747,7 +782,9 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
       attempt: nil,
       landed: false,
       retry_at: nil,
-      backoff: t.retry_ms
+      backoff: t.retry_ms,
+      spoiled: false,
+      unaired: nil
     }
   end
 
@@ -841,7 +878,7 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
   defp send_desired(t, fx, mac) do
     {attempt, t} = next(t)
     rec = t.bulbs[mac]
-    rec = %{rec | attempt: attempt, landed: false, retry_at: nil}
+    rec = %{rec | attempt: attempt, landed: false, retry_at: nil, spoiled: false}
     %{seq: seq, dps: dps} = rec.desired
     send = {:send, mac, attempt, seq, dps, frames(rec.desired), send_kind(rec.desired)}
     {put(t, mac, rec), [send | fx]}

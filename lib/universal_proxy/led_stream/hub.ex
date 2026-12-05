@@ -147,11 +147,12 @@ defmodule UniversalProxy.LedStream.Hub do
   sent for their hold time, dropped or refused), not when the Radio
   accepted them, so `:restoring` (and the snapshot) lasts until the
   Radio holds nothing more of it: a new stream after it never queues
-  behind restore frames. A recovered session ignores frames meanwhile
-  and starts afresh after it; an HA command meanwhile is released as
-  during any restore, and the restore issued again without its bulb
-  sends nothing for bulbs whose frames are still on air (the
-  Commander's "Restore").
+  behind restore frames. A bulb whose frame never aired fails it, so it
+  is retried. A recovered session ignores frames meanwhile and starts
+  afresh after it; an HA command meanwhile is released as during any
+  restore, and the restore issued again without its bulb sends nothing
+  for bulbs whose frames are still on air with nothing of them lost
+  (the Commander's "Restore").
 
   The bulbs held (`held`: in the snapshot, from the moment it is taken
   (while it is persisted, before the first music frame) through the
