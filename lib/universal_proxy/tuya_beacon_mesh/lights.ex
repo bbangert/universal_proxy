@@ -905,7 +905,7 @@ defmodule UniversalProxy.TuyaBeaconMesh.Lights do
     with {:ok, _mac, bulb} <- resolve(state, who),
          {:ok, dp_list} <- Control.friendly_dps(dps),
          {:ok, notify} <- notify_opt(opts) do
-      build = unicast(bulb, &Control.set(bulb.node_id, &1, dp_list, &2, &3, opts))
+      build = unicast(bulb, &Control.set(bulb.node_id, &1, dp_list, &2, &3, control_opts(opts)))
       transmit(state, build, coalesce: {:set, bulb.node_id, dp_ids(dp_list)}, notify: notify)
     else
       {:error, reason} -> {:reply, {:error, reason}, state}
@@ -943,7 +943,7 @@ defmodule UniversalProxy.TuyaBeaconMesh.Lights do
     with {:ok, id} <- resolve_group_id(state, who),
          {:ok, dp_list} <- Control.friendly_dps(dps),
          {:ok, notify} <- notify_opt(opts) do
-      build = &Control.group_set(id, &1, dp_list, mesh_key(state), opts)
+      build = &Control.group_set(id, &1, dp_list, mesh_key(state), control_opts(opts))
       transmit(state, build, coalesce: {:group_set, id, dp_ids(dp_list)}, notify: notify)
     else
       {:error, reason} -> {:reply, {:error, reason}, state}
@@ -953,7 +953,7 @@ defmodule UniversalProxy.TuyaBeaconMesh.Lights do
   defp do_call({:broadcast_set, dps, opts}, state) do
     with {:ok, dp_list} <- Control.friendly_dps(dps),
          {:ok, notify} <- notify_opt(opts) do
-      build = &Control.broadcast_set(&1, dp_list, mesh_key(state), opts)
+      build = &Control.broadcast_set(&1, dp_list, mesh_key(state), control_opts(opts))
       transmit(state, build, coalesce: {:broadcast_set, dp_ids(dp_list)}, notify: notify)
     else
       {:error, reason} -> {:reply, {:error, reason}, state}
@@ -1117,6 +1117,11 @@ defmodule UniversalProxy.TuyaBeaconMesh.Lights do
   end
 
   defp notify_opt(_opts), do: {:ok, nil}
+
+  # What `Control` builds a set from: `notify:` is the Radio's.
+  defp control_opts(opts) do
+    if Keyword.keyword?(opts), do: Keyword.delete(opts, :notify), else: opts
+  end
 
   defp check_window(ms) when is_integer(ms), do: :ok
   defp check_window(_ms), do: {:error, {:bad_option, :window_ms}}

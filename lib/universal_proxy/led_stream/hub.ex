@@ -25,9 +25,10 @@ defmodule UniversalProxy.LedStream.Hub do
       the frame in flight off at once.
     * **Snapshots and restores** are started with a `{self(), tag}` and
       answered by message, bounded by `:snapshot_timeout_ms` (15 000) and
-      `:restore_timeout_ms` (150 000, which covers the Commander's wait
-      for the frames to air; a timed-out restore is cancelled and
-      retried by the session). A restore whose back end process dies
+      `:restore_timeout_ms` (150 000: 120 000 for the restore to be
+      sent, plus the Commander's `:air_timeout_ms`, 30 000, for its
+      frames to air; a timed-out restore is cancelled and retried by
+      the session). A restore whose back end process dies
       (`Backend.restore/3`'s monitor) is retried without waiting that
       out. Tags carry a generation that changes whenever the session is
       rebuilt, so an answer to an older session is ignored.

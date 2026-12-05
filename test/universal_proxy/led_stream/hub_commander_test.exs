@@ -847,6 +847,7 @@ defmodule UniversalProxy.LedStream.HubCommanderTest do
       # The new stream is held: no frame streams while the restore airs.
       for _ <- 1..3, do: Hub.frame(<<0, 255, 0>>, name_of(hub2))
       assert %{phase: :restoring} = Hub.status(hub2)
+      :sys.get_state(ctx.commander)
       :sys.get_state(ctx.mesh)
       refute_received {:mesh, :stream, _}
 
@@ -866,11 +867,15 @@ defmodule UniversalProxy.LedStream.HubCommanderTest do
       command(ctx, {:bulb, @a}, off())
       wait_until(fn -> {:on, false} in a_frames() end)
       wait_until(fn -> :sys.get_state(ctx.commander).jobs == %{} end)
+      # The Hub has re-issued its restore, and the Commander handled it.
+      Hub.status(hub)
+      :sys.get_state(ctx.commander)
       assert sets() == []
 
       air_all(ctx)
       wait_until(fn -> Store.snapshot(ctx.store) == {:ok, nil} end)
       assert %{phase: :idle} = Hub.status(hub)
+      :sys.get_state(ctx.commander)
       assert sets() == []
     end
   end

@@ -92,6 +92,11 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
     * `{:job, mac, attempt, :ok | :failed}`: every frame of the attempt
       was accepted, or not (failed, expired, dropped).
     * `{:restore, reply_to, states}` / `{:cancel_restore, reply_to}`.
+    * `{:lost, mac}`: a frame accepted for `mac` never aired (dropped
+      from the Radio's queue, or refused on air): what it carried may
+      not have landed, so a bulb owing nothing is dirty again (a free
+      one gets its base restored here, a held one's next restore is
+      sent in full).
     * `{:left_mesh, mac}` and `:tick` (due at `next_deadline/1`).
 
   ## Effects
@@ -130,6 +135,7 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
           | {:restore, reply_to(), %{mac() => dps() | nil}}
           | {:cancel_restore, reply_to()}
           | {:left_mesh, mac()}
+          | {:lost, mac()}
           | :tick
 
   @type effect ::
@@ -472,6 +478,13 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
       end)
 
     {%{t | bulbs: bulbs}, fx}
+  end
+
+  defp event(t, {:lost, mac}, _now, fx) do
+    case t.bulbs[mac] do
+      %{desired: nil} = rec -> {put(t, mac, %{rec | dirty: true}), fx}
+      _owed_or_unknown -> {t, fx}
+    end
   end
 
   defp event(t, {:left_mesh, mac}, _now, fx) do

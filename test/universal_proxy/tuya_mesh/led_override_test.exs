@@ -138,6 +138,30 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
       assert LedOverride.owner_holds?(t, @a)
     end
 
+    test "a restore landed is restored? to that state only, until a frame of it is lost" do
+      {t, _} = overlay(new(), [@a], [@a])
+      refute LedOverride.restored?(t, @a, @white)
+      {t, fx} = ev(t, {:restore, :r, %{@a => @white}})
+      {t, _fx} = ok(t, send_to(fx, @a))
+      assert LedOverride.restored?(t, @a, @white)
+      refute LedOverride.restored?(t, @a, @colour)
+
+      {t, []} = ev(t, {:lost, @a})
+      refute LedOverride.restored?(t, @a, @white)
+      {_t, []} = ev(new(), {:lost, @a})
+    end
+
+    test "a free bulb whose frame was lost gets its base restored here" do
+      {t, _} = overlay(new(), [@a], [])
+      {t, fx} = ev(t, {:restore, :r, %{@a => @white}})
+      {t, _fx} = ok(t, send_to(fx, @a))
+      # Lost before the owner let it go and the record went.
+      {t, []} = ev(t, {:lost, @a})
+      {_t, fx} = overlay(t, [])
+      assert [{@a, :own}] = kinds(fx)
+      assert {@a, _, _, @white} = send_to(fx, @a)
+    end
+
     test "an empty restore answers at once; a cancelled one never does" do
       {_t, fx} = ev(new(), {:restore, :r, %{}})
       assert fx == [{:answer, :r, :ok}]
