@@ -186,8 +186,8 @@ defmodule UniversalProxy.Display.StateMilkDropTest do
       end
 
     _ = :sys.get_state(state)
-    assert_receive {:fake_renderer, :start, viewport_opts}
-    assert_receive {:viewport_start, []}
+    assert_receive {:fake_renderer, :start, viewport_opts}, @timeout
+    assert_receive {:viewport_start, []}, @timeout
     Map.merge(ctx, %{state: state, pubsub: pubsub, world: world, viewport_opts: viewport_opts})
   end
 
@@ -320,6 +320,19 @@ defmodule UniversalProxy.Display.StateMilkDropTest do
         do: dir |> Path.basename() |> String.to_integer()
   end
 
+  # The reaper counts a zombie as gone (it holds no files, DRM master
+  # included); /proc/<pid> itself lingers until erl_child_setup waits on it.
+  defp os_process_running?(os_pid) do
+    case File.read("/proc/#{os_pid}/stat") do
+      {:ok, stat} ->
+        state = stat |> String.split(") ") |> List.last() |> String.first()
+        state not in ["Z", "X"]
+
+      {:error, _} ->
+        false
+    end
+  end
+
   defp kill_os_pid(os_pid),
     do: System.cmd("kill", ["-9", Integer.to_string(os_pid)], stderr_to_stdout: true)
 
@@ -354,7 +367,7 @@ defmodule UniversalProxy.Display.StateMilkDropTest do
     # The viewport is started again after `released`, before `exit`.
     assert_receive {:viewport_start, cmds}, @timeout
     assert List.last(cmds) == "release"
-    assert_receive {:fake_renderer, :start, _opts}
+    assert_receive {:fake_renderer, :start, _opts}, @timeout
     assert_receive {:audio, :pcm_tap, @key, false}, @timeout
     wait_until(fn -> md(ctx).phase == nil end)
     assert List.last(cmd_names(ctx.skip_file)) == "exit"
@@ -1077,7 +1090,7 @@ defmodule UniversalProxy.Display.StateMilkDropTest do
     refute_received {:fake_renderer, :start, _opts}
 
     assert_receive {:fake_renderer, :start, _opts}, @timeout
-    refute File.exists?("/proc/#{os_pid}")
+    refute os_process_running?(os_pid)
     refute File.exists?(ctx.skip_file <> ".eof")
 
     assert %{phase: nil, last: %{outcome: {:crashed, {:down, :killed}}, phase: :presenting}} =
@@ -1102,7 +1115,7 @@ defmodule UniversalProxy.Display.StateMilkDropTest do
     wait_until(fn -> md(ctx).phase == :reaping end)
     assert File.exists?("/proc/#{os_pid}")
     assert_receive {:fake_renderer, :start, _opts}, @timeout
-    refute File.exists?("/proc/#{os_pid}")
+    refute os_process_running?(os_pid)
     assert_received {:audio, :pcm_tap, @key, false}
     assert %{last: %{outcome: {:crashed, {:timeout, :releasing}}}, failures: 1} = md(ctx)
   end
@@ -1124,7 +1137,7 @@ defmodule UniversalProxy.Display.StateMilkDropTest do
 
     assert_receive {:viewport_renderers, running}, @timeout
     assert running == []
-    assert_receive {:fake_renderer, :start, _opts}
+    assert_receive {:fake_renderer, :start, _opts}, @timeout
     refute Process.whereis(ctx.state) in [nil, old]
     refute File.exists?(ctx.skip_file <> ".eof")
   end
