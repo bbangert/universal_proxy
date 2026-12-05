@@ -364,7 +364,11 @@ defmodule UniversalProxy.TuyaMesh.Commander do
       restores it once more). A frame not reported within
       `:air_timeout_ms` (30 000, more than a full Radio queue's
       airtime; a killed Radio reports nothing) is given up on as lost
-      (a late report of it is ignored), so no answer waits longer. A
+      (a late report of it is ignored), and no answer waits longer
+      than the last frame it waited for when due would have: one still
+      waiting then (on frames that replaced them, each followed for
+      its own `:air_timeout_ms`) goes, failing the bulbs of their LED
+      jobs among its own. A
       shared frame carries nothing of its own (a waiter it reached is
       confirmed by its report, or sends its own frames), so its loss
       fails nothing. A restore of a bulb the owner holds, to exactly
@@ -600,7 +604,8 @@ defmodule UniversalProxy.TuyaMesh.Commander do
       # Restore answers held until the frames they wait for aired:
       # token => %{reply_to, result, macs, failed, waiting (refs that
       # were in `airing`, each leaving once reported or given up on, or
-      # replaced by the frame that replaced it), order}.
+      # replaced by the frame that replaced it), until (answered then at
+      # the latest), order}.
       answers: %{},
       air_timeout_ms: Keyword.get(opts, :air_timeout_ms, 30_000)
     }
@@ -2052,6 +2057,9 @@ defmodule UniversalProxy.TuyaMesh.Commander do
       macs: entry.macs,
       failed: entry.failed,
       waiting: MapSet.new(Map.keys(state.airing)),
+      # When the last frame it waits for is given up on: replacements
+      # (followed afresh) never hold it longer.
+      until: state.airing |> Enum.map(fn {_ref, e} -> e.until end) |> Enum.max(fn -> nil end),
       order: System.unique_integer([:monotonic])
     }
 
@@ -2226,12 +2234,44 @@ defmodule UniversalProxy.TuyaMesh.Commander do
         do: state,
         else: %{state | airing: airing} |> lose(Map.values(gone)) |> settle(Map.keys(gone))
 
-    arm_air(state)
+    state |> give_up_answers(now) |> arm_air()
   end
 
-  # One timer, for the first frame in `airing` to be given up on.
+  # An answer still waiting at its own `until` waits only for frames that
+  # replaced the ones it waited for: it goes, and the bulbs of their LED
+  # jobs among its own fail (nothing proved they aired). The frames are
+  # still followed for what they carry.
+  defp give_up_answers(state, now) do
+    {due, answers} = Map.split_with(state.answers, fn {_token, held} -> held.until <= now end)
+
+    due
+    |> Enum.sort_by(fn {_token, held} -> held.order end)
+    |> Enum.reduce(%{state | answers: answers}, fn {_token, held}, state ->
+      failed =
+        for ref <- held.waiting,
+            %{leds: leds} <- [Map.get(state.airing, ref)],
+            {mac, _attempt} <- leds,
+            MapSet.member?(held.macs, mac),
+            into: held.failed,
+            do: mac
+
+      Logger.info(
+        "TuyaMesh.Commander: a restore answer outlived its frames' air timeout; answered"
+      )
+
+      answer(state, %{held | failed: failed})
+    end)
+  end
+
+  # One timer, for the first frame in `airing`, or held answer, to be
+  # given up on.
   defp arm_air(state) do
-    at = state.airing |> Enum.map(fn {_ref, e} -> e.until end) |> Enum.min(fn -> nil end)
+    at =
+      Enum.min(
+        Enum.map(state.airing, fn {_ref, e} -> e.until end) ++
+          Enum.map(state.answers, fn {_token, held} -> held.until end),
+        fn -> nil end
+      )
 
     case state.air_timer do
       {_token, _tref, ^at} ->

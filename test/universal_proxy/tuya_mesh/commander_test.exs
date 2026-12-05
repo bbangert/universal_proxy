@@ -4489,6 +4489,36 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
       end)
     end
 
+    test "an answer handed to replacing frames still goes by its own give-up time, failed" do
+      {pid, agent} = start(script: %{hold_air: true})
+      Commander.restore(%{@a => @state_a}, {self(), :restored}, pid)
+      accepted(pid, agent, 2)
+
+      # The answer's give-up time has almost come (its frames' too) ...
+      soon = now() + 300
+
+      :sys.replace_state(pid, fn s ->
+        airing = Map.new(s.airing, fn {ref, e} -> {ref, %{e | until: soon}} end)
+        answers = Map.new(s.answers, fn {t, held} -> {t, Map.replace(held, :until, soon)} end)
+        %{s | airing: airing, answers: answers}
+      end)
+
+      # ... when an HA command's frames, followed afresh, replace them.
+      Commander.command(cmd({:bulb, @a}, %Req{has_brightness: true, brightness: 0.5}), pid)
+      accepted(pid, agent, 4)
+      air_next(agent, :dropped)
+      air_next(agent, :dropped)
+
+      # Nothing proved A's state aired by then: A fails.
+      assert_receive {:restored, {:error, {:failed, [@a]}}}, 2_000
+      assert :sys.get_state(pid).answers == %{}
+
+      # The frames themselves are still followed.
+      assert map_size(:sys.get_state(pid).airing) == 2
+      for _ <- 1..2, do: air_next(agent)
+      wait_until(fn -> LedOverride.macs(:sys.get_state(pid).led) == [] end)
+    end
+
     test "asked again once aired, or for another state, it is sent again" do
       {pid, agent} = start(script: %{hold_air: true})
       hold(pid, [@c])
