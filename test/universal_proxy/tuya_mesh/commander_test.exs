@@ -3379,6 +3379,55 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
       refute Enum.any?(frames(), &match?({:broadcast_set, _, _}, &1))
     end
 
+    test "a group renumbered after its shared frame went: what was heard is still confirmed" do
+      renumber =
+        once(fn _req, s ->
+          send(s.pid, {:tuya_mesh_store, :inventory_changed})
+          put_in(s.ids[{:group, 1}], 99)
+        end)
+
+      abc = [@a, @b, @c]
+      script = %{groups: [gview(1, abc)], hears: abc, bulbs: known(@all), on_frame: renumber}
+      {pid, agent} = start(window_ms: 200, script: script)
+      Agent.update(agent, &Map.put(&1, :pid, pid))
+      Commander.restore(Map.take(all_off(), abc), {self(), :restored}, pid)
+
+      assert_receive {:restored, :ok}, 2_000
+      idle(pid)
+      assert frames() == [{:group_set, 1, @off_frame}]
+    end
+
+    test "a bulb renumbered before a shared frame goes: no shared frame over it" do
+      renumber =
+        once(fn req, s ->
+          s |> put_in([:ids, {:bulb, @e}], 99) |> Map.put(elem(req, 0), [{:error, :queue_full}])
+        end)
+
+      {pid, _agent} = start(script: %{hears: @all, bulbs: known(@all), on_frame: renumber})
+      Commander.restore(all_off(), {self(), :restored}, pid)
+
+      assert_receive {:restored, _answer}, 2_000
+      idle(pid)
+      assert [{:broadcast_set, :all, @off_frame} | rest] = frames()
+      assert Enum.sort(rest) == per_bulb(@all -- [@e], @off_frame)
+    end
+
+    test "a bulb renumbered while its shared frame's check reads Lights: not confirmed" do
+      # Reads: the plan's, the one before the frame, the check's.
+      renumber = fn
+        %{all_reads: 3} = s -> put_in(s.ids[{:bulb, @e}], 99)
+        s -> s
+      end
+
+      {pid, _agent} = start(script: %{hears: @all, bulbs: known(@all), on_all: renumber})
+      Commander.restore(all_off(), {self(), :restored}, pid)
+
+      assert_receive {:restored, answer}, 2_000
+      idle(pid)
+      assert answer == {:error, {:failed, [@e]}}
+      assert frames() == [{:broadcast_set, :all, @off_frame}]
+    end
+
     test "None on a group with held and unheld members: shared only among the held" do
       # Group 3 holds only the held bulbs; group 1 also holds C.
       groups = [gview(1, [@a, @b, @c]), gview(3, [@a, @b])]

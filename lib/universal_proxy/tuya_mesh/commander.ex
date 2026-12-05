@@ -1178,8 +1178,11 @@ defmodule UniversalProxy.TuyaMesh.Commander do
         Map.get(ids, target) == job.command.device_id
       end)
 
-    # A shared group frame whose group changed is dropped; its bulbs go on.
-    shared = Map.filter(state.shared, fn {_id, job} -> shared_current?(ids, job) end)
+    # A shared group frame whose group changed is dropped, its bulbs going
+    # on, unless a frame of it went: then it sends no more (its target is
+    # checked before each frame) but its check still confirms what landed.
+    shared =
+      Map.filter(state.shared, fn {_id, job} -> job.sent != [] or shared_current?(ids, job) end)
 
     if stale != %{} do
       Logger.info("TuyaMesh.Commander: mesh changed; dropped #{map_size(stale)} commands")
@@ -2025,9 +2028,11 @@ defmodule UniversalProxy.TuyaMesh.Commander do
       case state.lights.all(state.lights_opts) do
         {:ok, bulbs} ->
           by_key = SharedPlan.by_key(bulbs)
+          # After the read: it may have outlived a bulb's sub-device.
+          ids = read_ids(state)
 
           {outcomes, state} =
-            Enum.map_reduce(job.waiters, state, &confirm_waiter(&2, job, &1, by_key))
+            Enum.map_reduce(job.waiters, state, &confirm_waiter(&2, job, &1, {by_key, ids}))
 
           log_check(job, outcomes)
           state
@@ -2100,11 +2105,15 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   # as if its own job had sent them; one with some confirmed keeps only
   # the rest, the landed ones counted as sent (so a later failure still
   # pushes them). A waiter owed other (off) frames sends all its own.
-  defp confirm_waiter(state, job, {mac, job_id}, by_key) do
+  defp confirm_waiter(state, job, {mac, job_id}, {by_key, ids}) do
     case Map.get(state.jobs, {:bulb, mac}) do
       %{id: ^job_id, wait: wait, pending: pending} = waiter
       when wait == job.id and pending == job.batches ->
-        confirm_exact(state, job, waiter, mac, by_key)
+        # A stale job is left to fail as any other (`send_frame/4`,
+        # `reconcile/1`).
+        if valid?(ids, {:bulb, mac}, waiter.command.device_id),
+          do: confirm_exact(state, job, waiter, mac, by_key),
+          else: {:replaced, state}
 
       %{id: ^job_id, wait: wait} when wait == job.id ->
         {:own, state}
@@ -2176,9 +2185,20 @@ defmodule UniversalProxy.TuyaMesh.Commander do
     Logger.info("TuyaMesh.Commander: #{describe(job.dest)} checked: #{Enum.join(parts, ", ")}")
   end
 
+  # After every read before a frame, as `send_frame/4` checks a bulb's
+  # job: each waiter still waits behind it, is still the bulb its job was
+  # for (its sub-device id), and the target still reaches exactly them.
   defp shared_intact?(state, job, read) do
     waiting? = Enum.all?(Map.keys(job.waiters), &waiting_behind?(state, job, &1))
-    waiting? and shared_reaches?(state, job, read)
+    waiting? and waiters_current?(state, job) and shared_reaches?(state, job, read)
+  end
+
+  defp waiters_current?(state, job) do
+    ids = read_ids(state)
+
+    Enum.all?(Map.keys(job.waiters), fn mac ->
+      valid?(ids, {:bulb, mac}, state.jobs[{:bulb, mac}].command.device_id)
+    end)
   end
 
   # Whether `mac`'s bulb job is still the one planned behind `job`.
