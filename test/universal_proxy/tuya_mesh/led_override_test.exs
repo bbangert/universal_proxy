@@ -181,6 +181,30 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
       refute LedOverride.restored?(t, @a, @white)
     end
 
+    test "a restore of a clean held bulb that failed, or was cancelled, is not restored?" do
+      {t, _} = overlay(new(), [@a], [@a])
+      {t, fx} = ev(t, {:restore, :r, %{@a => @white}})
+      {t, _fx} = ok(t, send_to(fx, @a))
+
+      # Refused before every frame went: nothing of it is known to have landed.
+      {t, fx} = ev(t, {:restore, :r2, %{@a => @colour}})
+      {_mac, attempt, _, _} = send_to(fx, @a)
+      {t, [{:answer, :r2, {:error, {:failed, [@a]}}}]} = ev(t, {:job, @a, attempt, :failed})
+      refute LedOverride.restored?(t, @a, @colour)
+      refute LedOverride.restored?(t, @a, @white)
+
+      {t, fx} = ev(t, {:restore, :r3, %{@a => @colour}})
+      {t, _fx} = ok(t, send_to(fx, @a))
+      assert LedOverride.restored?(t, @a, @colour)
+
+      # Cancelled while it sends: the same.
+      {t, fx} = ev(t, {:restore, :r4, %{@a => @white}})
+      {_mac, attempt, _, _} = send_to(fx, @a)
+      {t, [{:cancel, @a, ^attempt}]} = ev(t, {:cancel_restore, :r4})
+      refute LedOverride.restored?(t, @a, @white)
+      refute LedOverride.restored?(t, @a, @colour)
+    end
+
     test "a restore landed and aired stays restored?; a later loss of it changes nothing" do
       {t, _} = overlay(new(), [@a], [@a])
       {t, fx} = ev(t, {:restore, :r, %{@a => @white}})

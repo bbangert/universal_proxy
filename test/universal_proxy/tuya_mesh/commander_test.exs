@@ -4402,6 +4402,50 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
       wait_until(fn -> LedOverride.macs(:sys.get_state(pid).led) == [] end)
     end
 
+    # Restored to `@state_c`, its frame still on air; a restore to
+    # `@state_a` then never fully goes (`script` decides how). Asked
+    # again, it is sent whole: nothing of it is known to have aired.
+    defp unsent_restore(script, retry_ms, stop) do
+      {pid, agent} = start(script: %{hold_air: true, set: %{@c => script}}, retry_ms: retry_ms)
+      hold(pid, [@c])
+      Commander.restore(%{@c => @state_c}, {self(), :first}, pid)
+      accepted(pid, agent, 1)
+
+      Commander.restore(%{@c => @state_a}, {self(), :unsent}, pid)
+      stop.(pid, agent)
+      Commander.cancel_restore({self(), :unsent}, pid)
+      idle(pid)
+      before = length(on_air(agent))
+      frames()
+
+      Commander.restore(%{@c => @state_a}, {self(), :again}, pid)
+      sent = Commands.restore_batches(@state_a)
+      accepted(pid, agent, before + length(sent))
+      assert for({:set, @c, b} <- frames(), do: b) == sent
+
+      for _ <- 1..(before + length(sent)), do: air_next(agent)
+      assert_receive {:first, :ok}, 2_000
+      assert_receive {:again, :ok}, 2_000
+      refute_received {:unsent, _}
+    end
+
+    test "a restore refused at its first frame leaves its bulb owed: asked again, it is sent" do
+      unsent_restore([:ok, {:error, :refused}], 1, fn pid, _agent -> idle(pid) end)
+    end
+
+    test "a restore refused after a frame was accepted leaves its bulb owed: asked again, sent" do
+      unsent_restore([:ok, :ok, {:error, :refused}], 1, fn pid, agent ->
+        accepted(pid, agent, 2)
+      end)
+    end
+
+    test "a restore cancelled before its frames went leaves its bulb owed: asked again, sent" do
+      unsent_restore([:ok, {:error, :queue_full}], 300, fn _pid, _agent ->
+        assert_receive {:lights, {:set, @c, _batch, _opts}}, 2_000
+        assert_receive {:lights, {:set, @c, _batch, _opts}}, 2_000
+      end)
+    end
+
     test "asked again once aired, or for another state, it is sent again" do
       {pid, agent} = start(script: %{hold_air: true})
       hold(pid, [@c])

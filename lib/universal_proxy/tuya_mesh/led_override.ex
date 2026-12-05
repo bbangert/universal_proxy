@@ -19,7 +19,9 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
       demonstrably stopped: it answered, reported the bulb no longer
       held, or died).
     * `dirty`: the bulb may show music mode (it was held or streamed)
-      and no state has been fully accepted since the owner stopped.
+      and no state has been fully accepted since the owner stopped; or,
+      held, a restore of it failed or was cancelled before it settled
+      (its base is that restore's state, not known to be on the bulb).
     * `desired`: the one full DP state (components included) still owed
       to it, `%{seq, dps, requested, kind, reply_to}`: the latest HA
       command merged over the best-known base (`:command`), an owner's
@@ -481,7 +483,7 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
     Enum.reduce(t.bulbs, {t, fx}, fn
       {mac, %{desired: %{reply_to: ^reply_to}} = rec}, {t, fx} ->
         {rec, fx} = forget(rec, fx, mac)
-        {put(t, mac, rec), fx}
+        {put(t, mac, unsettled(rec)), fx}
 
       _other, acc ->
         acc
@@ -623,6 +625,13 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
 
   defp reinstate(t, fx, mac, rec, _lost), do: {put(t, mac, rec), fx}
 
+  # A restore dropped before it settled (failed, cancelled): its base is
+  # not known to be on the bulb, so a held one is no longer restored. A
+  # free one's asker decides (`restored?/3` holds only for a held bulb,
+  # and one held again is dirty).
+  defp unsettled(%{phase: :free} = rec), do: rec
+  defp unsettled(rec), do: %{rec | dirty: true}
+
   # Drops what is owed, cancelling its job.
   defp forget(rec, fx, mac) do
     fx = if rec.attempt, do: [{:cancel, mac, rec.attempt} | fx], else: fx
@@ -751,7 +760,7 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
 
   defp job_outcome(t, fx, mac, %{desired: %{reply_to: reply_to}} = rec, :failed, _now)
        when reply_to != nil do
-    rec = %{rec | desired: nil, attempt: nil}
+    rec = unsettled(%{rec | desired: nil, attempt: nil})
     restore_done(put(t, mac, rec), fx, reply_to, mac, false)
   end
 
