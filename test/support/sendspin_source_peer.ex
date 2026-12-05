@@ -101,13 +101,26 @@ defmodule UniversalProxy.SendspinSourcePeer do
       Mint.HTTP.connect(:http, "127.0.0.1", port, mode: :passive, protocols: [:http1])
 
     {:ok, conn, ref} = Mint.WebSocket.upgrade(:ws, conn, path, [])
-    {conn, status, headers} = await_upgrade(conn, ref, %{})
+    {conn, status, headers, early} = await_upgrade(conn, ref, %{})
     {:ok, conn, websocket} = Mint.WebSocket.new(conn, ref, status, headers, mode: :passive)
+
+    # The Source pushes `client/init` the moment the socket opens, so under load
+    # the first frame can share a TCP read with the 101 response.
+    {websocket, early_frames} =
+      case early do
+        <<>> ->
+          {websocket, []}
+
+        data ->
+          {:ok, websocket, frames} = Mint.WebSocket.decode(websocket, data)
+          {websocket, frames}
+      end
 
     %__MODULE__{
       conn: conn,
       ref: ref,
       websocket: websocket,
+      frames: early_frames,
       server_keypair: server_keypair,
       server_id: Base.url_encode64(server_pub, padding: false),
       psk: psk,
@@ -646,11 +659,12 @@ defmodule UniversalProxy.SendspinSourcePeer do
       Enum.reduce(responses, acc, fn
         {:status, ^ref, status}, acc -> Map.put(acc, :status, status)
         {:headers, ^ref, headers}, acc -> Map.put(acc, :headers, headers)
+        {:data, ^ref, data}, acc -> Map.update(acc, :data, data, &(&1 <> data))
         _other, acc -> acc
       end)
 
     case acc do
-      %{status: status, headers: headers} -> {conn, status, headers}
+      %{status: status, headers: headers} -> {conn, status, headers, Map.get(acc, :data, <<>>)}
       _incomplete -> await_upgrade(conn, ref, acc)
     end
   end
