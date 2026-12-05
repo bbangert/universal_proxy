@@ -330,16 +330,19 @@ defmodule UniversalProxy.Audio.PlayerTest do
 
       log =
         ExUnit.CaptureLog.capture_log(fn ->
-          # Short watchdog so we can also assert it stays SILENT after a
-          # refusal — `listening` did arrive, so its "never reported"
-          # warning would be false.
-          _pid = start_player!(mdns_watchdog_ms: 50)
+          # Watchdog long enough that it can never fire on its own during
+          # startup; we deliver its timeout explicitly after `listening`
+          # to assert it stays SILENT after a refusal (`listening` did
+          # arrive, so its "never reported" warning would be false).
+          pid = start_player!(mdns_watchdog_ms: 600_000)
 
           # `maybe_register_mdns` runs in the same handle_info before
           # the event is broadcast, so receiving `listening` proves the
           # refusal path already executed.
           assert_receive {:sendspin_state, @key, %{event: "listening", port: 8928}}, 2_000
-          Process.sleep(120)
+          send(pid, :mdns_watchdog)
+          # Synchronous call: the watchdog message has been handled.
+          _ = :sys.get_state(pid)
         end)
 
       assert log =~ "refusing mDNS registration"
