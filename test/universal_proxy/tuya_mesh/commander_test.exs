@@ -265,12 +265,14 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
     }
   end
 
-  # Waits until no command has work left (timers included).
+  # Waits until no command has work left (timers included). The state is
+  # read once more after: the Radio's reports of the last frames, sent
+  # while they were handled, are then in.
   defp idle(pid, deadline \\ System.monotonic_time(:millisecond) + 10_000) do
     state = :sys.get_state(pid)
 
     cond do
-      state.jobs == %{} and state.shared == %{} -> state
+      state.jobs == %{} and state.shared == %{} -> :sys.get_state(pid)
       System.monotonic_time(:millisecond) > deadline -> flunk("commands still running")
       true -> wait_and_idle(pid, deadline)
     end
@@ -3724,6 +3726,30 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
       wait_until(fn -> :sys.get_state(pid).repairs == %{} end)
     end
 
+    test "an older repair frame airing never settles a newer command's value for it" do
+      pid = cancelled_mixed(true)
+      agent = :sys.get_state(pid).lights_opts[:server]
+      Agent.update(agent, &Map.put(&1, :hold_air, true))
+
+      # The repair (800) goes with an on; then a dim to 500, after it.
+      Commander.command(cmd({:bulb, @e}, on()), pid)
+      idle(pid)
+      Commander.command(cmd({:bulb, @e}, %Req{has_brightness: true, brightness: 0.5}), pid)
+      idle(pid)
+
+      assert [[temp: 100, brightness: 800], _on, [temp: 100], dim] =
+               for({:set, @e, b} <- frames(), do: b)
+
+      # The repair airs (the on carries nothing: not followed); the dim
+      # never does: its value is still owed.
+      assert {:set, @e, [temp: 100, brightness: 800], _} = air_next(agent)
+      assert {:set, @e, [temp: 100], _} = air_next(agent)
+      assert {:set, @e, ^dim, _} = air_next(agent, {:error, {:advertise, :failed}})
+      wait_until(fn -> :sys.get_state(pid).airing == %{} end)
+      assert %{@e => {14, [brightness: bri]}} = :sys.get_state(pid).repairs
+      assert bri == dim[:brightness]
+    end
+
     test "a value owed anew by a later broadcast stays owed when an older frame setting it airs" do
       dark = %{1 => false, 2 => 0, 3 => 800, 4 => 100}
       states = Map.put(Map.new(@all, &{&1, @state_a}), @e, dark)
@@ -4212,6 +4238,48 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
       Commander.restore(Map.take(states, [@c]), {self(), :retry}, pid)
       accepted(pid, agent, 1)
       assert frames() == [{:set, @c, @off_frame}]
+    end
+
+    test "a newer restore of a restored bulb losing a frame mid-job: not skipped when asked again" do
+      script = %{hold_air: true, set: %{@c => [:ok, :ok, {:error, :queue_full}]}}
+      {pid, agent} = start(script: script, retry_ms: 300)
+      hold(pid, [@c])
+      Commander.restore(%{@c => @state_c}, {self(), :first}, pid)
+      accepted(pid, agent, 1)
+      air_next(agent)
+      assert_receive {:first, :ok}, 2_000
+
+      # Restored and clean; a restore to another state loses its first frame.
+      Commander.restore(%{@c => @state_a}, {self(), :older}, pid)
+      wait_until(fn -> length(on_air(agent)) == 1 end)
+      air_next(agent, :dropped)
+      accepted(pid, agent, 1)
+
+      Commander.cancel_restore({self(), :older}, pid)
+      frames()
+      Commander.restore(%{@c => @state_a}, {self(), :again}, pid)
+      accepted(pid, agent, 3)
+      assert for({:set, @c, b} <- frames(), do: b) == Commands.restore_batches(@state_a)
+    end
+
+    test "the Hub dying, then its successor's restore before any frame went: frames once" do
+      states = Map.new(@all, &{&1, @state_a})
+      script = %{hears: @all, bulbs: known(@all)}
+      {pid, _agent} = start(script: script, saved_states: fn -> states end)
+      hub = hub_process()
+      hold_for(pid, hub, @all, @all)
+      ref = Process.monitor(hub)
+
+      # Both reach the Commander before it sends anything.
+      :sys.suspend(pid)
+      Process.exit(hub, :kill)
+      assert_receive {:DOWN, ^ref, :process, ^hub, :killed}
+      Commander.restore(states, {self(), :again}, pid)
+      :sys.resume(pid)
+
+      assert_receive {:again, :ok}, 2_000
+      idle(pid)
+      assert frames() == for(b <- @a_frames, do: {:broadcast_set, :all, b})
     end
 
     test "a frame lost before its job finished: the bulb is not restored, even past a cancel" do

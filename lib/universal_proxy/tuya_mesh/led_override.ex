@@ -43,8 +43,9 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
     * `release`: the id the owner was asked to let it go under; asked
       again (on the same backoff) under the same id, so a late answer
       still counts and the outstanding ids never outnumber the bulbs.
-    * `unaired`: the attempt of the last desired state settled (every
-      frame of it accepted) whose frames haven't all aired yet; `spoiled`:
+    * `unaired`: the attempts settled (every frame accepted) whose
+      frames haven't all aired yet, and the state to put back if one is
+      lost (the latest, with what HA asked for in each); `spoiled`:
       a frame of the job still being sent never aired.
 
   A desired state stays owed until a job carrying all of its frames is
@@ -53,11 +54,12 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
   Accepted is not aired: it is settled then (the bulb clean, its base
   that state, its restore answered), but kept as `unaired` until every
   frame of it aired (`{:aired, mac, attempt}`). A frame of it that never
-  aired (`{:lost, mac, attempt}`) undoes that: a job still sending
-  fails (an owner's restore answers the bulb failed; anything else is
-  retried), and a settled one makes the bulb dirty again (not
-  `restored?/3`; a free bulb owing nothing gets that state, its base,
-  restored here). A free bulb's record stays until its frames aired.
+  aired (`{:lost, mac, attempt}`) undoes that, and the bulb is dirty
+  again (not `restored?/3`): a job still sending fails (an owner's
+  restore answers the bulb failed; anything else is retried); a settled
+  state is owed again, whole, by a free bulb owing nothing, and what HA
+  asked for in it joins a newer HA command, which goes again. A free
+  bulb's record stays until its frames aired.
   A failed attempt is retried after `retry_ms`, doubling to
   `max_retry_ms`. An `:asked` bulb is asked again on the same backoff
   until the owner stops. A record is dropped once its bulb is `:free`,
@@ -188,7 +190,7 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
           retry_at: integer() | nil,
           backoff: pos_integer(),
           spoiled: boolean(),
-          unaired: seq() | nil
+          unaired: %{attempts: %{seq() => true}, desired: desired()} | nil
         }
 
   @type t :: %__MODULE__{
@@ -500,11 +502,10 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
   defp event(t, {:lost, mac, attempt}, _now, fx) do
     case t.bulbs[mac] do
       %{attempt: ^attempt, desired: %{}} = rec ->
-        {put(t, mac, %{rec | spoiled: true}), fx}
+        {put(t, mac, %{rec | spoiled: true, dirty: true}), fx}
 
-      # Dirty: a free bulb owing nothing gets its base (that state) here.
-      %{unaired: ^attempt} = rec ->
-        {put(t, mac, %{rec | unaired: nil, dirty: true}), fx}
+      %{unaired: %{attempts: attempts, desired: lost}} = rec when is_map_key(attempts, attempt) ->
+        reinstate(t, fx, mac, %{rec | unaired: nil, dirty: true}, lost)
 
       _replaced_or_unknown ->
         {t, fx}
@@ -513,8 +514,13 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
 
   defp event(t, {:aired, mac, attempt}, _now, fx) do
     case t.bulbs[mac] do
-      %{unaired: ^attempt} = rec -> {put(t, mac, %{rec | unaired: nil}), fx}
-      _other -> {t, fx}
+      %{unaired: %{attempts: attempts} = unaired} = rec when is_map_key(attempts, attempt) ->
+        attempts = Map.delete(attempts, attempt)
+        unaired = if attempts == %{}, do: nil, else: %{unaired | attempts: attempts}
+        {put(t, mac, %{rec | unaired: unaired}), fx}
+
+      _other ->
+        {t, fx}
     end
   end
 
@@ -575,6 +581,47 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
         {put(t, mac, %{rec | dirty: rec.dirty or mark?}), fx, retake}
     end
   end
+
+  # `desired` settled (`rec.attempt` accepted), on top of what is still
+  # unaired: a frame of any of them lost puts back the latest, with what
+  # HA asked for in an earlier HA command kept in a later one.
+  defp unaired(rec, desired) do
+    desired = %{desired | reply_to: nil}
+
+    case rec.unaired do
+      nil ->
+        %{attempts: %{rec.attempt => true}, desired: desired}
+
+      %{attempts: attempts, desired: earlier} ->
+        desired =
+          if desired.kind == :command and earlier.kind == :command,
+            do: %{desired | requested: requested(earlier, desired.requested)},
+            else: desired
+
+        %{attempts: Map.put(attempts, rec.attempt, true), desired: desired}
+    end
+  end
+
+  # A settled state whose frames never all aired (see "One record per
+  # bulb"): a free bulb owing nothing owes it again, whole (what HA asked
+  # for that a full state can't carry included); a newer HA command takes
+  # in what HA asked for in it and goes again. Anything else only marks
+  # the bulb dirty (a held one's asker restores it again).
+  defp reinstate(t, fx, mac, %{phase: :free, desired: nil} = rec, lost),
+    do: {put(t, mac, %{rec | desired: lost, backoff: t.retry_ms}), fx}
+
+  defp reinstate(
+         t,
+         fx,
+         mac,
+         %{desired: %{kind: :command} = newer} = rec,
+         %{kind: :command} = lost
+       ) do
+    newer = %{newer | requested: requested(lost, newer.requested)}
+    send_desired(put(t, mac, %{rec | desired: newer}), fx, mac)
+  end
+
+  defp reinstate(t, fx, mac, rec, _lost), do: {put(t, mac, rec), fx}
 
   # Drops what is owed, cancelling its job.
   defp forget(rec, fx, mac) do
@@ -695,7 +742,7 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
             attempt: nil,
             landed: false,
             backoff: t.retry_ms,
-            unaired: rec.attempt
+            unaired: unaired(rec, desired)
         },
         else: %{rec | attempt: nil, landed: true, desired: %{desired | reply_to: nil}}
 

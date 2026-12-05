@@ -167,6 +167,20 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
       {_t, []} = ev(t, {:lost, @a, attempt})
     end
 
+    test "a restore of a clean held bulb losing a frame while sending is not restored?" do
+      {t, _} = overlay(new(), [@a], [@a])
+      {t, fx} = ev(t, {:restore, :r, %{@a => @white}})
+      {t, _fx} = ok(t, send_to(fx, @a))
+      assert LedOverride.restored?(t, @a, @white)
+
+      {t, fx} = ev(t, {:restore, :r2, %{@a => @colour}})
+      {_mac, attempt, _, _} = sent = send_to(fx, @a)
+      {t, []} = ev(t, {:lost, @a, attempt})
+      {t, [{:answer, :r2, {:error, {:failed, [@a]}}}]} = landed(t, sent)
+      refute LedOverride.restored?(t, @a, @colour)
+      refute LedOverride.restored?(t, @a, @white)
+    end
+
     test "a restore landed and aired stays restored?; a later loss of it changes nothing" do
       {t, _} = overlay(new(), [@a], [@a])
       {t, fx} = ev(t, {:restore, :r, %{@a => @white}})
@@ -431,8 +445,33 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
       # Nothing known of A, and the owner's answer knows nothing either.
       {t, _} = overlay(new(), [@a], [@a])
       {t, fx} = cmd(t, [@a], dim)
-      {_t, fx} = ev(t, {:released, release_id(fx), %{}})
+      {t0, fx} = ev(t, {:released, release_id(fx), %{}})
       assert frames_to(fx, @a) == [[mode: :white, brightness: 500]]
+
+      # Accepted, then a frame of it never aired: it all goes again.
+      {_mac, attempt, _, _} = sent = send_to(fx, @a)
+      {t, []} = landed(t0, sent)
+      {_t, fx} = ev(t, {:lost, @a, attempt})
+      assert frames_to(fx, @a) == [[mode: :white, brightness: 500]]
+
+      # Lost under a newer command: the newer one carries it too.
+      {t, []} = landed(t0, sent)
+      temp = %Req{has_color_temperature: true, color_temperature: 300.0}
+      {t, tfx} = cmd(t, [@a], temp)
+      [[mode: :white, temp: t_dp]] = frames_to(tfx, @a)
+      {_t, fx} = ev(t, {:lost, @a, attempt})
+      assert frames_to(fx, @a) == [[mode: :white, brightness: 500, temp: t_dp]]
+
+      # Lost after a newer command landed too: both go again.
+      {t, []} = landed(t, send_to(tfx, @a))
+      {_t, fx} = ev(t, {:lost, @a, attempt})
+      assert frames_to(fx, @a) == [[mode: :white, brightness: 500, temp: t_dp]]
+
+      # Each landed state is let go only once all of them aired.
+      {t, []} = ev(t, {:aired, @a, attempt})
+      assert LedOverride.macs(t) == [@a]
+      {t, []} = ev(t, {:aired, @a, elem(send_to(tfx, @a), 1)})
+      assert LedOverride.idle?(t)
 
       # A colour one in colour mode with the on/off unknown.
       {t, _} = overlay(new(), [@a], [@a], %{@a => %{2 => 1, 11 => <<120::16, 100, 100>>}})

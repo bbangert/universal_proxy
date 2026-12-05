@@ -2130,13 +2130,17 @@ defmodule UniversalProxy.TuyaMesh.Commander do
     %{state | airing: airing, answers: answers}
   end
 
-  # An aired frame: each repair entry it was sent for is settled (unless
-  # owed anew since: the newer debt's own frames settle it), and each LED
-  # job of it whose frames all aired is discharged in `LedOverride`.
+  # An aired frame: each repair entry it was sent for is settled if it
+  # is still the debt the frame met (owed at that `owed_at`, at the value
+  # it set: a newer broadcast's or a later frame's value stays owed, its
+  # own frame settles it), and each LED job of it whose frames all aired
+  # is discharged in `LedOverride`.
   defp discharge(state, entry) do
     state =
       Enum.reduce(entry.settles, state, fn {mac, {sent, stamp}}, state ->
-        if Map.get(state.owed_at, mac) == stamp, do: settle_repair(state, mac, sent), else: state
+        if Map.get(state.owed_at, mac) == stamp,
+          do: settle_repair(state, mac, sent, :same_value),
+          else: state
       end)
 
     Enum.reduce(entry.leds, state, fn {mac, attempt} = led, state ->
@@ -2705,11 +2709,18 @@ defmodule UniversalProxy.TuyaMesh.Commander do
 
   defp with_repair(_state, _group, _device_id, batches), do: batches
 
-  # A frame for `mac` that set `sent` (DP => value) aired: owed no more.
-  defp settle_repair(state, mac, sent) do
+  # A frame for `mac` that set `sent` (DP => value) aired (or its report
+  # showed it): owed no more. `:same_value`: only an entry owed at the
+  # value it set.
+  defp settle_repair(state, mac, sent, match \\ :any_value) do
+    settled? = fn entry ->
+      [{dp, value}] = Map.to_list(Commands.expected([entry]))
+      Map.has_key?(sent, dp) and (match == :any_value or sent[dp] == value)
+    end
+
     case Map.get(state.repairs, mac) do
       {id, owed} ->
-        case Enum.reject(owed, &Map.has_key?(sent, Commands.dp_id(&1))) do
+        case Enum.reject(owed, settled?) do
           [] ->
             %{
               state
