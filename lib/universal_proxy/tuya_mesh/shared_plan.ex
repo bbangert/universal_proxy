@@ -1,22 +1,30 @@
 defmodule UniversalProxy.TuyaMesh.SharedPlan do
   @moduledoc """
-  Which bulbs owed the same restore frames can share one frame, where it
-  may go, and which of their frames a shared frame confirmably landed
-  (the `Commander`'s "Shared frames"). Pure: data in, data out.
+  Which bulbs being restored can share one frame, where it may go, and
+  which of their frames a shared frame confirmably landed (the
+  `Commander`'s "Shared frames"). Pure: data in, data out.
 
   MACs are compared by `UniversalProxy.TuyaBeaconMesh.Inventory.normalize_mac/1`
   (a spelling that doesn't parse is compared as given); what comes back
   keeps the spelling the caller passed in.
 
-    * `partition/1`: bulbs grouped by identical, non-empty frames; only
-      groups of two or more bulbs, each bulb at most once.
-    * `targets/4`: a broadcast for a partition that is every bulb the
+    * `partition/1`: the classes of bulbs one frame may cover, each of
+      two or more bulbs, each bulb at most once, as `{frames, macs,
+      exact}`. Every bulb to be left off (`off?/1`), whatever its mode,
+      is one class: dark is dark, so the off frames most of them owe
+      (ties: the least in term order) cover them all. Bulbs to be lit
+      form a class only with the bulbs owed identical frames (a frame
+      never lights a bulb to stay dark, nor shows a wrong colour).
+      `exact` are the bulbs owed exactly `frames`: only they may count
+      a shared frame as their own; the others still send theirs after
+      it, so each ends in its own mode.
+    * `targets/4`: a broadcast for a class that is every bulb the
       Store's inventory and Lights both know (neither unknown), else the
       groups whose reach (members and possible holders: a group with
       no members but two holders counts) lies wholly inside it,
       disjoint, largest first (ties by group id), each of at least two
-      bulbs; a bulb of a group not picked gets no shared frame. Nothing else: a shared frame never reaches a bulb
-      not owed exactly its frames.
+      bulbs; a bulb of a group not picked gets no shared frame. Nothing
+      else: a shared frame never reaches a bulb outside its class.
     * `baseline/2` and `remaining/4`: what a bulb had reported before
       the shared frame, and which of its frames are still unconfirmed
       after. A batch is confirmed only when it was sent and a DP report
@@ -45,32 +53,69 @@ defmodule UniversalProxy.TuyaMesh.SharedPlan do
   def same?(_macs, nil), do: false
   def same?(macs, others), do: keys(macs) == keys(others)
 
-  @doc "Bulbs (`{mac, batches}`) partitioned by their frames: `[{batches, macs}]`."
-  @spec partition([{mac(), [Commands.batch()]}]) :: [{[Commands.batch()], [mac()]}]
+  @typedoc "Bulbs one frame may cover: `{frames, macs, exact}` (see `partition/1`)."
+  @type class :: {[Commands.batch()], [mac()], [mac()]}
+
+  @typedoc "A shared frame: `{dest, macs, frames, exact}`, `exact` within `macs`."
+  @type target :: {dest(), [mac()], [Commands.batch()], [mac()]}
+
+  @doc "The classes of bulbs (`{mac, batches}`) one frame may cover."
+  @spec partition([{mac(), [Commands.batch()]}]) :: [class()]
   def partition(sends) do
     # A bulb listed twice is planned with neither entry: it is not owed
     # one known set of frames.
     twice = sends |> Enum.frequencies_by(&key(elem(&1, 0))) |> Map.filter(&(elem(&1, 1) > 1))
 
-    sends
-    |> Enum.reject(fn {mac, batches} -> batches == [] or Map.has_key?(twice, key(mac)) end)
-    |> Enum.group_by(&elem(&1, 1), &elem(&1, 0))
-    |> Enum.filter(&match?({_batches, [_, _ | _]}, &1))
-    |> Enum.sort()
+    {off, lit} =
+      sends
+      |> Enum.reject(fn {mac, batches} -> batches == [] or Map.has_key?(twice, key(mac)) end)
+      |> Enum.split_with(&off?(elem(&1, 1)))
+
+    lit_classes =
+      for {batches, [_, _ | _] = macs} <- Enum.group_by(lit, &elem(&1, 1), &elem(&1, 0)),
+          do: {batches, macs, macs}
+
+    Enum.sort(off_class(off) ++ lit_classes)
+  end
+
+  defp off_class([_, _ | _] = off) do
+    {frames, _count} =
+      off |> Enum.frequencies_by(&elem(&1, 1)) |> Enum.min_by(fn {b, n} -> {-n, b} end)
+
+    [{frames, Enum.map(off, &elem(&1, 0)), for({mac, ^frames} <- off, do: mac)}]
+  end
+
+  defp off_class(_none_or_one), do: []
+
+  @doc """
+  Whether `batches` (restore frames) leave a bulb off: they set it off
+  and nothing that could light it, only the mode (every off shape
+  `Commands.restore_entries/1` makes: `[mode: m, on: false]`).
+  """
+  @spec off?([Commands.batch()]) :: boolean()
+  def off?(batches) do
+    entries = List.flatten(batches)
+
+    entries != [] and Keyword.keyword?(entries) and
+      Enum.all?(entries, &match?({key, _v} when key in [:mode, :on], &1)) and
+      Enum.all?(Keyword.get_values(entries, :on), &(&1 == false)) and
+      Keyword.has_key?(entries, :on)
   end
 
   @doc """
-  The shared frames for `partitions`: `[{dest, macs, batches}]`.
-  `inventory` and `known` are the bulbs the Store and Lights know (`nil`
-  when unknown), `reach` each group's members and holders.
+  The shared frames for `classes`. `inventory` and `known` are the bulbs
+  the Store and Lights know (`nil` when unknown), `reach` each group's
+  members and holders.
   """
-  @spec targets([{[Commands.batch()], [mac()]}], [mac()] | nil, [mac()] | nil, [{term(), [mac()]}]) ::
-          [{dest(), [mac()], [Commands.batch()]}]
-  def targets(partitions, inventory, known, reach) do
-    Enum.flat_map(partitions, fn {batches, macs} ->
-      if broadcast?(macs, inventory, known),
-        do: [{:broadcast, macs, batches}],
-        else: for({gid, waiters} <- covering(reach, macs), do: {{:group, gid}, waiters, batches})
+  @spec targets([class()], [mac()] | nil, [mac()] | nil, [{term(), [mac()]}]) :: [target()]
+  def targets(classes, inventory, known, reach) do
+    Enum.flat_map(classes, fn {frames, macs, exact} ->
+      if broadcast?(macs, inventory, known) do
+        [{:broadcast, macs, frames, exact}]
+      else
+        for {gid, waiters} <- covering(reach, macs),
+            do: {{:group, gid}, waiters, frames, Enum.filter(waiters, &(&1 in exact))}
+      end
     end)
   end
 

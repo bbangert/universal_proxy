@@ -249,14 +249,19 @@ defmodule UniversalProxy.TuyaMesh.Commander do
       alone restore ten bulbs over about 30 s. The bulb jobs one event
       starts to put bulbs back (a restore, a Hub's answer or death, a
       report without them, a None: never an HA command's own frames,
-      which go per bulb as ever) are partitioned by their frames (`SharedPlan`),
-      and two or more bulbs owed the same frames get them first as one
-      shared frame: a broadcast when they are every bulb the Store's
+      which go per bulb as ever) are partitioned into classes
+      (`SharedPlan`): every bulb to be left off, whatever its mode, is
+      one class under the off frame most of them owe (dark is dark);
+      bulbs to be lit only with those owed identical frames. Two or more
+      bulbs of a class get one shared frame first, ahead of that event's
+      other bulb jobs (never ahead of older ones, HA commands included):
+      a broadcast when they are every bulb the Store's
       inventory and Lights (`Lights.all/1`) both know, else one group
       frame per group whose reach (its members and the bulbs Lights
       says may still hold it, `Lights.groups/1`) lies wholly inside
       them (disjoint, largest first). A shared frame never reaches a
-      bulb not owed exactly those frames: each of its frames goes only
+      bulb outside its class (it never lights a bulb to stay dark, nor
+      shows a wrong colour): each of its frames goes only
       while every bulb it was planned for still waits behind it (no
       newer command or restore replaced its job) and, read again just
       before, its target still reaches exactly them; else no more of
@@ -267,7 +272,9 @@ defmodule UniversalProxy.TuyaMesh.Commander do
       whose DP report since the moment before its first frame went
       shows every DP of a frame (as for a group command) has that frame
       as if its own job had sent it, and sends only the rest; a bulb
-      whose report times couldn't be read then confirms nothing. Every
+      whose report times couldn't be read then confirms nothing, and an
+      off bulb owed another mode sends its own frames whatever it
+      reported, so it ends in its own mode. Every
       frame not confirmed (a missed frame, a report lost to the others'
       replies, a key the broadcast can't open, a frame never sent) goes
       as the bulb's own, as before. So in the common case the Radio
@@ -276,7 +283,9 @@ defmodule UniversalProxy.TuyaMesh.Commander do
       on at once, with a fresh staleness bound; once a frame went, they
       wait for the check. An accepted frame can't be recalled: a
       stream taking a bulb back in the meantime (the Radio's queue,
-      seconds) still sees it aired, as for a bulb's own frame.
+      seconds) still sees it aired, as for a bulb's own frame. Each
+      restore event logs how it was planned, and each check how many
+      bulbs it confirmed (`Logger.info`, one line each).
     * **Restore.** `restore/3` sends each bulb its state as a bulb job
       (behind a shared frame, above) and answers `{tag, :ok}` once every
       bulb's frames were accepted, or its report confirmed a shared
@@ -990,8 +999,13 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   defp next_job(state, now) do
     (active_jobs(state) ++ Map.values(state.shared))
     |> Enum.filter(&(available_at(state, &1) <= now))
-    |> Enum.min_by(&{priority(&1), &1.id}, fn -> nil end)
+    |> Enum.min_by(&{priority(&1), order(&1)}, fn -> nil end)
   end
+
+  # In order received, but a shared frame just ahead of the bulb jobs of
+  # the event that planned it (else they'd queue a frame each before it).
+  defp order(%{target: {:shared, _}, before: before}), do: {before, 0}
+  defp order(job), do: {job.id, 1}
 
   # Every job but the bulb jobs waiting behind a shared frame: those have
   # no action due and no deadline until it is done (`wake_waiters/1`).
@@ -1834,16 +1848,19 @@ defmodule UniversalProxy.TuyaMesh.Commander do
 
   # A shared frame (see "LED stream"), kept in `state.shared` by id, never
   # in `jobs`: `dest`, the bulb jobs waiting behind it (`waiters`, MAC =>
-  # job id), the frames they are all owed (`batches`, which each waiter's
-  # `pending` still equals), those left to send (`pending`) and those
-  # accepted (`sent`, whole batches in order), and each waiter's report
-  # times just before the first frame went (`snapshot`).
+  # job id), its frames (`batches`; the waiters owed exactly them have
+  # them as `pending`, the others are owed other off frames), those left to
+  # send (`pending`) and those accepted (`sent`, whole batches in order),
+  # each waiter's report times just before the first frame went
+  # (`snapshot`), and the first bulb job of the event that planned it
+  # (`before`: it goes ahead of that event's bulb jobs, not of older ones).
   @typep shared :: %{
            id: pos_integer(),
            target: {:shared, pos_integer()},
            dest: SharedPlan.dest(),
            device_id: non_neg_integer() | nil,
            waiters: %{String.t() => pos_integer()},
+           before: pos_integer(),
            batches: [Commands.batch()],
            pending: [Commands.batch()],
            sent: [Commands.batch()],
@@ -1867,23 +1884,54 @@ defmodule UniversalProxy.TuyaMesh.Commander do
           ),
           do: {mac, batches}
 
-    case SharedPlan.partition(started) do
-      [] -> state
-      partitions -> plan_shared(state, partitions)
+    case started do
+      [] ->
+        state
+
+      started ->
+        before =
+          started |> Enum.map(fn {mac, _b} -> state.jobs[{:bulb, mac}].id end) |> Enum.min()
+
+        targets =
+          case SharedPlan.partition(started) do
+            [] -> []
+            classes -> plan_shared(state, classes)
+          end
+
+        log_plan(length(started), targets)
+        Enum.reduce(targets, state, &start_shared(&2, &1, before))
     end
   end
 
-  # Lights and the Store are read only for what a partition can use.
-  defp plan_shared(state, partitions) do
+  # Lights and the Store are read only for what a class can use.
+  defp plan_shared(state, classes) do
     inventory = read_inventory(state)
-    whole? = Enum.any?(partitions, fn {_batches, macs} -> SharedPlan.same?(macs, inventory) end)
+
+    whole? =
+      Enum.any?(classes, fn {_frames, macs, _exact} -> SharedPlan.same?(macs, inventory) end)
+
     known = if whole?, do: known_bulbs(state.lights.all(state.lights_opts))
     broadcast? = &SharedPlan.broadcast?(elem(&1, 1), inventory, known)
-    reach = if Enum.all?(partitions, broadcast?), do: [], else: group_reach(state)
+    reach = if Enum.all?(classes, broadcast?), do: [], else: group_reach(state)
+    SharedPlan.targets(classes, inventory, known, reach)
+  end
 
-    partitions
-    |> SharedPlan.targets(inventory, known, reach)
-    |> Enum.reduce(state, &start_shared(&2, &1))
+  # One line per restore event, e.g. "restore of 10 bulbs: broadcast
+  # (10, 1 own after), 0 per bulb".
+  defp log_plan(count, targets) do
+    shared =
+      for {dest, macs, _frames, exact} <- targets do
+        own = length(macs) - length(exact)
+        after_ = if own > 0, do: ", #{own} own after", else: ""
+        "#{describe(dest)} (#{length(macs)}#{after_})"
+      end
+
+    alone = count - Enum.sum(for {_dest, macs, _frames, _exact} <- targets, do: length(macs))
+
+    Logger.info(
+      "TuyaMesh.Commander: restore of #{count} bulb(s): " <>
+        Enum.join(shared ++ ["#{alone} per bulb"], ", ")
+    )
   end
 
   defp known_bulbs({:ok, bulbs}) when is_list(bulbs), do: for(%{mac: mac} <- bulbs, do: mac)
@@ -1915,8 +1963,8 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   end
 
   # Every waiter has a fresh bulb job here: `SharedPlan.targets/4` only
-  # returns bulbs of the partitions `share/2` built from them.
-  defp start_shared(state, {dest, macs, batches}) do
+  # returns bulbs of the classes `share/2` built from them.
+  defp start_shared(state, {dest, macs, batches, _exact}, before) do
     id = state.next_id
 
     job = %{
@@ -1925,6 +1973,7 @@ defmodule UniversalProxy.TuyaMesh.Commander do
       dest: dest,
       device_id: Map.get(read_ids(state), dest),
       waiters: Map.new(macs, &{&1, state.jobs[{:bulb, &1}].id}),
+      before: before,
       batches: batches,
       phase: :send,
       pending: batches,
@@ -1936,7 +1985,6 @@ defmodule UniversalProxy.TuyaMesh.Commander do
 
     wait = fn bulb_job -> %{bulb_job | wait: id} end
     jobs = Enum.reduce(macs, state.jobs, &Map.update!(&2, {:bulb, &1}, wait))
-    Logger.debug("TuyaMesh.Commander: #{length(macs)} bulbs share a frame (#{describe(dest)})")
     %{state | next_id: id + 1, jobs: jobs, shared: Map.put(state.shared, id, job)}
   end
 
@@ -1964,7 +2012,12 @@ defmodule UniversalProxy.TuyaMesh.Commander do
       case state.lights.all(state.lights_opts) do
         {:ok, bulbs} ->
           by_key = SharedPlan.by_key(bulbs)
-          Enum.reduce(job.waiters, state, &confirm_waiter(&2, job, &1, by_key))
+
+          {outcomes, state} =
+            Enum.map_reduce(job.waiters, state, &confirm_waiter(&2, job, &1, by_key))
+
+          log_check(job, outcomes)
+          state
 
         {:error, reason} ->
           Logger.debug("TuyaMesh.Commander: shared frame unconfirmed (#{inspect(reason)})")
@@ -2022,27 +2075,55 @@ defmodule UniversalProxy.TuyaMesh.Commander do
     :exit, _reason -> {:error, :unknown}
   end
 
-  # A waiter whose report shows every frame confirmed is done as if its
-  # own job had sent them; one with some confirmed keeps only the rest.
-  # Its `pending` is still the shared frames it waited for (it never ran).
+  # A waiter owed exactly the shared frames (its `pending` still equals
+  # them: it never ran) whose report shows every frame confirmed is done
+  # as if its own job had sent them; one with some confirmed keeps only
+  # the rest, the landed ones counted as sent (so a later failure still
+  # pushes them). A waiter owed other (off) frames sends all its own.
   defp confirm_waiter(state, job, {mac, job_id}, by_key) do
     case Map.get(state.jobs, {:bulb, mac}) do
       %{id: ^job_id, wait: wait, pending: pending} = waiter
       when wait == job.id and pending == job.batches ->
-        bulb = Map.get(by_key, SharedPlan.key(mac))
-        rest = SharedPlan.remaining(pending, job.sent, Map.fetch!(job.snapshot, mac), bulb)
-        landed = pending -- rest
-        state = Enum.reduce(landed, state, &record(&2, waiter, &1))
+        confirm_exact(state, job, waiter, mac, by_key)
 
-        cond do
-          landed == [] -> state
-          rest == [] -> done(push(state, waiter), %{waiter | pending: []})
-          true -> put_job(state, %{waiter | pending: rest})
-        end
+      %{id: ^job_id, wait: wait} when wait == job.id ->
+        {:own, state}
 
       _replaced ->
-        state
+        {:replaced, state}
     end
+  end
+
+  defp confirm_exact(state, job, waiter, mac, by_key) do
+    bulb = Map.get(by_key, SharedPlan.key(mac))
+    rest = SharedPlan.remaining(waiter.pending, job.sent, Map.fetch!(job.snapshot, mac), bulb)
+    landed = waiter.pending -- rest
+    state = Enum.reduce(landed, state, &record(&2, waiter, &1))
+    waiter = %{waiter | pending: rest, sent: waiter.sent ++ List.flatten(landed), sent_at: now()}
+
+    cond do
+      landed == [] -> {:unconfirmed, state}
+      rest == [] -> {:confirmed, done(push(state, waiter), waiter)}
+      true -> {:partly, put_job(state, waiter)}
+    end
+  end
+
+  defp log_check(job, outcomes) do
+    counts = Enum.frequencies(outcomes)
+
+    parts =
+      for {outcome, label} <- [
+            confirmed: "confirmed",
+            partly: "partly",
+            unconfirmed: "unconfirmed",
+            own: "own frames",
+            replaced: "replaced"
+          ],
+          n = Map.get(counts, outcome, 0),
+          n > 0,
+          do: "#{n} #{label}"
+
+    Logger.info("TuyaMesh.Commander: #{describe(job.dest)} checked: #{Enum.join(parts, ", ")}")
   end
 
   defp shared_intact?(state, job, read) do

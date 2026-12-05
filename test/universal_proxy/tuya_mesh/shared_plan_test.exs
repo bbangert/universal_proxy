@@ -15,23 +15,69 @@ defmodule UniversalProxy.TuyaMesh.SharedPlanTest do
     do: mac |> String.downcase() |> String.graphemes() |> Enum.chunk_every(2) |> Enum.join(":")
 
   describe "partition/1" do
-    test "bulbs owed the same frames, two or more, by frames" do
+    test "bulbs to light owed identical frames, two or more, by frames" do
       sends = [{@a, @off}, {@b, @warm}, {@c, @off}, {@d, @warm}, {@e, [[brightness: 9]]}]
-      assert SharedPlan.partition(sends) == [{@off, [@a, @c]}, {@warm, [@b, @d]}]
+
+      assert SharedPlan.partition(sends) ==
+               [{@off, [@a, @c], [@a, @c]}, {@warm, [@b, @d], [@b, @d]}]
     end
 
-    test "nothing for no bulbs, one bulb, or a bulb alone in its frames" do
+    test "nothing for no bulbs, one bulb, or a bulb alone in its class" do
       assert SharedPlan.partition([]) == []
       assert SharedPlan.partition([{@a, @off}]) == []
       assert SharedPlan.partition([{@a, @off}, {@b, @warm}]) == []
     end
 
-    test "three partitions" do
+    test "three classes" do
       dim = [[brightness: 9]]
       sends = [{@a, @off}, {@b, @off}, {@c, @warm}, {@d, @warm}, {@e, dim}, {"DC2353000004", dim}]
 
-      assert SharedPlan.partition(sends) ==
-               [{dim, [@e, "DC2353000004"]}, {@off, [@a, @b]}, {@warm, [@c, @d]}]
+      assert SharedPlan.partition(sends) == [
+               {dim, [@e, "DC2353000004"], [@e, "DC2353000004"]},
+               {@off, [@a, @b], [@a, @b]},
+               {@warm, [@c, @d], [@c, @d]}
+             ]
+    end
+
+    test "every bulb to be left off is one class, under the off frames most owe" do
+      colour = [[mode: :colour, on: false]]
+      scene = [[mode: :scene, on: false]]
+      sends = [{@a, @off}, {@b, colour}, {@c, @off}, {@d, scene}, {@e, @warm}]
+      assert SharedPlan.partition(sends) == [{@off, [@a, @b, @c, @d], [@a, @c]}]
+
+      # Ties: the least frames in term order, the same whatever the order given.
+      tie = [{@a, colour}, {@b, @off}]
+      assert SharedPlan.partition(tie) == [{colour, [@a, @b], [@a]}]
+      assert SharedPlan.partition(Enum.reverse(tie)) == [{colour, [@b, @a], [@a]}]
+    end
+
+    test "off is read from the frames every restore state makes" do
+      alias UniversalProxy.TuyaMesh.Commands
+
+      off = [
+        %{1 => false},
+        %{1 => false, 2 => 0, 3 => 500, 4 => 200},
+        %{1 => false, 2 => 1, 11 => <<120::16, 100, 80>>},
+        %{1 => false, 2 => 1},
+        %{1 => false, 2 => 2},
+        %{1 => false, 2 => 3}
+      ]
+
+      lit_or_unknown = [
+        nil,
+        %{},
+        %{2 => 0},
+        %{1 => true},
+        %{1 => true, 2 => 1, 11 => <<1, 2, 3, 4>>}
+      ]
+
+      assert Enum.all?(off, &SharedPlan.off?(Commands.restore_batches(&1)))
+      refute Enum.any?(lit_or_unknown, &SharedPlan.off?(Commands.restore_batches(&1)))
+
+      refute SharedPlan.off?([])
+      refute SharedPlan.off?([[on: false, brightness: 10]])
+      refute SharedPlan.off?([[on: false], [on: true]])
+      refute SharedPlan.off?([[{1, :bool, false}]])
     end
 
     test "empty frames are owed nothing: never shared" do
@@ -40,20 +86,19 @@ defmodule UniversalProxy.TuyaMesh.SharedPlanTest do
 
     test "a bulb listed twice (in any spelling) is planned with neither entry" do
       sends = [{@a, @off}, {@b, @off}, {spelled(@a), @off}, {@c, @off}]
-      assert SharedPlan.partition(sends) == [{@off, [@b, @c]}]
+      assert SharedPlan.partition(sends) == [{@off, [@b, @c], [@b, @c]}]
     end
   end
 
   describe "targets/4" do
     test "a broadcast only for the bulbs both the inventory and Lights know" do
-      parts = [{@off, [@a, @b, @c]}]
+      parts = [{@off, [@a, @b, @c], [@a, @c]}]
       all = [@a, @b, @c]
 
-      assert SharedPlan.targets(parts, all, all, []) == [{:broadcast, [@a, @b, @c], @off}]
+      assert SharedPlan.targets(parts, all, all, []) == [{:broadcast, all, @off, [@a, @c]}]
 
-      assert SharedPlan.targets(parts, all, [spelled(@c), @b, @a], []) == [
-               {:broadcast, all, @off}
-             ]
+      assert SharedPlan.targets(parts, all, [spelled(@c), @b, @a], []) ==
+               [{:broadcast, all, @off, [@a, @c]}]
 
       assert SharedPlan.targets(parts, all, all ++ [@d], []) == []
       assert SharedPlan.targets(parts, all ++ [@d], all, []) == []
@@ -62,12 +107,12 @@ defmodule UniversalProxy.TuyaMesh.SharedPlanTest do
       assert SharedPlan.targets(parts, [], [], []) == []
     end
 
-    test "else each group reaching only bulbs of the partition" do
-      parts = [{@off, [@a, @b, @c]}, {@warm, [@d, @e]}]
+    test "else each group reaching only bulbs of the class, its exact bulbs with it" do
+      parts = [{@off, [@a, @b, @c], [@a, @c]}, {@warm, [@d, @e], [@d, @e]}]
       reach = [{1, [@a, @b]}, {2, [@d, @e]}]
 
       assert SharedPlan.targets(parts, nil, nil, reach) ==
-               [{{:group, 1}, [@a, @b], @off}, {{:group, 2}, [@d, @e], @warm}]
+               [{{:group, 1}, [@a, @b], @off, [@a]}, {{:group, 2}, [@d, @e], @warm, [@d, @e]}]
     end
   end
 

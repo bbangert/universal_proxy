@@ -432,6 +432,22 @@ defmodule UniversalProxy.LedStream.HubCommanderTest do
     assert frames() == [{:broadcast_set, @off_frame}]
   end
 
+  @tag saved: Map.put(@all_off, @c, %{1 => false, 2 => 1, 11 => <<120::16, 100, 80>>}),
+       known: [@a, @b, @c],
+       hears: [@a, @b, @c]
+  test "a stream of bulbs all off, one in another mode, ends: one broadcast, then that bulb",
+       ctx do
+    hub = start_hub(ctx)
+    streaming(ctx, hub)
+    frames()
+
+    Hub.terminated(hub)
+    wait_until(fn -> Store.snapshot(ctx.store) == {:ok, nil} end)
+    settled(ctx)
+
+    assert frames() == [{:broadcast_set, @off_frame}, {:set, @c, [mode: :colour, on: false]}]
+  end
+
   @tag saved: @all_off, known: [@a, @b, @c]
   test "a stream of bulbs in one state ends: one broadcast first, then each bulb (unconfirmed)",
        ctx do

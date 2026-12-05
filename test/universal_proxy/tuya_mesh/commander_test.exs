@@ -3258,6 +3258,88 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
       assert LedOverride.idle?(state.led)
     end
 
+    test "off bulbs in any mode share one off frame; one off in another mode then sends its own" do
+      colour_off = %{1 => false, 2 => 1, 11 => <<120::16, 100, 80>>}
+      [own] = Commands.restore_batches(colour_off)
+      assert own == [mode: :colour, on: false]
+
+      {pid, _agent} = start(script: %{hears: @all, bulbs: known(@all)})
+      Commander.restore(Map.put(all_off(), @e, colour_off), {self(), :restored}, pid)
+
+      assert_receive {:restored, :ok}, 2_000
+      state = idle(pid)
+      # Every bulb dark from the one frame; E's mode is still its own.
+      assert frames() == [{:broadcast_set, :all, @off_frame}, {:set, @e, own}]
+      assert LedOverride.idle?(state.led)
+    end
+
+    test "the off frame most bulbs owe is the one shared; a bulb to light is never covered" do
+      colour_off = %{1 => false, 2 => 1, 11 => <<120::16, 100, 80>>}
+      [colour] = Commands.restore_batches(colour_off)
+      groups = [gview(1, [@a, @b, @c, @d]), gview(2, [@a, @b, @c, @d, @e])]
+
+      {pid, _agent} =
+        start(script: %{groups: groups, hears: [@a, @b, @c, @d], bulbs: known(@all)})
+
+      states = %{@a => colour_off, @b => colour_off, @c => colour_off, @d => @state_c}
+      Commander.restore(Map.put(states, @e, @state_a), {self(), :restored}, pid)
+
+      assert_receive {:restored, :ok}, 2_000
+      idle(pid)
+      assert [{:group_set, 1, ^colour} | rest] = frames()
+
+      assert Enum.sort(rest) ==
+               Enum.sort([{:set, @d, @off_frame} | for(b <- @a_frames, do: {:set, @e, b})])
+    end
+
+    test "a shared frame reaches the Radio before the same restore's uncovered bulbs" do
+      ids = Map.put(@ids, {:bulb, @f}, 15)
+      groups = [gview(1, [@a, @b])]
+      script = %{ids: ids, groups: groups, hears: [@a, @b], bulbs: known(@all ++ [@f])}
+      {pid, _agent} = start(script: script)
+
+      Commander.restore(all_off(), {self(), :restored}, pid)
+      assert_receive {:restored, :ok}, 2_000
+      idle(pid)
+
+      assert [{:group_set, 1, @off_frame} | rest] = frames()
+      assert Enum.sort(rest) == per_bulb([@c, @d, @e], @off_frame)
+    end
+
+    test "an HA command received before a restore still goes before its shared frame" do
+      ids = Map.put(@ids, {:bulb, @f}, 15)
+      groups = [gview(1, [@a, @b])]
+      script = %{ids: ids, groups: groups, hears: [@a, @b], bulbs: known(@all ++ [@f])}
+      {pid, _agent} = start(script: script)
+
+      # Both are in before the Commander picks a frame.
+      :sys.suspend(pid)
+      Commander.command(cmd({:bulb, @f}, on(), 77, 15), pid)
+      Commander.restore(Map.take(all_off(), [@a, @b, @c]), {self(), :restored}, pid)
+      :sys.resume(pid)
+
+      assert_receive {:restored, :ok}, 2_000
+      idle(pid)
+      assert [{:set, @f, ha}, {:group_set, 1, @off_frame}, {:set, @c, @off_frame}] = frames()
+      assert ha[:on] == true
+    end
+
+    test "a bulb partly confirmed by a shared frame whose own last frame fails is still pushed" do
+      hears = fn batch -> if batch[:brightness], do: [], else: [@d, @e] end
+      script = %{groups: [gview(2, [@d, @e])], hears: hears, bulbs: known(@all)}
+      {pid, _agent} = start(script: Map.put(script, :set, %{@d => [{:error, :boom}]}))
+      Commander.restore(%{@d => @state_a, @e => @state_a}, {self(), :restored}, pid)
+
+      assert_receive {:restored, _answer}, 2_000
+      idle(pid)
+      [first, second] = @a_frames
+
+      assert [{:group_set, 2, ^first}, {:group_set, 2, ^second} | rest] = frames()
+      assert Enum.sort(rest) == per_bulb([@d, @e], second)
+      # D's first frame landed (its report showed it): HA hears so.
+      assert %LightStateResponse{state: true} = last_push(pushes(), 12)
+    end
+
     test "None on a group with held and unheld members: shared only among the held" do
       # Group 3 holds only the held bulbs; group 1 also holds C.
       groups = [gview(1, [@a, @b, @c]), gview(3, [@a, @b])]
