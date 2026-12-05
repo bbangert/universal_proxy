@@ -136,7 +136,8 @@ defmodule UniversalProxy.LedStream.Hub do
   most of them owe (others too: a few seconds of it is no worse than the
   stream's colour), else bulbs owed the same state (all off, in whatever
   mode, say) get one group frame. Then each bulb owed another state
-  sends its own at once (those to be off first), and those whose report
+  sends its own at once (those to be off first; any value the broadcast
+  changed that they don't set put back first), and those whose report
   didn't confirm the shared frame theirs after the Commander's check
   (`:window_ms`, 6 s), not one frame per bulb (the Commander's "Shared
   frames").

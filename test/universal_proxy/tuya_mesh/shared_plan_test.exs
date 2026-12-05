@@ -119,6 +119,44 @@ defmodule UniversalProxy.TuyaMesh.SharedPlanTest do
     end
   end
 
+  describe "repair/3" do
+    @white_sent [on: true, mode: :white, temp: 200, brightness: 500]
+    @hsv <<238::16, 100, 100>>
+
+    test "an off bulb under a lit white frame: its own temperature and brightness back" do
+      dps = %{1 => false, 2 => 0, 3 => 800, 4 => 900}
+      assert SharedPlan.repair(@white_sent, @off, dps) == [[temp: 900, brightness: 800]]
+    end
+
+    test "a colour bulb under a white frame: its white values back, its colour its own" do
+      own = [[on: true, mode: :colour, colour: {238, 100, 100}]]
+      dps = %{1 => true, 2 => 1, 11 => @hsv, 3 => 700, 4 => 10}
+      assert SharedPlan.repair(@white_sent, own, dps) == [[temp: 10, brightness: 700]]
+    end
+
+    test "a white bulb under a colour frame: its colour back" do
+      sent = [on: true, mode: :colour, colour: {1, 2, 3}]
+      own = [[on: true, mode: :white, temp: 0], [brightness: 1000]]
+      dps = %{1 => true, 2 => 0, 3 => 1000, 4 => 0, 11 => @hsv}
+      assert SharedPlan.repair(sent, own, dps) == [[colour: {238, 100, 100}]]
+    end
+
+    test "nothing to repair: its own frames set it, or no valid value is kept" do
+      own = [[on: true, mode: :white, temp: 500], [brightness: 1000]]
+      assert SharedPlan.repair(@white_sent, own, %{3 => 1, 4 => 2}) == []
+      assert SharedPlan.repair(@white_sent, @off, %{1 => false}) == []
+      assert SharedPlan.repair(@white_sent, @off, %{3 => "x", 4 => 5000}) == []
+      assert SharedPlan.repair(@white_sent, @off, nil) == []
+
+      assert SharedPlan.repair([mode: :white, on: false], [[mode: :colour, on: false]], %{3 => 9}) ==
+               []
+    end
+
+    test "a saved brightness is clamped as a restore's is" do
+      assert SharedPlan.repair(@white_sent, @off, %{3 => 1}) == [[brightness: 10]]
+    end
+  end
+
   describe "targets/4" do
     test "a broadcast only for the bulbs both the inventory and Lights know" do
       parts = [{@off, [@a, @b, @c], [@a, @c]}]

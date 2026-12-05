@@ -176,6 +176,41 @@ defmodule UniversalProxy.TuyaMesh.SharedPlan do
         pick(rest, Map.merge(covered, Map.from_keys(MapSet.to_list(r), true)), [group | picked])
   end
 
+  @doc """
+  The frames a bulb not owed a shared frame's `sent` entries (it got
+  them anyway, see `majority/1`) needs first, to put back each value
+  control they set that its own frames (`own`) don't: white temperature
+  (DP4), brightness (DP3) and colour (DP11), from `dps`, the state its
+  restore was built from. A control `dps` holds no valid value for has
+  nothing to put back (it keeps what the shared frame set). Mode and
+  on/off are not repaired: every restore frame list sets the mode, and
+  sets on/off whenever the state knows it. Sent before its own frames,
+  so those (an off frame last) leave it in its own state.
+  """
+  @spec repair([Commands.entry()], [Commands.batch()], map() | nil) :: [Commands.batch()]
+  def repair(sent, own, dps) when is_map(dps) do
+    own_keys = own |> List.flatten() |> Keyword.keys()
+    sent_keys = Keyword.keys(sent)
+
+    entries =
+      for key <- [:temp, :brightness, :colour],
+          key in sent_keys and key not in own_keys,
+          {:ok, value} <- [saved(key, dps)],
+          do: {key, value}
+
+    Commands.split(entries)
+  end
+
+  def repair(_sent, _own, _dps), do: []
+
+  defp saved(:temp, %{4 => t}) when is_integer(t) and t in 0..1000, do: {:ok, t}
+  defp saved(:brightness, %{3 => b}) when is_integer(b), do: {:ok, b |> max(10) |> min(1000)}
+
+  defp saved(:colour, %{11 => <<h::16, s, v>>}) when h in 0..359 and s in 0..100,
+    do: {:ok, {h, s, min(v, 100)}}
+
+  defp saved(_key, _dps), do: :none
+
   @doc "Whether a group's reach (`members`) is exactly `macs`."
   @spec reaches?([mac()], [mac()]) :: boolean()
   def reaches?(macs, members), do: keys(macs) == keys(members)

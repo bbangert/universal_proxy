@@ -258,9 +258,12 @@ defmodule UniversalProxy.TuyaMesh.Commander do
           it too: every one of them was just showing the stream, so a
           bulb showing the majority's state for a few seconds is no
           worse than the stream's colour staying, and it sends its own
-          frames right after (those to be left off first). Only here
-          may a shared frame briefly light a bulb to stay dark or show
-          a wrong colour.
+          frames right after (those to be left off first), led by a
+          frame putting back each value (white temperature, brightness,
+          colour) the broadcast set and its own frames don't, from the
+          state it is owed (`SharedPlan.repair/3`; a value that state
+          doesn't hold has nothing to put back). Only here may a shared
+          frame briefly light a bulb to stay dark or show a wrong colour.
         * Else bulbs are classed: every bulb to be left off, whatever
           its mode, is one class under the off frame most of them owe
           (dark is dark); bulbs to be lit only with those owed identical
@@ -2140,6 +2143,8 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   # The waiters owed other frames than the shared ones send theirs now,
   # right after it (no check can confirm them): those to be left off
   # first, as a bulb lit that should be dark is the worst state to show.
+  # Each first puts back the value controls the shared frames set and its
+  # own frames don't (`SharedPlan.repair/3`, from the state it is owed).
   defp release_own(state, job) do
     now = now()
 
@@ -2156,8 +2161,10 @@ defmodule UniversalProxy.TuyaMesh.Commander do
       Enum.reduce(own, state.jobs, fn {mac, _id}, jobs ->
         Map.update!(jobs, {:bulb, mac}, fn waiter ->
           rank = if SharedPlan.off?(waiter.pending), do: 1, else: 2
+          repair = SharedPlan.repair(List.flatten(job.sent), waiter.pending, waiter.base)
+          pending = repair ++ waiter.pending
 
-          %{waiter | wait: nil, ready_at: now, deadline: now + state.stale_ms}
+          %{waiter | pending: pending, wait: nil, ready_at: now, deadline: now + state.stale_ms}
           |> Map.put(:lead, {job.before, rank})
         end)
       end)

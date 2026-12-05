@@ -3371,6 +3371,31 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
       assert LedOverride.idle?(state.led)
     end
 
+    test "a majority broadcast's values on the others are put back from their own states" do
+      hsv = <<120::16, 100, 80>>
+      colour = %{1 => true, 2 => 1, 11 => hsv, 3 => 700, 4 => 900}
+      dark = %{1 => false, 2 => 0, 3 => 800, 4 => 100}
+      {pid, _agent} = start(script: %{hears: @all, bulbs: known(@all)})
+      states = Map.merge(Map.new(@all, &{&1, @state_a}), %{@d => colour, @e => dark})
+      [colour_frame] = Commands.restore_batches(colour)
+      Commander.restore(states, {self(), :restored}, pid)
+
+      assert_receive {:restored, :ok}, 2_000
+      state = idle(pid)
+
+      # Values first, each bulb's own frames (E's off frame) last.
+      assert frames() ==
+               for(b <- @a_frames, do: {:broadcast_set, :all, b}) ++
+                 [
+                   {:set, @e, [temp: 100, brightness: 800]},
+                   {:set, @e, @off_frame},
+                   {:set, @d, [temp: 900, brightness: 700]},
+                   {:set, @d, colour_frame}
+                 ]
+
+      assert LedOverride.idle?(state.led)
+    end
+
     test "every bulb but under two owing the same frames: no broadcast" do
       states = %{@a => @state_a, @b => @state_b, @c => @state_c, @d => nil, @e => %{1 => true}}
       {pid, _agent} = start(script: %{hears: @all, bulbs: known(@all)})
