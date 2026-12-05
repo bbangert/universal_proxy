@@ -3376,6 +3376,7 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
       assert [{@e, e_at}, {@d, _d_at}] = set_times()
       assert e_at - last < 400
       assert LedOverride.idle?(state.led)
+      assert state.repairs == %{}
     end
 
     test "a majority broadcast's values on the others are put back from their own states" do
@@ -3401,6 +3402,7 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
                  ]
 
       assert LedOverride.idle?(state.led)
+      assert state.repairs == %{}
     end
 
     test "an HA off before a bulb's repair goes: the repair still goes, then the off" do
@@ -3447,20 +3449,25 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
       assert off_frame[:on] == false
     end
 
-    test "a repair owed past a cancelled restore goes with the bulb's next command" do
+    # A mixed restore (E to be off, its own values 800/100) cancelled once
+    # the broadcast went, before E's own frames: E is owed its values.
+    # `seeded?`: E's kept state shows the broadcast's, as its report would.
+    defp cancelled_mixed(seeded?, opts \\ []) do
       [_first, last] = @a_frames
-      off = %Req{has_state: true, state: false}
 
       cancel = fn {_kind, _who, batch, _opts}, s ->
         if batch == last, do: Commander.cancel_restore({s.test, :r}, s.pid)
         s
       end
 
-      # E's kept state shows the broadcast's values, as its report would.
+      seed = if seeded?, do: %{@e => %{1 => true, 2 => 0, 3 => 500, 4 => 200}}, else: %{}
+
       {pid, agent} =
         start(
-          script: %{hears: @all, bulbs: known(@all), on_frame: cancel},
-          saved_states: fn -> %{@e => %{1 => true, 2 => 0, 3 => 500, 4 => 200}} end
+          [
+            script: %{hears: @all, bulbs: known(@all), on_frame: cancel},
+            saved_states: fn -> seed end
+          ] ++ opts
         )
 
       Agent.update(agent, &Map.put(&1, :pid, pid))
@@ -3468,11 +3475,89 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
       Commander.restore(Map.put(Map.new(@all, &{&1, @state_a}), @e, dark), {self(), :r}, pid)
       idle(pid)
       assert for({:set, @e, b} <- frames(), do: b) == []
+      assert %{@e => {14, [temp: 100, brightness: 800]}} = :sys.get_state(pid).repairs
+      pid
+    end
+
+    test "a repair owed past a cancelled restore goes with the bulb's next command" do
+      off = %Req{has_state: true, state: false}
+      pid = cancelled_mixed(true)
 
       # A stream's snapshot sees its own values, not the broadcast's.
       assert {:ok, %{@e => %{3 => 800, 4 => 100}}} = Commander.led_snapshot([@e], pid)
 
       Commander.command(cmd({:bulb, @e}, off), pid)
+      state = idle(pid)
+      assert [[temp: 100, brightness: 800], off_frame] = for({:set, @e, b} <- frames(), do: b)
+      assert off_frame[:on] == false
+      assert state.repairs == %{}
+    end
+
+    test "nothing else known of a bulb owed values: its snapshot is them" do
+      pid = cancelled_mixed(false)
+      assert {:ok, %{@e => %{3 => 800, 4 => 100} = dps}} = Commander.led_snapshot([@e], pid)
+      assert map_size(dps) == 2
+    end
+
+    test "a stream taking a bulb owed values, then dying: its own values come back" do
+      pid = cancelled_mixed(true)
+      hub = hub_process()
+      hold_for(pid, hub, [@e], [@e])
+      kill_hub(pid, hub)
+
+      state = idle(pid)
+      sent = for({:set, @e, b} <- frames(), do: b)
+      assert List.flatten(sent) == [on: true, mode: :white, temp: 100, brightness: 800]
+      assert state.repairs == %{}
+    end
+
+    test "a group command to a bulb owed values: they go to it first, then the group frame" do
+      members = fn
+        2 -> {:ok, [@d, @e]}
+        _ -> :error
+      end
+
+      pid = cancelled_mixed(true, members: members)
+      Commander.command(cmd({:group, 2}, on()), pid)
+      state = idle(pid)
+
+      assert [{:set, @e, [temp: 100, brightness: 800]}, {:group_set, 2, group} | _] = frames()
+      assert group[:on] == true
+      assert state.repairs == %{}
+    end
+
+    test "a command for a stream's bulb and one owed values: the latter's base is its own" do
+      members = fn
+        2 -> {:ok, [@d, @e]}
+        _ -> :error
+      end
+
+      pid = cancelled_mixed(true, members: members, release: releasing(%{@d => @state_a}))
+      hub = hub_process()
+      hold_for(pid, hub, [@d], [@d])
+      Commander.command(cmd({:group, 2}, on()), pid)
+      state = idle(pid)
+
+      sent = for({:set, @e, b} <- frames(), do: b)
+      assert List.flatten(sent) == [on: true, mode: :white, temp: 100, brightness: 800]
+      assert state.repairs == %{}
+    end
+
+    test "a minority bulb whose own frames would set the broadcast's values, then an HA off" do
+      [_first, last] = @a_frames
+      off = %Req{has_state: true, state: false}
+
+      ha = fn {_kind, _who, batch, _opts}, s ->
+        if batch == last, do: Commander.command(cmd({:bulb, @e}, off), s.pid)
+        s
+      end
+
+      {pid, agent} = start(script: %{hears: @all, bulbs: known(@all), on_frame: ha})
+      Agent.update(agent, &Map.put(&1, :pid, pid))
+      warm = %{1 => true, 2 => 0, 3 => 800, 4 => 100}
+      Commander.restore(Map.put(Map.new(@all, &{&1, @state_a}), @e, warm), {self(), :r}, pid)
+
+      assert_receive {:r, _answer}, 2_000
       state = idle(pid)
       assert [[temp: 100, brightness: 800], off_frame] = for({:set, @e, b} <- frames(), do: b)
       assert off_frame[:on] == false

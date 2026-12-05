@@ -178,6 +178,31 @@ defmodule UniversalProxy.LedStream.Backend.TuyaMeshTest do
     assert_receive {^tag, {:error, :unavailable}}, 1_000
   end
 
+  test "a kept state without a power takes the power Lights heard" do
+    status = %{
+      @status
+      | bulbs: [
+          %{mac: @a, label: "path light 1", dps: %{1 => true, 2 => 3, 3 => 10}},
+          %{mac: @b, label: "post spot 1", dps: %{1 => false, 2 => 0, 3 => 10}}
+        ]
+    }
+
+    config =
+      fakes(fn :status -> status end, fn {:led_snapshot, macs} ->
+        Map.new(macs, &{&1, %{3 => 800, 4 => 100}})
+      end)
+
+    tag = make_ref()
+    assert :ok = TuyaMesh.snapshot([{:group, 1}], {self(), tag}, config)
+    assert_receive {^tag, {:ok, snapshot}}, 1_000
+
+    # The kept values win; never a music mode.
+    assert snapshot.bulbs == %{
+             @a => %{1 => true, 3 => 800, 4 => 100},
+             @b => %{1 => false, 2 => 0, 3 => 800, 4 => 100}
+           }
+  end
+
   # A bulb removed from a group whose leave isn't confirmed may still
   # take its frames: it is snapshotted with the group (Lights' holders).
   test "a group dest's snapshot takes every bulb that may hold the group" do
