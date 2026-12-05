@@ -98,9 +98,13 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
 
     * `:pass`: admit the command as an ordinary one.
     * `{:release, id, macs}`: ask the owner to let `macs` go.
-    * `{:send, mac, attempt, seq, dps, batches}`: start (or replace)
-      the bulb's job with `batches` (each at most 16 bytes), leaving it
-      showing `dps`.
+    * `{:send, mac, attempt, seq, dps, batches, kind}`: start (or
+      replace) the bulb's job with `batches` (each at most 16 bytes),
+      leaving it showing `dps`. `kind` says what it carries: `:restore`
+      (an owner's restore), `:own` (the pre-stream base restored here),
+      `:let_go` (an HA command that set nothing, such as the effect
+      "None": the bulb goes back to its base) or `:command` (what an HA
+      command set).
     * `{:cancel, mac, attempt}`: drop that attempt's job. Every attempt
       forgotten other than by its own outcome is cancelled, or replaced
       by the bulb's next `:send`.
@@ -131,9 +135,12 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
   @type effect ::
           :pass
           | {:release, seq(), [mac()]}
-          | {:send, mac(), seq(), seq(), dps(), [Commands.batch()]}
+          | {:send, mac(), seq(), seq(), dps(), [Commands.batch()], send_kind()}
           | {:cancel, mac(), seq()}
           | {:answer, reply_to(), :ok | {:error, {:failed, [mac()]}}}
+
+  @typedoc "What a `:send` carries (see \"Effects\")."
+  @type send_kind :: :restore | :own | :let_go | :command
 
   @typedoc "The light a command was for, `{target, device_id}` (opaque here)."
   @type origin :: term()
@@ -810,8 +817,12 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
     rec = t.bulbs[mac]
     rec = %{rec | attempt: attempt, landed: false, retry_at: nil}
     %{seq: seq, dps: dps} = rec.desired
-    {put(t, mac, rec), [{:send, mac, attempt, seq, dps, frames(rec.desired)} | fx]}
+    send = {:send, mac, attempt, seq, dps, frames(rec.desired), send_kind(rec.desired)}
+    {put(t, mac, rec), [send | fx]}
   end
+
+  defp send_kind(%{kind: :command, requested: []}), do: :let_go
+  defp send_kind(%{kind: kind}), do: kind
 
   defp stale_restore?(t, mac) do
     case t.bulbs[mac] do

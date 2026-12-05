@@ -207,12 +207,27 @@ defmodule UniversalProxy.TuyaBeaconMesh.Control do
           {:ok, request()} | {:error, term()}
   def group_set(gg, sn, dps, beacon_key, opts \\ [])
 
-  def group_set(gg, sn, dps, beacon_key, opts) when gg in 0..254 do
+  def group_set(gg, sn, dps, beacon_key, opts) when gg in 0..254,
+    do: mesh_set(<<0xFF, gg>>, sn, dps, beacon_key, opts)
+
+  def group_set(gg, _sn, _dps, _beacon_key, _opts), do: {:error, {:bad_group, gg}}
+
+  @doc """
+  Broadcast DP set to `FF FF` (every bulb), keyed beaconKey/beaconKey like
+  a group frame and the broadcast ping. `dps` and `opts` as in `set/6`.
+  A bulb whose own beaconKey overrides the mesh key can't open it.
+  **Untested on hardware** as a DP set (acked or not); the broadcast
+  ping and unacked broadcast stream frames (`stream_set/6`) work.
+  """
+  @spec broadcast_set(0..0xFFFF, term(), key(), keyword()) ::
+          {:ok, request()} | {:error, term()}
+  def broadcast_set(sn, dps, beacon_key, opts \\ []),
+    do: mesh_set(<<0xFF, 0xFF>>, sn, dps, beacon_key, opts)
+
+  defp mesh_set(dst, sn, dps, beacon_key, opts) do
     with {:ok, ack?} <- ack_opt(opts),
          {:ok, dp_list} <- friendly_dps(dps),
          {:ok, tlv} <- Dp.encode(dp_list) do
-      dst = <<0xFF, gg>>
-
       request =
         if ack? do
           P2.dp_set_ack(@phone_addr, dst, sn, tlv, beacon_key, beacon_key)
@@ -223,8 +238,6 @@ defmodule UniversalProxy.TuyaBeaconMesh.Control do
       {:ok, bump_send(request)}
     end
   end
-
-  def group_set(gg, _sn, _dps, _beacon_key, _opts), do: {:error, {:bad_group, gg}}
 
   @doc """
   Streaming DP set (no ack) to `dst`: a node id, `<<0xFF, gg>>` for a

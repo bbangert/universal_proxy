@@ -15,7 +15,8 @@ defmodule UniversalProxy.LedStream.Backend.TuyaMesh do
       state (`Commander.led_snapshot/3`, which also marks the bulbs as
       taken by a stream: an HA command from then on makes their restore
       stale), else the DPs Lights last heard from it (in the same
-      status), never a music mode
+      status; they also fill in the power of a kept state without
+      one), never a music mode
       (`Commands.snapshot_dps/1`). All in a task under
       `UniversalProxy.TaskSupervisor`, which answers even when it
       raises, throws or exits. A dest that reaches no known bulb is left
@@ -239,12 +240,19 @@ defmodule UniversalProxy.LedStream.Backend.TuyaMesh do
 
       bulbs =
         Map.new(macs, fn mac ->
-          {mac, Map.get(states, mac) || Commands.snapshot_dps(Map.get(heard, mac))}
+          {mac, kept_or_heard(Map.get(states, mac), Commands.snapshot_dps(Map.get(heard, mac)))}
         end)
 
       {:ok, %{bulbs: bulbs, dests: by_dest}}
     end
   end
+
+  # The Commander's kept state wins; what Lights heard fills in a power
+  # it doesn't know (a kept state of values only, such as those it owes
+  # back after a broadcast).
+  defp kept_or_heard(nil, heard), do: heard
+  defp kept_or_heard(%{1 => _on} = kept, _heard), do: kept
+  defp kept_or_heard(kept, heard), do: Map.merge(heard || %{}, kept)
 
   # A bulb taken out of a group may hold it until its leave is confirmed,
   # so it still takes the group's frames: every group dest reaches the

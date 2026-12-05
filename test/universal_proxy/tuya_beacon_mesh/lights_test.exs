@@ -114,6 +114,16 @@ defmodule UniversalProxy.TuyaBeaconMesh.LightsTest do
       assert {:error, :unknown_bulb} = Lights.reset("nobody")
     end
 
+    test "broadcast_set reaches every bulb at FF FF, keyed with the mesh key" do
+      assert sent_sn(fn -> Lights.broadcast_set([on: false], ack: true) end) == 100
+      [frame] = Enum.map(advertises(), &hd(Carrier.frames(&1)))
+      assert <<_, 0x80, 0x01, 0xFF, 0xFF, _::binary>> = frame
+      assert masked_with?(frame, @beacon_key, @beacon_key)
+
+      assert {:error, :bad_dps} = Lights.broadcast_set(:off)
+      assert {:error, :no_dps} = Lights.broadcast_set([])
+    end
+
     test "unicast frames are masked with the bulb's own beaconKey, group frames with the mesh key" do
       inv = fixture(%{}) |> put_in(["bulbs", Access.at(1), "beaconKey"], @other_key)
       assert :ok = Lights.reload(inv)
@@ -307,6 +317,32 @@ defmodule UniversalProxy.TuyaBeaconMesh.LightsTest do
       finish_tx()
 
       assert Enum.map(advertises(), &frame_sn/1) == [100, 102, 103]
+    end
+
+    @tag :capture_log
+    test "queued broadcast sets coalesce by DP ids, never with another DP set or a group frame" do
+      stop_supervised!({Radio, 1})
+      start_supervised!(radio_spec(max_queue: 1))
+      wait_until(&radio_ready?/0)
+
+      # On air, so the next frames queue behind it.
+      assert :ok = Lights.set("path light 2", temp: 10)
+      wait_until(fn -> length(advertises()) == 1 end)
+
+      # The same DP ids: one queued frame, the latest values.
+      assert :ok = Lights.broadcast_set([{3, :value, 100}])
+      assert :ok = Lights.broadcast_set([{3, :value, 200}])
+      assert [%{key: {:broadcast_set, [3]}}] = queued_jobs()
+
+      # Other DP ids, or a group frame for the same ones: the queue is full.
+      assert {:error, :queue_full} = Lights.broadcast_set([{1, :bool, true}])
+      assert {:error, :queue_full} = Lights.group_set(1, [{3, :value, 300}])
+
+      finish_tx()
+      last = List.last(advertises())
+      assert <<_, 0x80, 0x01, 0xFF, 0xFF, _::binary>> = hd(Carrier.frames(last))
+      assert broadcast_dps(last) == [{3, :value, 200}]
+      assert length(advertises()) == 2
     end
 
     @tag :capture_log
@@ -2170,6 +2206,13 @@ defmodule UniversalProxy.TuyaBeaconMesh.LightsTest do
     [<<_hdr, _head::binary-7, _payload_crc, masked::binary-16, _crc>>] = Carrier.frames(ad)
     cipher = :crypto.exor(masked, Crypto.key_bytes(@beacon_key))
     cipher |> Crypto.xxtea_decrypt(Crypto.key_bytes("abcdefghijklmnop")) |> Dp.decode()
+  end
+
+  # The DPs of a broadcast frame (the mesh key both masks and encrypts).
+  defp broadcast_dps(ad) do
+    [<<_hdr, _head::binary-7, _payload_crc, masked::binary-16, _crc>>] = Carrier.frames(ad)
+    key = Crypto.key_bytes(@beacon_key)
+    masked |> :crypto.exor(key) |> Crypto.xxtea_decrypt(key) |> Dp.decode()
   end
 
   defp frame_sn(ad) do

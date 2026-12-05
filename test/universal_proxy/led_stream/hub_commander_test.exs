@@ -23,12 +23,23 @@ defmodule UniversalProxy.LedStream.HubCommanderTest do
 
   # The Commander's Lights: every bulb frame goes to the test, refused
   # for capacity while the Agent says so (the refused ones are kept
-  # there), rejected outright for a bulb in its `fail` list.
+  # there), rejected outright for a bulb in its `fail` list. `all/1`
+  # lists the `known` bulbs (unreadable while that is nil), and the
+  # `hears` bulbs report what a shared frame set.
   defmodule FakeLights do
     def set(mac, batch, opts), do: frame(opts, mac, {:set, mac, batch})
     def group_set(gid, batch, opts), do: frame(opts, nil, {:group_set, gid, batch})
-    def all(_opts), do: {:error, :not_here}
+    def broadcast_set(batch, opts), do: frame(opts, nil, {:broadcast_set, batch})
+
+    def all(opts) do
+      case Agent.get(Keyword.fetch!(opts, :server), & &1.known) do
+        nil -> {:error, :not_here}
+        known -> {:ok, for({mac, bulb} <- known, do: Map.put(bulb, :mac, mac))}
+      end
+    end
+
     def status(_mac, _opts), do: {:ok, %{dps: %{}}}
+    def groups(_opts), do: {:error, :not_here}
 
     defp frame(opts, mac, frame) do
       server = Keyword.fetch!(opts, :server)
@@ -44,9 +55,32 @@ defmodule UniversalProxy.LedStream.HubCommanderTest do
 
         true ->
           send(test, {:lights, frame})
+          if mac == nil, do: Agent.update(server, &heard(&1, elem(frame, tuple_size(frame) - 1)))
           :ok
       end
     end
+
+    defp heard(%{known: known} = s, batch) when is_map(known) do
+      s = %{s | clock: s.clock + 1}
+      sent = Commands.expected(batch)
+
+      known =
+        Enum.reduce(s.hears, known, fn mac, known ->
+          Map.update!(known, mac, fn bulb ->
+            stamps = Map.new(sent, fn {dp, _v} -> {dp, s.clock} end)
+
+            %{
+              bulb
+              | dps: Map.merge(bulb.dps, sent),
+                dp_reported_at: Map.merge(bulb.dp_reported_at, stamps)
+            }
+          end)
+        end)
+
+      %{s | known: known}
+    end
+
+    defp heard(s, _batch), do: s
   end
 
   # The Resolver (`:status`) and Lights' stream server (`{:stream, …}`):
@@ -84,8 +118,12 @@ defmodule UniversalProxy.LedStream.HubCommanderTest do
     end
   end
 
-  setup %{tmp_dir: tmp_dir} do
+  # `@tag saved: states` replaces the bulbs' kept pre-stream states;
+  # `@tag known: macs` has Lights list them, `@tag hears: macs` has them
+  # report shared frames.
+  setup %{tmp_dir: tmp_dir} = ctx do
     test = self()
+    saved = Map.get(ctx, :saved, @saved)
     pubsub = :"led_hc_pubsub_#{System.unique_integer([:positive])}"
     start_supervised!({Phoenix.PubSub, name: pubsub})
     tasks = start_supervised!({Task.Supervisor, []})
@@ -95,7 +133,22 @@ defmodule UniversalProxy.LedStream.HubCommanderTest do
 
     lights =
       start_supervised!(
-        {Agent, fn -> %{test: test, refuse?: false, refused: [], fail: []} end},
+        {Agent,
+         fn ->
+           known = Map.get(ctx, :known)
+           known = known && Map.new(known, &{&1, %{dps: %{}, dp_reported_at: %{}}})
+           hears = Map.get(ctx, :hears, [])
+
+           %{
+             test: test,
+             refuse?: false,
+             refused: [],
+             fail: [],
+             known: known,
+             hears: hears,
+             clock: 0
+           }
+         end},
         id: :lights
       )
 
@@ -129,7 +182,7 @@ defmodule UniversalProxy.LedStream.HubCommanderTest do
         end,
         device_ids: fn -> @ids end,
         inventory: fn -> Agent.get(inventory, & &1) end,
-        saved_states: fn -> @saved end,
+        saved_states: fn -> saved end,
         save_state: fn _mac, _dps -> :ok end,
         states_table: false,
         push: fn _response -> :ok end,
@@ -250,7 +303,7 @@ defmodule UniversalProxy.LedStream.HubCommanderTest do
   defp settled(ctx) do
     wait_until(fn ->
       state = :sys.get_state(ctx.commander)
-      state.jobs == %{} and LedOverride.idle?(state.led)
+      state.jobs == %{} and state.shared == %{} and LedOverride.idle?(state.led)
     end)
   end
 
@@ -352,6 +405,95 @@ defmodule UniversalProxy.LedStream.HubCommanderTest do
     # B and C, never commanded, get their (unchanged) state again.
     assert shown(sent, @b) == restored(@state_b)
     assert shown(sent, @c) == restored(@state_c)
+  end
+
+  # Every frame so far, in order.
+  defp frames(acc \\ []) do
+    receive do
+      {:lights, frame} -> frames([frame | acc])
+    after
+      0 -> Enum.reverse(acc)
+    end
+  end
+
+  @all_off %{@a => @state_c, @b => @state_c, @c => @state_c}
+  @off_frame [mode: :white, on: false]
+
+  @tag saved: @all_off, known: [@a, @b, @c], hears: [@a, @b, @c]
+  test "a stream of bulbs in one state ends: one broadcast, confirmed, nothing per bulb", ctx do
+    hub = start_hub(ctx)
+    streaming(ctx, hub)
+    frames()
+
+    Hub.terminated(hub)
+    wait_until(fn -> Store.snapshot(ctx.store) == {:ok, nil} end)
+    settled(ctx)
+
+    assert frames() == [{:broadcast_set, @off_frame}]
+  end
+
+  @tag saved: Map.put(@all_off, @c, %{1 => false, 2 => 1, 11 => <<120::16, 100, 80>>}),
+       known: [@a, @b, @c],
+       hears: [@a, @b, @c]
+  test "a stream of bulbs all off, one in another mode, ends: one broadcast, then that bulb",
+       ctx do
+    hub = start_hub(ctx)
+    streaming(ctx, hub)
+    frames()
+
+    Hub.terminated(hub)
+    wait_until(fn -> Store.snapshot(ctx.store) == {:ok, nil} end)
+    settled(ctx)
+
+    assert frames() == [{:broadcast_set, @off_frame}, {:set, @c, [mode: :colour, on: false]}]
+  end
+
+  @tag saved: %{@a => @state_a, @b => @state_a, @c => @state_b},
+       known: [@a, @b, @c],
+       hears: [@a, @b, @c]
+  test "a stream of bulbs nearly in one state ends: the majority's broadcast, then the other's own",
+       ctx do
+    hub = start_hub(ctx)
+    streaming(ctx, hub)
+    frames()
+
+    Hub.terminated(hub)
+    wait_until(fn -> Store.snapshot(ctx.store) == {:ok, nil} end)
+    settled(ctx)
+
+    majority = for b <- Commands.restore_batches(@state_a), do: {:broadcast_set, b}
+    [colour] = Commands.restore_batches(@state_b)
+    assert frames() == majority ++ [{:set, @c, colour}]
+  end
+
+  @tag saved: @all_off, known: [@a, @b, @c]
+  test "a stream of bulbs in one state ends: one broadcast first, then each bulb (unconfirmed)",
+       ctx do
+    hub = start_hub(ctx)
+    streaming(ctx, hub)
+    frames()
+
+    Hub.terminated(hub)
+    wait_until(fn -> Store.snapshot(ctx.store) == {:ok, nil} end)
+    settled(ctx)
+
+    # Lights reports nothing here, so no bulb confirms the shared frame.
+    assert [{:broadcast_set, @off_frame} | rest] = frames()
+    assert Enum.sort(rest) == Enum.sort(for mac <- [@a, @b, @c], do: {:set, mac, @off_frame})
+  end
+
+  @tag saved: @all_off, known: [@a, @b, @c]
+  test "a Hub killed mid-stream over bulbs in one state: one broadcast first", ctx do
+    hub = start_hub(ctx)
+    streaming(ctx, hub)
+    frames()
+
+    Process.exit(hub, :kill)
+    wait_until(fn -> :sys.get_state(ctx.commander).led_owner == nil end)
+    settled(ctx)
+
+    assert [{:broadcast_set, @off_frame} | rest] = frames()
+    assert Enum.sort(rest) == Enum.sort(for mac <- [@a, @b, @c], do: {:set, mac, @off_frame})
   end
 
   test "a restore an HA command supersedes is answered :ok and never sent", ctx do

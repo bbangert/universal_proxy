@@ -29,12 +29,15 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
   defp off, do: %Req{has_state: true, state: false}
   defp cb(v), do: %Req{has_color_brightness: true, color_brightness: v}
 
-  defp sends(fx), do: for({:send, mac, a, seq, dps, _batches} <- fx, do: {mac, a, seq, dps})
+  defp sends(fx),
+    do: for({:send, mac, a, seq, dps, _batches, _kind} <- fx, do: {mac, a, seq, dps})
+
+  defp kinds(fx), do: for({:send, mac, _a, _seq, _dps, _batches, kind} <- fx, do: {mac, kind})
 
   defp frames_to(fx, mac),
     do:
       Enum.find_value(fx, fn
-        {:send, ^mac, _, _, _, b} -> b
+        {:send, ^mac, _, _, _, b, _kind} -> b
         _ -> nil
       end)
 
@@ -53,6 +56,26 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
     do: ev(t, {:job, mac, attempt, :failed}, now)
 
   describe "basics" do
+    test "every send says what it carries: a restore, the base, a let-go or a command" do
+      {t, _} = overlay(new(), [@a, @b, @c], [@a, @b, @c], %{@a => @white, @b => @white})
+      {_t, fx} = ev(t, {:restore, :r, %{@a => @white}})
+      assert kinds(fx) == [{@a, :restore}]
+
+      # The owner dies: its bulbs get their base here.
+      {_t, fx} = ev(t, {:owner_down, :hub})
+      assert Enum.sort(kinds(fx)) == [{@a, :own}, {@b, :own}, {@c, :own}]
+
+      # A command that sets nothing (the effect "None") lets the bulb go;
+      # one that sets something is a command.
+      {t2, [{:release, id, [@a]}]} = cmd(t, [@a], %Req{})
+      {_t, fx} = ev(t2, {:released, id, %{@a => @white}})
+      assert kinds(fx) == [{@a, :let_go}]
+
+      {t3, [{:release, id, [@b]}]} = cmd(t, [@b], off())
+      {_t, fx} = ev(t3, {:released, id, %{@b => @white}})
+      assert kinds(fx) == [{@b, :command}]
+    end
+
     test "not let go: held or being asked, until the owner answers; streaming until then" do
       {t, _} = overlay(new(), [@a], [@a], %{@a => @white})
       assert LedOverride.not_let_go?(t, @a)
@@ -415,7 +438,9 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
   #   I9 a status report made while the bulb shows music mode never
   #      reaches its view, however late a status repeats it (Lights
   #      keeps each DP's latest value and time) and whatever the view
-  #      knows (it may be dropped and built again).
+  #      knows (it may be dropped and built again);
+  #  I10 every send says what it carries (`:restore`, `:own`, `:let_go`
+  #      or `:command`), so only restores are ever shared.
   #
   # The bulbs' physical DPs (`phys`) are what the frames that landed set;
   # what this module is told of them (`view`) may know less. Lifecycle
@@ -580,8 +605,9 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
   defp command(w, target, macs, op) do
     seq = w.t.seq + 1
     views = Map.take(w.view, macs)
-    {w, fx} = feed(w, {:command, origin(w, target), macs, request(op), @settings, views})
+    # Recorded first: a send the command itself starts carries its seq.
     w = %{w | cmds: Enum.reduce(macs, w.cmds, &Map.update!(&2, &1, fn l -> l ++ [{seq, op}] end))}
+    {w, fx} = feed(w, {:command, origin(w, target), macs, request(op), @settings, views})
 
     # Nobody's: an ordinary command, applied straight away.
     if :pass in fx do
@@ -821,6 +847,22 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
     }
   end
 
+  # I10: a send says what it carries: an HA command's (its latest folded
+  # command's seq) is `:command`, or `:let_go` only when what was folded
+  # set nothing (a colour brightness in white mode); an owner's restore
+  # is `:restore`; anything else is the base restored here, `:own`.
+  defp assert_kind(w, mac, seq, kind) do
+    expected =
+      case {List.keyfind(w.cmds[mac], seq, 0), w.restore_of} do
+        {{^seq, {:cb, _n}}, _restores} -> [:command, :let_go]
+        {{^seq, _op}, _restores} -> [:command]
+        {nil, %{^seq => _takes}} -> [:restore]
+        {nil, _restores} -> [:own]
+      end
+
+    assert kind in expected, "I10: #{mac}'s send #{seq} is #{kind}, not #{inspect(expected)}"
+  end
+
   # I6: a job sent for a command carries what that command set (the
   # latest command folded into it has its seq).
   defp assert_carries(w, mac, seq, sent) do
@@ -851,9 +893,11 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
   defp expected([]), do: %{}
   defp expected(entries), do: Commands.expected(entries)
 
-  defp effect(w, {:send, mac, attempt, seq, dps, batches}) do
+  defp effect(w, {:send, mac, attempt, seq, dps, batches, kind}) do
     # I5
     for batch <- batches, do: assert(encoded_size(batch) <= 16)
+
+    assert_kind(w, mac, seq, kind)
 
     # I3
     case w.sent[mac] do

@@ -176,6 +176,47 @@ defmodule UniversalProxy.TuyaBeaconMesh.ControlTest do
     assert {:error, {:bad_group, "1"}} = Control.group_set("1", @sn, [on: true], @beacon_key)
   end
 
+  test "broadcast_set addresses FF FF and keys with beaconKey/beaconKey" do
+    assert {:ok, {frame, send_ms, _w, :dp_report}} =
+             Control.broadcast_set(@sn, [mode: :white, on: false], @beacon_key, ack: true)
+
+    assert send_ms >= 3_000
+    <<_, src::binary-2, dst::binary-2, _::binary>> = frame
+    assert src == <<0x80, 0x01>>
+    assert dst == <<0xFF, 0xFF>>
+    {:ok, tlv} = Dp.encode([{2, :enum, 0}, {1, :bool, false}])
+    assert open_frame(frame, @beacon_key, @beacon_key) == {0x06, pad(tlv)}
+
+    assert {:error, {:bad_option, :ack}} =
+             Control.broadcast_set(@sn, [on: true], @beacon_key, ack: 1)
+
+    assert {:error, :bad_dps} = Control.broadcast_set(@sn, :on, @beacon_key)
+  end
+
+  test "broadcast_set is group_set's frame to FF FF: same keying, wait and ack choice" do
+    dps = [mode: :white, on: false]
+
+    for {opts, sub_cmd, tag} <- [
+          {[], 0x05, :none},
+          {[ack: false], 0x05, :none},
+          {[ack: true], 0x06, :dp_report}
+        ] do
+      assert {:ok, {all, send_ms, window, ^tag}} =
+               Control.broadcast_set(@sn, dps, @beacon_key, opts)
+
+      assert {:ok, {group, ^send_ms, ^window, ^tag}} =
+               Control.group_set(1, @sn, dps, @beacon_key, opts)
+
+      <<hdr, src::binary-2, <<0xFF, 0xFF>>, sn::binary-2, _::binary>> = all
+      assert <<^hdr, ^src::binary-2, 0xFF, 0x01, ^sn::binary-2, _::binary>> = group
+      assert byte_size(all) == byte_size(group)
+
+      opened = open_frame(all, @beacon_key, @beacon_key)
+      assert {^sub_cmd, _payload} = opened
+      assert opened == open_frame(group, @beacon_key, @beacon_key)
+    end
+  end
+
   test "group membership requests are unicast A1/A2 frames, answered with a group list" do
     {add, send_ms, 5000, :group_list} = Control.group_add(@node, @sn, 7, @local_key, @beacon_key)
     assert send_ms == 5000
