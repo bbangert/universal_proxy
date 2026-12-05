@@ -448,6 +448,24 @@ defmodule UniversalProxy.LedStream.HubCommanderTest do
     assert frames() == [{:broadcast_set, @off_frame}, {:set, @c, [mode: :colour, on: false]}]
   end
 
+  @tag saved: %{@a => @state_a, @b => @state_a, @c => @state_b},
+       known: [@a, @b, @c],
+       hears: [@a, @b, @c]
+  test "a stream of bulbs nearly in one state ends: the majority's broadcast, then the other's own",
+       ctx do
+    hub = start_hub(ctx)
+    streaming(ctx, hub)
+    frames()
+
+    Hub.terminated(hub)
+    wait_until(fn -> Store.snapshot(ctx.store) == {:ok, nil} end)
+    settled(ctx)
+
+    majority = for b <- Commands.restore_batches(@state_a), do: {:broadcast_set, b}
+    [colour] = Commands.restore_batches(@state_b)
+    assert frames() == majority ++ [{:set, @c, colour}]
+  end
+
   @tag saved: @all_off, known: [@a, @b, @c]
   test "a stream of bulbs in one state ends: one broadcast first, then each bulb (unconfirmed)",
        ctx do

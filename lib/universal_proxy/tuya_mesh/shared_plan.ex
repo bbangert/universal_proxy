@@ -18,6 +18,9 @@ defmodule UniversalProxy.TuyaMesh.SharedPlan do
       `exact` are the bulbs owed exactly `frames`: only they may count
       a shared frame as their own; the others still send theirs after
       it, so each ends in its own mode.
+    * `majority/1`: every bulb as one class under the frames most of
+      them owe, for a broadcast to all of them (its own doc says why
+      the others may share it).
     * `targets/4`: a broadcast for a class that is every bulb the
       Store's inventory and Lights both know (neither unknown), else the
       groups whose reach (members and possible holders: a group with
@@ -62,14 +65,7 @@ defmodule UniversalProxy.TuyaMesh.SharedPlan do
   @doc "The classes of bulbs (`{mac, batches}`) one frame may cover."
   @spec partition([{mac(), [Commands.batch()]}]) :: [class()]
   def partition(sends) do
-    # A bulb listed twice is planned with neither entry: it is not owed
-    # one known set of frames.
-    twice = sends |> Enum.frequencies_by(&key(elem(&1, 0))) |> Map.filter(&(elem(&1, 1) > 1))
-
-    {off, lit} =
-      sends
-      |> Enum.reject(fn {mac, batches} -> batches == [] or Map.has_key?(twice, key(mac)) end)
-      |> Enum.split_with(&off?(elem(&1, 1)))
+    {off, lit} = sends |> plannable() |> Enum.split_with(&off?(elem(&1, 1)))
 
     lit_classes =
       for {batches, [_, _ | _] = macs} <- Enum.group_by(lit, &elem(&1, 1), &elem(&1, 0)),
@@ -78,14 +74,42 @@ defmodule UniversalProxy.TuyaMesh.SharedPlan do
     Enum.sort(off_class(off) ++ lit_classes)
   end
 
-  defp off_class([_, _ | _] = off) do
-    {frames, _count} =
-      off |> Enum.frequencies_by(&elem(&1, 1)) |> Enum.min_by(fn {b, n} -> {-n, b} end)
+  defp off_class([_, _ | _] = off), do: [most_owed(off)]
+  defp off_class(_none_or_one), do: []
 
-    [{frames, Enum.map(off, &elem(&1, 0)), for({mac, ^frames} <- off, do: mac)}]
+  @doc """
+  Every bulb of `sends` as one class under the frames most of them owe
+  (ties: the least in term order), whatever the others owe; `nil` when
+  fewer than two owe exactly those frames. Only for a broadcast that
+  reaches every bulb being put back (see the `Commander`'s "Shared
+  frames": every one of them was showing the stream, so a minority
+  bulb showing the majority's state until its own frames land is no
+  worse, and it sends them right after).
+  """
+  @spec majority([{mac(), [Commands.batch()]}]) :: class() | nil
+  def majority(sends) do
+    case plannable(sends) do
+      [] -> nil
+      bulbs -> two_exact(most_owed(bulbs))
+    end
   end
 
-  defp off_class(_none_or_one), do: []
+  defp two_exact({_frames, _macs, [_, _ | _]} = class), do: class
+  defp two_exact(_fewer), do: nil
+
+  defp most_owed(bulbs) do
+    {frames, _count} =
+      bulbs |> Enum.frequencies_by(&elem(&1, 1)) |> Enum.min_by(fn {b, n} -> {-n, b} end)
+
+    {frames, Enum.map(bulbs, &elem(&1, 0)), for({mac, ^frames} <- bulbs, do: mac)}
+  end
+
+  # A bulb listed twice is planned with neither entry: it is not owed one
+  # known set of frames. Nor is a bulb owed no frames.
+  defp plannable(sends) do
+    twice = sends |> Enum.frequencies_by(&key(elem(&1, 0))) |> Map.filter(&(elem(&1, 1) > 1))
+    Enum.reject(sends, fn {mac, batches} -> batches == [] or Map.has_key?(twice, key(mac)) end)
+  end
 
   @doc """
   Whether `batches` (restore frames) leave a bulb off: they set it off

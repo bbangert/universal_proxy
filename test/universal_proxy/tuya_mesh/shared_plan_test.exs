@@ -90,6 +90,35 @@ defmodule UniversalProxy.TuyaMesh.SharedPlanTest do
     end
   end
 
+  describe "majority/1" do
+    test "every bulb under the frames most owe; exact are those owing them" do
+      f = "DC2353000004"
+      warm500 = [[on: true, mode: :white, temp: 500], [brightness: 1000]]
+      colour = [[on: true, mode: :colour, colour: {238, 100, 100}]]
+      sends = [{@a, @warm}, {@b, @warm}, {@c, warm500}, {@d, @warm}, {@e, colour}, {f, @warm}]
+
+      assert SharedPlan.majority(sends) == {@warm, [@a, @b, @c, @d, @e, f], [@a, @b, @d, f]}
+    end
+
+    test "ties: the least frames in term order, whatever the order given" do
+      sends = [{@a, @warm}, {@b, @off}, {@c, @warm}, {@d, @off}]
+      assert {@off, _macs, [@b, @d]} = SharedPlan.majority(sends)
+      assert {@off, _macs, [@d, @b]} = SharedPlan.majority(Enum.reverse(sends))
+    end
+
+    test "nothing when fewer than two owe exactly the same frames" do
+      assert SharedPlan.majority([]) == nil
+      assert SharedPlan.majority([{@a, @off}]) == nil
+      assert SharedPlan.majority([{@a, @off}, {@b, @warm}, {@c, [[mode: :white]]}]) == nil
+      assert SharedPlan.majority([{@a, @off}, {spelled(@a), @off}, {@b, @warm}]) == nil
+    end
+
+    test "a bulb owed nothing, or listed twice, is left out" do
+      sends = [{@a, @off}, {@b, @off}, {@c, []}, {@d, @warm}, {spelled(@d), @warm}]
+      assert SharedPlan.majority(sends) == {@off, [@a, @b], [@a, @b]}
+    end
+  end
+
   describe "targets/4" do
     test "a broadcast only for the bulbs both the inventory and Lights know" do
       parts = [{@off, [@a, @b, @c], [@a, @c]}]

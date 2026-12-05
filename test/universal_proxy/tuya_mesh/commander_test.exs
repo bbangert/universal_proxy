@@ -2753,6 +2753,7 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
   describe "LED stream shared frames" do
     @all [@a, @b, @c, @d, @e]
     @f "DC2353000004"
+    @g "DC2353000005"
     @off_frame [mode: :white, on: false]
     @a_frames [[on: true, mode: :white, temp: 200], [brightness: 500]]
 
@@ -2837,7 +2838,11 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
     test "bulbs in different states are partitioned: one group frame per state, in order" do
       groups = [gview(1, [@a, @b, @c]), gview(2, [@d, @e])]
       hears = fn batch -> if batch[:on] == false, do: [@a, @b, @c], else: [@d, @e] end
-      {pid, _agent} = start(script: %{groups: groups, hears: hears, bulbs: known(@all)})
+      # F, not restored, is in the inventory: no broadcast.
+      ids = Map.put(@ids, {:bulb, @f}, 15)
+
+      {pid, _agent} =
+        start(script: %{ids: ids, groups: groups, hears: hears, bulbs: known(@all ++ [@f])})
 
       states = Map.merge(all_off(), %{@d => @state_a, @e => @state_a})
       Commander.restore(states, {self(), :restored}, pid)
@@ -2852,7 +2857,8 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
     end
 
     test "three partitions; a bulb alone in its state gets its own frame, never a group's" do
-      ids = Map.merge(@ids, %{{:bulb, @f} => 15, {:group, 4} => 16})
+      # G, not restored, is in the inventory: no broadcast.
+      ids = Map.merge(@ids, %{{:bulb, @f} => 15, {:bulb, @g} => 17, {:group, 4} => 16})
       groups = [gview(1, [@a, @b]), gview(2, [@c, @d]), gview(4, [@e, @f]), gview(5, [@d])]
 
       hears = fn batch ->
@@ -3273,13 +3279,13 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
       assert LedOverride.idle?(state.led)
     end
 
-    test "the off frame most bulbs owe is the one shared; a bulb to light is never covered" do
+    test "not every bulb: the off frame most owe goes to a group; a bulb to light is never covered" do
       colour_off = %{1 => false, 2 => 1, 11 => <<120::16, 100, 80>>}
       [colour] = Commands.restore_batches(colour_off)
       groups = [gview(1, [@a, @b, @c, @d]), gview(2, [@a, @b, @c, @d, @e])]
-
-      {pid, _agent} =
-        start(script: %{groups: groups, hears: [@a, @b, @c, @d], bulbs: known(@all)})
+      ids = Map.put(@ids, {:bulb, @f}, 15)
+      script = %{ids: ids, groups: groups, hears: [@a, @b, @c, @d], bulbs: known(@all ++ [@f])}
+      {pid, _agent} = start(script: script)
 
       states = %{@a => colour_off, @b => colour_off, @c => colour_off, @d => @state_c}
       Commander.restore(Map.put(states, @e, @state_a), {self(), :restored}, pid)
@@ -3338,6 +3344,39 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
       assert Enum.sort(rest) == per_bulb([@d, @e], second)
       # D's first frame landed (its report showed it): HA hears so.
       assert %LightStateResponse{state: true} = last_push(pushes(), 12)
+    end
+
+    test "every bulb, nearly in one state: the majority's broadcast, then the others' own, off first" do
+      # As measured: most bulbs warm white, one colour; here one also off.
+      {pid, _agent} = start(window_ms: 400, script: %{hears: @all, bulbs: known(@all)})
+      states = Map.merge(Map.new(@all, &{&1, @state_a}), %{@d => @state_b, @e => @state_c})
+      [colour] = Commands.restore_batches(@state_b)
+      Commander.restore(states, {self(), :restored}, pid)
+
+      assert_receive {:restored, :ok}, 2_000
+      state = idle(pid)
+
+      # D's job is older than E's, yet E (to be dark) goes first.
+      assert frames() ==
+               for(b <- @a_frames, do: {:broadcast_set, :all, b}) ++
+                 [{:set, @e, @off_frame}, {:set, @d, colour}]
+
+      # The others go once the broadcast went, not after the check.
+      assert_received {:frame_at, :broadcast_set, _first}
+      assert_received {:frame_at, :broadcast_set, last}
+      assert [{@e, e_at}, {@d, _d_at}] = set_times()
+      assert e_at - last < 400
+      assert LedOverride.idle?(state.led)
+    end
+
+    test "every bulb but under two owing the same frames: no broadcast" do
+      states = %{@a => @state_a, @b => @state_b, @c => @state_c, @d => nil, @e => %{1 => true}}
+      {pid, _agent} = start(script: %{hears: @all, bulbs: known(@all)})
+      Commander.restore(states, {self(), :restored}, pid)
+
+      assert_receive {:restored, :ok}, 2_000
+      idle(pid)
+      refute Enum.any?(frames(), &match?({:broadcast_set, _, _}, &1))
     end
 
     test "None on a group with held and unheld members: shared only among the held" do

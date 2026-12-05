@@ -249,39 +249,45 @@ defmodule UniversalProxy.TuyaMesh.Commander do
       alone restore ten bulbs over about 30 s. The bulb jobs one event
       starts to put bulbs back (a restore, a Hub's answer or death, a
       report without them, a None: never an HA command's own frames,
-      which go per bulb as ever) are partitioned into classes
-      (`SharedPlan`): every bulb to be left off, whatever its mode, is
-      one class under the off frame most of them owe (dark is dark);
-      bulbs to be lit only with those owed identical frames. Two or more
-      bulbs of a class get one shared frame first, ahead of that event's
-      other bulb jobs (never ahead of older ones, HA commands included):
-      a broadcast when they are every bulb the Store's
-      inventory and Lights (`Lights.all/1`) both know, else one group
-      frame per group whose reach (its members and the bulbs Lights
-      says may still hold it, `Lights.groups/1`) lies wholly inside
-      them (disjoint, largest first). A shared frame never reaches a
-      bulb outside its class (it never lights a bulb to stay dark, nor
-      shows a wrong colour): each of its frames goes only
-      while every bulb it was planned for still waits behind it (no
-      newer command or restore replaced its job) and, read again just
-      before, its target still reaches exactly them; else no more of
-      it goes. Its bulb jobs wait behind it (no action, no staleness
-      bound of their own). The check comes `:window_ms` (6 s) after its
-      last frame was accepted, plus `:followup_gap_ms` (one frame's
-      airtime) for each frame the Radio then held ahead of it: a bulb
-      whose DP report since the moment before its first frame went
-      shows every DP of a frame (as for a group command) has that frame
-      as if its own job had sent it, and sends only the rest; a bulb
-      whose report times couldn't be read then confirms nothing, and an
-      off bulb owed another mode sends its own frames whatever it
-      reported, so it ends in its own mode. Every
-      frame not confirmed (a missed frame, a report lost to the others'
-      replies, a key the broadcast can't open, a frame never sent) goes
-      as the bulb's own, as before. So in the common case the Radio
-      holds one frame, not one per bulb. A shared frame dropped,
-      failed or out of time before anything went lets its bulb jobs go
-      on at once, with a fresh staleness bound; once a frame went, they
-      wait for the check. An accepted frame can't be recalled: a
+      which go per bulb as ever) get shared frames first (`SharedPlan`),
+      ahead of that event's other bulb jobs (never ahead of older ones,
+      HA commands included):
+        * When they are every bulb the Store's inventory and Lights
+          (`Lights.all/1`) both know, one broadcast of the frames most
+          of them owe, if two or more owe exactly those. The others get
+          it too: every one of them was just showing the stream, so a
+          bulb showing the majority's state for a few seconds is no
+          worse than the stream's colour staying, and it sends its own
+          frames right after (those to be left off first). Only here
+          may a shared frame briefly light a bulb to stay dark or show
+          a wrong colour.
+        * Else bulbs are classed: every bulb to be left off, whatever
+          its mode, is one class under the off frame most of them owe
+          (dark is dark); bulbs to be lit only with those owed identical
+          frames. Each class of two or more gets one group frame per
+          group whose reach (its members and the bulbs Lights says may
+          still hold it, `Lights.groups/1`) lies wholly inside it
+          (disjoint, largest first): a group frame never reaches a bulb
+          outside its class.
+      Each frame goes only while every bulb it was planned for still
+      waits behind it (no newer command or restore replaced its job)
+      and, read again just before, its target still reaches exactly
+      them; else no more of it goes. Its bulb jobs wait behind it (no
+      action, no staleness bound of their own). Once its frames went,
+      the bulbs owed other frames send theirs at once. The check comes
+      `:window_ms` (6 s) after its last frame was accepted, plus
+      `:followup_gap_ms` (one frame's airtime) for each frame the Radio
+      then held ahead of it: a bulb owed exactly its frames whose DP
+      report since the moment before its first frame went shows every
+      DP of a frame (as for a group command) has that frame as if its
+      own job had sent it, and sends only the rest; a bulb whose report
+      times couldn't be read then confirms nothing. Every frame not
+      confirmed (a missed frame, a report lost to the others' replies,
+      a key the broadcast can't open, a frame never sent) goes as the
+      bulb's own, as before. So in the common case the Radio holds one
+      frame, not one per bulb. A shared frame dropped, failed or out of
+      time before anything went lets its bulb jobs go on at once, with a
+      fresh staleness bound. An accepted frame can't be recalled: a
       stream taking a bulb back in the meantime (the Radio's queue,
       seconds) still sees it aired, as for a bulb's own frame. Each
       restore event logs how it was planned, and each check how many
@@ -1003,9 +1009,11 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   end
 
   # In order received, but a shared frame just ahead of the bulb jobs of
-  # the event that planned it (else they'd queue a frame each before it).
-  defp order(%{target: {:shared, _}, before: before}), do: {before, 0}
-  defp order(job), do: {job.id, 1}
+  # the event that planned it (else they'd queue a frame each before it),
+  # and the waiters it let go (`release_own/2`) right after it.
+  defp order(%{target: {:shared, _}, before: before}), do: {before, 0, 0}
+  defp order(%{lead: {before, rank}} = job), do: {before, rank, job.id}
+  defp order(job), do: {job.id, 3, 0}
 
   # Every job but the bulb jobs waiting behind a shared frame: those have
   # no action due and no deadline until it is done (`wake_waiters/1`).
@@ -1861,6 +1869,7 @@ defmodule UniversalProxy.TuyaMesh.Commander do
            device_id: non_neg_integer() | nil,
            waiters: %{String.t() => pos_integer()},
            before: pos_integer(),
+           released: non_neg_integer(),
            batches: [Commands.batch()],
            pending: [Commands.batch()],
            sent: [Commands.batch()],
@@ -1892,28 +1901,31 @@ defmodule UniversalProxy.TuyaMesh.Commander do
         before =
           started |> Enum.map(fn {mac, _b} -> state.jobs[{:bulb, mac}].id end) |> Enum.min()
 
-        targets =
-          case SharedPlan.partition(started) do
-            [] -> []
-            classes -> plan_shared(state, classes)
-          end
-
+        targets = plan_shared(state, started)
         log_plan(length(started), targets)
         Enum.reduce(targets, state, &start_shared(&2, &1, before))
     end
   end
 
-  # Lights and the Store are read only for what a class can use.
-  defp plan_shared(state, classes) do
+  # Every bulb being put back, and no other, gets one broadcast of what
+  # most of them owe; else the classes go to groups (or alone). Lights
+  # and the Store are read only for what the plan can use.
+  defp plan_shared(state, started) do
     inventory = read_inventory(state)
+    majority = SharedPlan.majority(started)
 
-    whole? =
-      Enum.any?(classes, fn {_frames, macs, _exact} -> SharedPlan.same?(macs, inventory) end)
+    known =
+      if majority && SharedPlan.same?(elem(majority, 1), inventory),
+        do: known_bulbs(state.lights.all(state.lights_opts))
 
-    known = if whole?, do: known_bulbs(state.lights.all(state.lights_opts))
-    broadcast? = &SharedPlan.broadcast?(elem(&1, 1), inventory, known)
-    reach = if Enum.all?(classes, broadcast?), do: [], else: group_reach(state)
-    SharedPlan.targets(classes, inventory, known, reach)
+    if majority && SharedPlan.broadcast?(elem(majority, 1), inventory, known) do
+      SharedPlan.targets([majority], inventory, known, [])
+    else
+      case SharedPlan.partition(started) do
+        [] -> []
+        classes -> SharedPlan.targets(classes, nil, nil, group_reach(state))
+      end
+    end
   end
 
   # One line per restore event, e.g. "restore of 10 bulbs: broadcast
@@ -1974,6 +1986,7 @@ defmodule UniversalProxy.TuyaMesh.Commander do
       device_id: Map.get(read_ids(state), dest),
       waiters: Map.new(macs, &{&1, state.jobs[{:bulb, &1}].id}),
       before: before,
+      released: 0,
       batches: batches,
       phase: :send,
       pending: batches,
@@ -2058,6 +2071,13 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   # airtime) air first. An unknown queue counts as empty: a check that
   # comes too early only leaves the bulbs unconfirmed.
   defp to_check(state, job) do
+    case release_own(state, job) do
+      {state, %{waiters: waiters} = job} when waiters == %{} -> done(state, job)
+      {state, job} -> check_later(state, job)
+    end
+  end
+
+  defp check_later(state, job) do
     queued =
       case radio_status(state) do
         {:ok, %{queued: n}} when is_integer(n) and n > 0 -> n
@@ -2108,8 +2128,38 @@ defmodule UniversalProxy.TuyaMesh.Commander do
     end
   end
 
+  # The waiters owed other frames than the shared ones send theirs now,
+  # right after it (no check can confirm them): those to be left off
+  # first, as a bulb lit that should be dark is the worst state to show.
+  defp release_own(state, job) do
+    now = now()
+
+    {own, rest} =
+      Enum.split_with(job.waiters, fn {mac, job_id} ->
+        match?(
+          %{id: ^job_id, wait: wait, pending: pending}
+          when wait == job.id and pending != job.batches,
+          Map.get(state.jobs, {:bulb, mac})
+        )
+      end)
+
+    jobs =
+      Enum.reduce(own, state.jobs, fn {mac, _id}, jobs ->
+        Map.update!(jobs, {:bulb, mac}, fn waiter ->
+          rank = if SharedPlan.off?(waiter.pending), do: 1, else: 2
+
+          %{waiter | wait: nil, ready_at: now, deadline: now + state.stale_ms}
+          |> Map.put(:lead, {job.before, rank})
+        end)
+      end)
+
+    job = %{job | waiters: Map.new(rest), released: job.released + length(own)}
+    {%{state | jobs: jobs}, job}
+  end
+
   defp log_check(job, outcomes) do
-    counts = Enum.frequencies(outcomes)
+    counts =
+      outcomes |> Enum.frequencies() |> Map.update(:own, job.released, &(&1 + job.released))
 
     parts =
       for {outcome, label} <- [

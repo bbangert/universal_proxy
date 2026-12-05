@@ -131,13 +131,15 @@ defmodule UniversalProxy.LedStream.Hub do
   restore as stale and answers it without sending, so HA's state
   stands.
 
-  On the Tuya mesh a restore airs one frame at a time (3 s each). Bulbs
-  owed the same state (all off before the stream, in whatever mode, say)
-  get it first as one broadcast or group frame, then only those whose
-  report didn't confirm it (or that are off in another mode) get their
-  own (the Commander's "Shared frames"), so those that heard it are back
-  within one frame time, the others after the Commander's check
-  (`:window_ms`, 6 s, later), not one frame per bulb.
+  On the Tuya mesh a restore airs one frame at a time (3 s each). When the
+  restore covers every bulb, they first get one broadcast of the state
+  most of them owe (others too: a few seconds of it is no worse than the
+  stream's colour), else bulbs owed the same state (all off, in whatever
+  mode, say) get one group frame. Then each bulb owed another state
+  sends its own at once (those to be off first), and those whose report
+  didn't confirm the shared frame theirs after the Commander's check
+  (`:window_ms`, 6 s), not one frame per bulb (the Commander's "Shared
+  frames").
   The restore is still answered when its frames are accepted, not aired.
 
   The bulbs held (`held`: in the snapshot, from the moment it is taken
