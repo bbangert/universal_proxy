@@ -424,7 +424,10 @@ defmodule UniversalProxy.TuyaBeaconMesh.Lights do
   @doc """
   DP set for one bulb (by MAC or label). `dps`: friendly keys or raw DP
   tuples (`Control.friendly_dps/1`). `opts`: `:ack` (a boolean, default
-  `false`), `:server`.
+  `false`), `notify:` (`{pid, ref}`, passed to `Radio.send_frame/3`: an
+  accepted frame gets one `{:radio_tx, ref, _}` message once it aired or
+  left the queue; `{:error, :bad_notify}` otherwise, taking no number),
+  `:server`.
   """
   @spec set(String.t(), keyword() | map() | [Dp.dp()], keyword()) :: :ok | {:error, term()}
   def set(mac_or_label, dps, opts \\ []) do
@@ -900,9 +903,10 @@ defmodule UniversalProxy.TuyaBeaconMesh.Lights do
   # command that can't be built (bad options included) uses nothing.
   defp do_call({:set, who, dps, opts}, state) do
     with {:ok, _mac, bulb} <- resolve(state, who),
-         {:ok, dp_list} <- Control.friendly_dps(dps) do
+         {:ok, dp_list} <- Control.friendly_dps(dps),
+         {:ok, notify} <- notify_opt(opts) do
       build = unicast(bulb, &Control.set(bulb.node_id, &1, dp_list, &2, &3, opts))
-      transmit(state, build, coalesce: {:set, bulb.node_id, dp_ids(dp_list)})
+      transmit(state, build, coalesce: {:set, bulb.node_id, dp_ids(dp_list)}, notify: notify)
     else
       {:error, reason} -> {:reply, {:error, reason}, state}
     end
@@ -937,22 +941,22 @@ defmodule UniversalProxy.TuyaBeaconMesh.Lights do
 
   defp do_call({:group_set, who, dps, opts}, state) do
     with {:ok, id} <- resolve_group_id(state, who),
-         {:ok, dp_list} <- Control.friendly_dps(dps) do
+         {:ok, dp_list} <- Control.friendly_dps(dps),
+         {:ok, notify} <- notify_opt(opts) do
       build = &Control.group_set(id, &1, dp_list, mesh_key(state), opts)
-      transmit(state, build, coalesce: {:group_set, id, dp_ids(dp_list)})
+      transmit(state, build, coalesce: {:group_set, id, dp_ids(dp_list)}, notify: notify)
     else
       {:error, reason} -> {:reply, {:error, reason}, state}
     end
   end
 
   defp do_call({:broadcast_set, dps, opts}, state) do
-    case Control.friendly_dps(dps) do
-      {:ok, dp_list} ->
-        build = &Control.broadcast_set(&1, dp_list, mesh_key(state), opts)
-        transmit(state, build, coalesce: {:broadcast_set, dp_ids(dp_list)})
-
-      {:error, reason} ->
-        {:reply, {:error, reason}, state}
+    with {:ok, dp_list} <- Control.friendly_dps(dps),
+         {:ok, notify} <- notify_opt(opts) do
+      build = &Control.broadcast_set(&1, dp_list, mesh_key(state), opts)
+      transmit(state, build, coalesce: {:broadcast_set, dp_ids(dp_list)}, notify: notify)
+    else
+      {:error, reason} -> {:reply, {:error, reason}, state}
     end
   end
 
@@ -1104,6 +1108,15 @@ defmodule UniversalProxy.TuyaBeaconMesh.Lights do
   # only after.
   defp check_notify(notify),
     do: if(Radio.valid_notify?(notify), do: :ok, else: {:error, :bad_notify})
+
+  # A set's `notify:`, checked like a stream's (a non-keyword `opts` is
+  # left to `Control`, which refuses it).
+  defp notify_opt(opts) when is_list(opts) do
+    notify = if Keyword.keyword?(opts), do: Keyword.get(opts, :notify)
+    with :ok <- check_notify(notify), do: {:ok, notify}
+  end
+
+  defp notify_opt(_opts), do: {:ok, nil}
 
   defp check_window(ms) when is_integer(ms), do: :ok
   defp check_window(_ms), do: {:error, {:bad_option, :window_ms}}

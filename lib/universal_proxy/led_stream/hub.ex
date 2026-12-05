@@ -25,8 +25,9 @@ defmodule UniversalProxy.LedStream.Hub do
       the frame in flight off at once.
     * **Snapshots and restores** are started with a `{self(), tag}` and
       answered by message, bounded by `:snapshot_timeout_ms` (15 000) and
-      `:restore_timeout_ms` (120 000; a timed-out restore is cancelled
-      and retried by the session). A restore whose back end process dies
+      `:restore_timeout_ms` (150 000, which covers the Commander's wait
+      for the frames to air; a timed-out restore is cancelled and
+      retried by the session). A restore whose back end process dies
       (`Backend.restore/3`'s monitor) is retried without waiting that
       out. Tags carry a generation that changes whenever the session is
       rebuilt, so an answer to an older session is ignored.
@@ -141,7 +142,15 @@ defmodule UniversalProxy.LedStream.Hub do
   didn't confirm the shared frame theirs after the Commander's check
   (`:window_ms`, 6 s), not one frame per bulb (the Commander's "Shared
   frames").
-  The restore is still answered when its frames are accepted, not aired.
+  The restore is answered once its frames have aired (left the Radio:
+  sent for their hold time, dropped or refused), not when the Radio
+  accepted them, so `:restoring` (and the snapshot) lasts until the
+  Radio holds nothing more of it: a new stream after it never queues
+  behind restore frames. A recovered session ignores frames meanwhile
+  and starts afresh after it; an HA command meanwhile is released as
+  during any restore, and the restore issued again without its bulb
+  sends nothing for bulbs whose frames are still on air (the
+  Commander's "Restore").
 
   The bulbs held (`held`: in the snapshot, from the moment it is taken
   (while it is persisted, before the first music frame) through the
@@ -193,10 +202,11 @@ defmodule UniversalProxy.LedStream.Hub do
       answer within 500 ms can that frame be taken as the old stream's
       and the new stream end at once. Its next frame (streams are
       continuous) resumes it.
-    * A frame resuming a stream in its restore grace cancels the restore
-      by message (`Backend.cancel_restore/2`): restore frames the back
-      end already queued can still air after the first resumed frame and
-      take a bulb out of music mode, until its next frame with the mode
+    * A frame resuming a stream during its restore (its grace, or while
+      the restore's frames air) cancels the restore by message
+      (`Backend.cancel_restore/2`): restore frames the back end already
+      queued still air first, ahead of the resumed stream's frames, and
+      take a bulb out of music mode until its next frame with the mode
       (`Scheduler`'s `assert_ms`, 1 s).
 
   Options: `:name`, `:backend` (a module or `{module, config}`), `:store`
@@ -218,7 +228,7 @@ defmodule UniversalProxy.LedStream.Hub do
     reply_timeout_ms: 5_000,
     tx_timeout_ms: 4_000,
     snapshot_timeout_ms: 15_000,
-    restore_timeout_ms: 120_000,
+    restore_timeout_ms: 150_000,
     store_timeout_ms: 10_000,
     store_retry_ms: 5_000,
     keepalive_ms: 2_000,

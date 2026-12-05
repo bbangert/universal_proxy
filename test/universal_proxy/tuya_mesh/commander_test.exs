@@ -43,13 +43,38 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
     def groups(opts), do: call(opts, :groups)
 
     defp call(opts, request) do
+      {notify, request} = take_notify(request)
+
       Agent.get_and_update(Keyword.fetch!(opts, :server), fn s ->
-        case refusing(s, request) do
-          nil -> handle(request, s)
-          refused -> {refused, s}
-        end
+        {reply, s} =
+          case refusing(s, request) do
+            nil -> handle(request, s)
+            refused -> {refused, s}
+          end
+
+        {reply, air(s, reply, notify, request)}
       end)
     end
+
+    # A frame sent with `notify:` (recorded without it): aired at once,
+    # or, with `hold_air: true`, kept on air (`on_air`, oldest first)
+    # until the test lets it go.
+    defp take_notify({kind, who, batch, opts}) when kind in [:set, :group_set, :broadcast_set],
+      do: {Keyword.get(opts, :notify), {kind, who, batch, Keyword.delete(opts, :notify)}}
+
+    defp take_notify(request), do: {nil, request}
+
+    defp air(s, :ok, {pid, ref}, request) do
+      if Map.get(s, :hold_air) do
+        send(s.test, {:on_air, ref})
+        %{s | on_air: s.on_air ++ [{pid, ref, request}]}
+      else
+        send(pid, {:radio_tx, ref, :aired})
+        s
+      end
+    end
+
+    defp air(s, _reply, _notify, _request), do: s
 
     defp handle({:set, mac, batch, opts} = req, s) do
       s = s.on_set.(mac, s)
@@ -165,7 +190,8 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
                  groups_reads: 0,
                  on_groups: & &1,
                  on_frame: fn _req, s -> s end,
-                 on_set: fn _mac, s -> s end
+                 on_set: fn _mac, s -> s end,
+                 on_air: []
                },
                script
              )
@@ -3765,6 +3791,173 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
       idle(pid)
 
       assert Enum.sort(frames()) == per_bulb([@a, @b], @off_frame)
+    end
+  end
+
+  describe "LED restore answer" do
+    # Lets the oldest frame held on air go with `outcome`; returns it.
+    defp air_next(agent, outcome \\ :aired) do
+      {pid, ref, request} =
+        Agent.get_and_update(agent, fn %{on_air: [first | rest]} = s ->
+          {first, %{s | on_air: rest}}
+        end)
+
+      send(pid, {:radio_tx, ref, outcome})
+      request
+    end
+
+    defp on_air(agent), do: Agent.get(agent, & &1.on_air)
+
+    # Every frame accepted and every job done (the restore decided).
+    defp accepted(pid, agent, count) do
+      idle(pid)
+      assert length(on_air(agent)) == count
+      :sys.get_state(pid)
+    end
+
+    test "is withheld until the last of its frames aired" do
+      {pid, agent} = start(script: %{hold_air: true})
+      Commander.restore(%{@a => @state_a, @c => @state_c}, {self(), :restored}, pid)
+
+      accepted(pid, agent, 3)
+      refute_received {:restored, _}
+
+      air_next(agent)
+      air_next(agent)
+      :sys.get_state(pid)
+      refute_received {:restored, _}
+
+      air_next(agent)
+      assert_receive {:restored, :ok}, 2_000
+      assert %{airing: airing, answers: answers} = :sys.get_state(pid)
+      assert airing == %{} and answers == %{}
+    end
+
+    test "a frame dropped from the queue or refused on air counts as off air" do
+      {pid, agent} = start(script: %{hold_air: true})
+      Commander.restore(%{@a => @state_a, @c => @state_c}, {self(), :restored}, pid)
+      accepted(pid, agent, 3)
+
+      air_next(agent, :dropped)
+      air_next(agent, {:error, {:advertise, :failed}})
+      :sys.get_state(pid)
+      refute_received {:restored, _}
+
+      air_next(agent, :dropped)
+      assert_receive {:restored, :ok}, 2_000
+    end
+
+    test "a failed bulb is still reported, once the others' frames aired" do
+      {pid, agent} = start(script: %{hold_air: true, set: %{@a => [{:error, :boom}]}})
+      Commander.restore(%{@a => @state_a, @c => @state_c}, {self(), :restored}, pid)
+      accepted(pid, agent, 1)
+      refute_received {:restored, _}
+
+      air_next(agent)
+      assert_receive {:restored, {:error, {:failed, [@a]}}}, 2_000
+    end
+
+    test "frames never reported off air hold the answer :air_timeout_ms at most" do
+      {pid, agent} = start(script: %{hold_air: true}, air_timeout_ms: 150)
+      before = now()
+      Commander.restore(%{@c => @state_c}, {self(), :restored}, pid)
+      accepted(pid, agent, 1)
+      refute_received {:restored, _}
+
+      assert_receive {:restored, :ok}, 2_000
+      assert now() - before >= 150
+
+      # Given up on: a later restore waits only for its own frames
+      # (aired at once, reported before the Commander is asked next).
+      Agent.update(agent, &%{&1 | hold_air: false})
+      Commander.restore(%{@c => @state_a}, {self(), :again}, pid)
+      idle(pid)
+      assert %{answers: answers} = :sys.get_state(pid)
+      assert answers == %{}
+      assert_received {:again, :ok}
+    end
+
+    test "a cancelled restore is never answered, even once its frames aired" do
+      {pid, agent} = start(script: %{hold_air: true})
+      Commander.restore(%{@c => @state_c}, {self(), :restored}, pid)
+      accepted(pid, agent, 1)
+
+      Commander.cancel_restore({self(), :restored}, pid)
+      air_next(agent)
+      assert %{answers: answers} = :sys.get_state(pid)
+      assert answers == %{}
+      refute_received {:restored, _}
+    end
+
+    test "an HA command meanwhile goes out at once; the answer still waits for the restore" do
+      {pid, agent} = start(script: %{hold_air: true})
+      Commander.restore(%{@a => @state_a, @c => @state_c}, {self(), :restored}, pid)
+      accepted(pid, agent, 3)
+      sets()
+
+      Commander.command(cmd({:bulb, @a}, %Req{has_state: true, state: false}), pid)
+      assert_receive {:lights, {:set, @a, [on: false], [ack: true]}}, 2_000
+      idle(pid)
+      refute_received {:restored, _}
+
+      for _ <- 1..3, do: air_next(agent)
+      assert_receive {:restored, :ok}, 2_000
+    end
+
+    test "a newer restore of the bulb: each answered once the frames before it aired" do
+      {pid, agent} = start(script: %{hold_air: true})
+      Commander.restore(%{@c => @state_c}, {self(), :older}, pid)
+      accepted(pid, agent, 1)
+
+      Commander.restore(%{@c => @state_b}, {self(), :newer}, pid)
+      accepted(pid, agent, 2)
+      refute_received {:older, _}
+
+      air_next(agent)
+      assert_receive {:older, :ok}, 2_000
+      refute_received {:newer, _}
+
+      air_next(agent)
+      assert_receive {:newer, :ok}, 2_000
+    end
+
+    test "the same restore asked again while its frames air sends nothing more" do
+      states = %{@a => @state_a, @c => @state_c}
+      {pid, agent} = start(script: %{hold_air: true})
+      hold(pid, [@a, @c])
+      Commander.restore(states, {self(), :older}, pid)
+      accepted(pid, agent, 3)
+      frames()
+
+      # As the Hub re-issues it, without a bulb an HA command took.
+      Commander.cancel_restore({self(), :older}, pid)
+      Commander.restore(Map.take(states, [@c]), {self(), :again}, pid)
+      accepted(pid, agent, 3)
+      assert frames() == []
+      refute_received {:again, _}
+
+      for _ <- 1..3, do: air_next(agent)
+      assert_receive {:again, :ok}, 2_000
+      refute_received {:older, _}
+    end
+
+    test "asked again once aired, or for another state, it is sent again" do
+      {pid, agent} = start(script: %{hold_air: true})
+      hold(pid, [@c])
+      Commander.restore(%{@c => @state_c}, {self(), :older}, pid)
+      accepted(pid, agent, 1)
+      air_next(agent)
+      assert_receive {:older, :ok}, 2_000
+      frames()
+
+      Commander.restore(%{@c => @state_c}, {self(), :aired}, pid)
+      accepted(pid, agent, 1)
+      assert frames() == [{:set, @c, @off_frame}]
+
+      Commander.restore(%{@c => @state_b}, {self(), :other}, pid)
+      [colour] = Commands.restore_batches(@state_b)
+      accepted(pid, agent, 2)
+      assert frames() == [{:set, @c, colour}]
     end
   end
 end

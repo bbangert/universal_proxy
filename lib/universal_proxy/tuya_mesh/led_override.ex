@@ -263,6 +263,19 @@ defmodule UniversalProxy.TuyaMesh.LedOverride do
     end
   end
 
+  @doc """
+  Whether a restore of `mac` to `dps` would send nothing new: the owner
+  holds it, its restore to exactly that state was accepted since it last
+  streamed it (clean), and nothing is owed to it since.
+  """
+  @spec restored?(t(), mac(), dps() | nil) :: boolean()
+  def restored?(%__MODULE__{bulbs: bulbs}, mac, dps) do
+    case bulbs[mac] do
+      %{phase: :held, dirty: false, desired: nil, queued: [], base: base} -> base == (dps || %{})
+      _other -> false
+    end
+  end
+
   @doc "Whether the owner streams `mac` now (pushed with the effect \"Streaming\")."
   @spec streaming?(t(), mac()) :: boolean()
   def streaming?(%__MODULE__{streaming: streaming}, mac), do: MapSet.member?(streaming, mac)

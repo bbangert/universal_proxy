@@ -190,7 +190,8 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   `:states_table` (`true`, the named table, by default for the registered
   process; `:unnamed`; or `false`), `:release` (`([mac], reply_to) ->
   any`, overriding the overlay's own, for tests), `:release_timeout_ms`
-  (1 000) and `:owed_retry_ms` (1 000; all see "LED stream").
+  (1 000), `:owed_retry_ms` (1 000) and `:air_timeout_ms` (30 000;
+  all see "LED stream").
 
   ## LED stream
 
@@ -314,15 +315,31 @@ defmodule UniversalProxy.TuyaMesh.Commander do
       restore event logs how it was planned, and each check how many
       bulbs it confirmed (`Logger.info`, one line each).
     * **Restore.** `restore/3` sends each bulb its state as a bulb job
-      (behind a shared frame, above) and answers `{tag, :ok}` once every
+      (behind a shared frame, above). Its result is settled once every
       bulb's frames were accepted, or its report confirmed a shared
-      frame (or a newer command took the bulb over), else `{tag, {:error, {:failed,
-      macs}}}`. A restore of a bulb an HA command was received for since
+      frame (or a newer command took the bulb over): `:ok`, else
+      `{:error, {:failed, macs}}`. It is answered (`{tag, result}`) once
+      the Radio holds none of the LED frames it had accepted by then
+      (shared frames, repairs and every LED bulb job's frames, an HA
+      command's for a bulb the stream touched included): every LED
+      frame is sent with `notify:` (`Radio.send_frame/3`), and each
+      `{:radio_tx, ref, _}` (aired, dropped or refused: the Radio holds
+      it no more) is waited for, so the asker's restore covers the
+      whole drain. HA commands are never held by this, only the answer.
+      A frame not reported within `:air_timeout_ms` (30 000, more than
+      a full Radio queue's airtime; a killed Radio reports nothing) is
+      given up on and the answer sent as it stands. A restore of a bulb
+      the owner holds, to exactly the state an earlier restore put it
+      in, while that one's frames are still on air (the Hub issues its
+      restore again without a bulb an HA command took) sends nothing
+      more for it. A restore of a bulb an HA command was received for since
       the stream took it (`led_snapshot/3`) is stale: it counts as done
       and isn't sent, so it never overwrites a newer command. A state
       that isn't a DP map (an older build's) is skipped.
-      `cancel_restore/2` drops what is left of one, unanswered; so does
-      the death of the process that asked (monitored).
+      `cancel_restore/2` drops what is left of one, unanswered, even a
+      result waiting for its frames to air; so does the death of the
+      process that asked (monitored until the result is settled; an
+      answer sent later to a dead process is lost harmlessly).
     * **Views.** Status reports of a bulb with a record there (held,
       being let go, owed a state), and for `:release_timeout_ms` after,
       never reach its view, nor do they later when a status repeats
@@ -522,7 +539,16 @@ defmodule UniversalProxy.TuyaMesh.Commander do
       shared: %{},
       # Values a broadcast changed on a bulb it wasn't for, owed back
       # (see "LED stream"): MAC => {sub-device id, entries}.
-      repairs: %{}
+      repairs: %{},
+      # LED frames (an LED bulb job's or a shared frame's) the Radio
+      # accepted and hasn't reported off air yet: notify ref => {[mac],
+      # given up on at}.
+      airing: %{},
+      # Restore answers held until the frames they wait for aired:
+      # token => %{reply_to, result, waiting: MapSet of airing refs,
+      # timer, order}.
+      answers: %{},
+      air_timeout_ms: Keyword.get(opts, :air_timeout_ms, 30_000)
     }
 
     {:ok, state, {:continue, :start}}
@@ -567,12 +593,31 @@ defmodule UniversalProxy.TuyaMesh.Commander do
     states =
       for {mac, dps} <- valid, present.(mac) != :gone, into: %{}, do: {mac, dps}
 
+    # A bulb whose restore to this very state was accepted and is still
+    # on its way to the air (the same restore asked again: the Hub
+    # re-issues it without a bulb an HA command took) needs no frame more.
+    state = prune_airing(state)
+    airing = airing_macs(state)
+
+    {on_the_way, states} =
+      Map.split_with(states, fn {mac, dps} ->
+        MapSet.member?(airing, mac) and LedOverride.restored?(state.led, mac, dps)
+      end)
+
+    if on_the_way != %{} do
+      Logger.info(
+        "TuyaMesh.Commander: restore of #{map_size(on_the_way)} bulb(s) already airing; not sent again"
+      )
+    end
+
     state = state |> signal_activity(true) |> monitor(pid) |> led({:restore, reply_to, states})
     {:noreply, reschedule(state)}
   end
 
   def handle_cast({:led_cancel_restore, reply_to}, state),
-    do: {:noreply, state |> led({:cancel_restore, reply_to}) |> reschedule()}
+    do:
+      {:noreply,
+       state |> drop_answers(reply_to) |> led({:cancel_restore, reply_to}) |> reschedule()}
 
   def handle_cast({:led_streaming, {streaming, held, owner, release}}, state) do
     before = state.led
@@ -662,6 +707,25 @@ defmodule UniversalProxy.TuyaMesh.Commander do
 
   def handle_info({:led_tick, token}, %{led_timer: {token, _tref, _at}} = state),
     do: {:noreply, %{state | led_timer: nil} |> led(:tick) |> reschedule()}
+
+  # An LED frame aired, or left the Radio's queue for good: either way
+  # the Radio holds it no more.
+  def handle_info({:radio_tx, ref, _outcome}, state), do: {:noreply, aired(state, ref)}
+
+  def handle_info({:air_timeout, token}, state) do
+    case Map.pop(state.answers, token) do
+      {nil, _answers} ->
+        {:noreply, state}
+
+      {held, answers} ->
+        Logger.info(
+          "TuyaMesh.Commander: #{MapSet.size(held.waiting)} restore frame(s) not seen off air " <>
+            "in #{state.air_timeout_ms} ms; answered"
+        )
+
+        {:noreply, answer(%{state | answers: answers}, held)}
+    end
+  end
 
   # The Hub can also be a restore's asker: each monitor has its own DOWN.
   def handle_info({:DOWN, mref, :process, pid, _reason}, state) do
@@ -797,7 +861,9 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   end
 
   defp send_step(state, %{pending: [batch | rest]} = job) do
-    case send_frame(state, job, job.target, batch) do
+    {result, state} = send_frame(state, job, job.target, batch)
+
+    case result do
       :ok ->
         state = state |> accepted_frame() |> addressed(job) |> record(job, batch)
         job = %{job | pending: rest, sent: job.sent ++ batch, sent_at: now()}
@@ -844,7 +910,9 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   end
 
   defp direct_send(state, job, mac, batch, rest) do
-    case send_frame(state, job, {:bulb, mac}, batch) do
+    {result, state} = send_frame(state, job, {:bulb, mac}, batch)
+
+    case result do
       :stale ->
         abandon(state, job)
 
@@ -893,19 +961,36 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   # The one way a frame goes out: the job's light is checked against the
   # Store right before every send, since a mesh can change during any
   # earlier call (a confirmation read, a failed send) before its
-  # broadcast reaches this process.
+  # broadcast reaches this process. An LED job's frames are followed
+  # until they air (see "LED stream").
   defp send_frame(state, job, dest, batch) do
-    if current?(state, job), do: lights_send(state, dest, batch), else: :stale
+    cond do
+      not current?(state, job) -> {:stale, state}
+      job.led != nil -> tracked_send(state, dest, batch, [elem(job.target, 1)])
+      true -> {lights_send(state, dest, batch, []), state}
+    end
   end
 
-  defp lights_send(state, {:bulb, mac}, batch),
-    do: state.lights.set(mac, batch, [ack: true] ++ state.lights_opts)
+  # A send whose frame, once accepted, is in `airing` until the Radio
+  # reports it off air (or dropped). One whose fate is unknown (a
+  # timeout) isn't followed: its late report is ignored.
+  defp tracked_send(state, dest, batch, macs) do
+    ref = make_ref()
 
-  defp lights_send(state, {:group, gid}, batch),
-    do: state.lights.group_set(gid, batch, [ack: true] ++ state.lights_opts)
+    case lights_send(state, dest, batch, notify: {self(), ref}) do
+      :ok -> {:ok, put_in(state.airing[ref], {macs, now() + state.air_timeout_ms})}
+      other -> {other, state}
+    end
+  end
 
-  defp lights_send(state, :broadcast, batch),
-    do: state.lights.broadcast_set(batch, [ack: true] ++ state.lights_opts)
+  defp lights_send(state, {:bulb, mac}, batch, opts),
+    do: state.lights.set(mac, batch, [ack: true] ++ opts ++ state.lights_opts)
+
+  defp lights_send(state, {:group, gid}, batch, opts),
+    do: state.lights.group_set(gid, batch, [ack: true] ++ opts ++ state.lights_opts)
+
+  defp lights_send(state, :broadcast, batch, opts),
+    do: state.lights.broadcast_set(batch, [ack: true] ++ opts ++ state.lights_opts)
 
   # No capacity: the frame stays first in line and every frame waits.
   defp hold(state, job) do
@@ -1846,9 +1931,67 @@ defmodule UniversalProxy.TuyaMesh.Commander do
     end
   end
 
-  defp led_effect(state, {:answer, {pid, tag}, result}, _command) do
+  # Held until every LED frame the Radio holds now has aired: then the
+  # Radio holds nothing more of this restore.
+  defp led_effect(state, {:answer, reply_to, result}, _command) do
+    state = prune_airing(state)
+    held = %{reply_to: reply_to, result: result, waiting: MapSet.new(Map.keys(state.airing))}
+
+    if MapSet.size(held.waiting) == 0 do
+      answer(state, held)
+    else
+      token = make_ref()
+      timer = Process.send_after(self(), {:air_timeout, token}, state.air_timeout_ms)
+      held = Map.merge(held, %{timer: timer, order: System.unique_integer([:monotonic])})
+      %{state | answers: Map.put(state.answers, token, held)}
+    end
+  end
+
+  defp answer(state, %{reply_to: {pid, tag}, result: result} = held) do
+    with %{timer: timer} <- held, do: Process.cancel_timer(timer)
     send(pid, {tag, result})
     state
+  end
+
+  defp aired(state, ref) do
+    {gone, airing} = Map.pop(state.airing, ref)
+
+    if gone == nil do
+      state
+    else
+      {ready, waiting} =
+        state.answers
+        |> Map.new(fn {token, held} ->
+          {token, %{held | waiting: MapSet.delete(held.waiting, ref)}}
+        end)
+        |> Map.split_with(fn {_token, held} -> MapSet.size(held.waiting) == 0 end)
+
+      ready
+      |> Enum.sort_by(fn {_token, held} -> held.order end)
+      |> Enum.reduce(%{state | airing: airing, answers: waiting}, fn {_token, held}, state ->
+        answer(state, held)
+      end)
+      |> prune_airing()
+    end
+  end
+
+  # A cancelled restore is never answered, even once its frames aired.
+  defp drop_answers(state, reply_to) do
+    {dropped, kept} =
+      Map.split_with(state.answers, fn {_t, held} -> held.reply_to == reply_to end)
+
+    for {_token, %{timer: timer}} <- dropped, do: Process.cancel_timer(timer)
+    %{state | answers: kept}
+  end
+
+  defp airing_macs(state),
+    do: for({_ref, {macs, _until}} <- state.airing, mac <- macs, into: MapSet.new(), do: mac)
+
+  # A frame never reported (a killed Radio reports nothing) is given up
+  # on after `:air_timeout_ms`, so it holds up no later answer.
+  defp prune_airing(state) do
+    now = now()
+    %{state | airing: Map.reject(state.airing, fn {_ref, {_macs, until}} -> until <= now end)}
   end
 
   defp route(state, command) do
@@ -2120,7 +2263,9 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   end
 
   defp send_shared(state, job, batch, rest) do
-    case lights_send(state, job.dest, batch) do
+    {result, state} = tracked_send(state, job.dest, batch, Map.keys(job.waiters))
+
+    case result do
       :ok ->
         job = %{job | pending: rest, sent: job.sent ++ [batch]}
         state = state |> accepted_frame() |> owe_repairs(job, batch)
