@@ -3452,30 +3452,32 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
     # A mixed restore (E to be off, its own values 800/100) cancelled once
     # the broadcast went, before E's own frames: E is owed its values.
     # `seeded?`: E's kept state shows the broadcast's, as its report would.
+    # Options: `:majority` and `:own` (E's) states, `:seed` (E's kept
+    # state when seeded), `:script` (merged into the Lights script); the
+    # rest go to `start/1`.
     defp cancelled_mixed(seeded?, opts \\ []) do
-      [_first, last] = @a_frames
+      {majority, opts} = Keyword.pop(opts, :majority, @state_a)
+      {own, opts} = Keyword.pop(opts, :own, %{1 => false, 2 => 0, 3 => 800, 4 => 100})
+      {seed, opts} = Keyword.pop(opts, :seed, %{1 => true, 2 => 0, 3 => 500, 4 => 200})
+      {script, opts} = Keyword.pop(opts, :script, %{})
+      last = majority |> Commands.restore_batches() |> List.last()
 
       cancel = fn {_kind, _who, batch, _opts}, s ->
         if batch == last, do: Commander.cancel_restore({s.test, :r}, s.pid)
         s
       end
 
-      seed = if seeded?, do: %{@e => %{1 => true, 2 => 0, 3 => 500, 4 => 200}}, else: %{}
+      seed = if seeded?, do: %{@e => seed}, else: %{}
+      base = %{hears: @all, bulbs: known(@all), on_frame: cancel}
 
       {pid, agent} =
-        start(
-          [
-            script: %{hears: @all, bulbs: known(@all), on_frame: cancel},
-            saved_states: fn -> seed end
-          ] ++ opts
-        )
+        start([script: Map.merge(base, script), saved_states: fn -> seed end] ++ opts)
 
       Agent.update(agent, &Map.put(&1, :pid, pid))
-      dark = %{1 => false, 2 => 0, 3 => 800, 4 => 100}
-      Commander.restore(Map.put(Map.new(@all, &{&1, @state_a}), @e, dark), {self(), :r}, pid)
+      Commander.restore(Map.put(Map.new(@all, &{&1, majority}), @e, own), {self(), :r}, pid)
       idle(pid)
       assert for({:set, @e, b} <- frames(), do: b) == []
-      assert %{@e => {14, [temp: 100, brightness: 800]}} = :sys.get_state(pid).repairs
+      assert %{@e => {14, [_ | _]}} = :sys.get_state(pid).repairs
       pid
     end
 
@@ -3511,7 +3513,7 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
       assert state.repairs == %{}
     end
 
-    test "a group command to a bulb owed values: they go to it first, then the group frame" do
+    test "a group command to a bulb owed values: no group frame; it gets them first, then it" do
       members = fn
         2 -> {:ok, [@d, @e]}
         _ -> :error
@@ -3521,8 +3523,83 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
       Commander.command(cmd({:group, 2}, on()), pid)
       state = idle(pid)
 
-      assert [{:set, @e, [temp: 100, brightness: 800]}, {:group_set, 2, group} | _] = frames()
-      assert group[:on] == true
+      sent = frames()
+      refute Enum.any?(sent, &match?({:group_set, _, _}, &1))
+      assert [[temp: 100, brightness: 800], e_on] = for({:set, @e, b} <- sent, do: b)
+      assert e_on[:on] == true
+      assert [d_on] = for({:set, @d, b} <- sent, do: b)
+      assert d_on[:on] == true
+      assert state.repairs == %{}
+    end
+
+    test "a group command whose member's repair fails: nothing lights that member" do
+      members = fn
+        2 -> {:ok, [@d, @e]}
+        _ -> :error
+      end
+
+      pid = cancelled_mixed(true, members: members, script: %{set: %{@e => [{:error, :boom}]}})
+      Commander.command(cmd({:group, 2}, on()), pid)
+      state = idle(pid)
+
+      sent = frames()
+      refute Enum.any?(sent, &match?({:group_set, _, _}, &1))
+      assert for({:set, @e, b} <- sent, do: b) == [[temp: 100, brightness: 800]]
+      assert [d_on] = for({:set, @d, b} <- sent, do: b)
+      assert d_on[:on] == true
+      assert %{@e => {14, [temp: 100, brightness: 800]}} = state.repairs
+    end
+
+    test "a bulb owed values joining a group whose command waits: no group frame reaches it" do
+      pid = cancelled_mixed(true)
+      send(pid, {:tuya_mesh_status, status([], [%{local_id: 2, members: [@d]}])})
+      agent = :sys.get_state(pid).lights_opts[:server]
+
+      Agent.update(agent, &Map.put(&1, :refuse_until, now() + 200))
+      Commander.command(cmd({:group, 2}, on()), pid)
+      assert_receive {:lights, :refused}, 2_000
+      send(pid, {:tuya_mesh_status, status([], [%{local_id: 2, members: [@d, @e]}])})
+      state = idle(pid)
+
+      sent = frames()
+      refute Enum.any?(sent, &match?({:group_set, _, _}, &1))
+      assert [[temp: 100, brightness: 800], e_on] = for({:set, @e, b} <- sent, do: b)
+      assert e_on[:on] == true
+      assert state.repairs == %{}
+    end
+
+    test "a joiner whose older command puts its values back first: the group frame then goes" do
+      pid = cancelled_mixed(true)
+      send(pid, {:tuya_mesh_status, status([], [%{local_id: 2, members: [@d]}])})
+      agent = :sys.get_state(pid).lights_opts[:server]
+
+      Agent.update(agent, &Map.put(&1, :refuse_until, now() + 200))
+      Commander.command(cmd({:bulb, @e}, %Req{has_brightness: true, brightness: 0.5}), pid)
+      Commander.command(cmd({:group, 2}, on()), pid)
+      assert_receive {:lights, :refused}, 2_000
+      send(pid, {:tuya_mesh_status, status([], [%{local_id: 2, members: [@d, @e]}])})
+      state = idle(pid)
+
+      # Checked as the group frame goes, not at admission: E owes nothing
+      # by then.
+      assert [{:set, @e, [temp: 100]}, {:set, @e, own}, {:group_set, 2, [on: true]} | _] =
+               frames()
+
+      assert own[:brightness] == 500
+      assert state.repairs == %{}
+    end
+
+    test "a brightness-only command for a bulb owed its colour keeps its own hue" do
+      own = %{1 => true, 2 => 1, 11 => <<240::16, 90, 50>>}
+      seed = %{1 => true, 2 => 1, 11 => <<120::16, 100, 80>>}
+      pid = cancelled_mixed(true, majority: @state_b, own: own, seed: seed)
+      assert %{@e => {14, [colour: {240, 90, 50}]}} = :sys.get_state(pid).repairs
+
+      Commander.command(cmd({:bulb, @e}, %Req{has_brightness: true, brightness: 0.5}), pid)
+      state = idle(pid)
+
+      sent = List.flatten(for {:set, @e, b} <- frames(), do: b)
+      assert {240, 90, _v} = sent[:colour]
       assert state.repairs == %{}
     end
 

@@ -272,13 +272,16 @@ defmodule UniversalProxy.TuyaMesh.Commander do
           entry leaves only when a frame setting that control is
           accepted for that bulb (its own, or a group frame reaching it),
           or when its sub-device id changes. Every reader of a bulb's
-          own state sees its kept state overlaid with the ledger: each
-          new bulb job is led by the entries it doesn't set itself (an
-          HA command, a newer restore, a retry), a stream's snapshot and
-          the bases kept for an overlay or a command show the saved
-          values (the entries alone when nothing else is known), and an
-          ordinary group command first sends each member the entries it
-          doesn't set, as a bulb job ahead of the group frame.
+          own state sees its kept state overlaid with the ledger (a
+          stream's snapshot, the bases kept for an overlay or a command,
+          a bulb command's frames; the entries alone when nothing else
+          is known), and every new bulb job is led by the entries it
+          doesn't set itself (an HA command, a newer restore, a retry).
+          A group frame never reaches a bulb owed values it doesn't set:
+          checked with its reach right before each frame, such a bulb (a
+          joiner too) gets the rest of the command as its own bulb job,
+          and the group's frames go to the others directly, as for a
+          member with a newer command.
         * Else bulbs are classed: every bulb to be left off, whatever
           its mode, is one class under the off frame most of them owe
           (dark is dark); bulbs to be lit only with those owed identical
@@ -598,7 +601,9 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   defp admit(state, %{target: target, request: request} = command) do
     state = drop_stale_view(state, target, command.device_id)
     base = base_dps(state, target)
-    current = known(view_dps(state, target, command.device_id)) || base
+
+    current =
+      own_current(state, target, known(view_dps(state, target, command.device_id)) || base)
 
     case Commands.batches(request, command.settings, current) do
       [] ->
@@ -607,47 +612,16 @@ defmodule UniversalProxy.TuyaMesh.Commander do
 
       batches ->
         components = Commands.components(request, current)
-
-        state
-        |> start_job(command, base, components, batches)
-        |> repair_members(command, batches)
+        start_job(state, command, base, components, batches)
     end
   end
 
-  # A group command's members owed repairs (see "LED stream") each get
-  # the entries it doesn't set first, as a bulb job ahead of it that
-  # doesn't supersede it.
-  defp repair_members(state, %{target: {:group, _} = target} = command, batches) do
-    %{id: group_id, resolved: macs} = Map.fetch!(state.jobs, target)
-    keys = batches |> List.flatten() |> Keyword.keys()
-    ids = read_ids(state)
+  # A bulb command's frames are computed from the bulb's own state (the
+  # repair ledger over its view, see "LED stream").
+  defp own_current(state, {:bulb, mac}, current),
+    do: repaired(state, read_ids(state), mac, current)
 
-    Enum.reduce(macs, state, fn mac, state ->
-      with {id, owed} <- Map.get(state.repairs, mac),
-           true <- valid?(ids, {:bulb, mac}, id),
-           [_ | _] = entries <- Enum.reject(owed, fn {key, _v} -> key in keys end) do
-        repair_job(state, mac, id, entries, command.settings, group_id)
-      else
-        _nothing_owed -> state
-      end
-    end)
-  end
-
-  defp repair_members(state, _bulb_command, _batches), do: state
-
-  defp repair_job(state, mac, id, entries, settings, group_id) do
-    target = {:bulb, mac}
-    state = start_job(state, %{target: target, device_id: id, settings: settings}, %{}, %{}, [])
-
-    job =
-      %{state.jobs[target] | pending: Commands.split(entries)} |> Map.put(:lead, {group_id, 0})
-
-    %{
-      state
-      | jobs: Map.put(state.jobs, target, job),
-        touched: Map.put(state.touched, mac, group_id)
-    }
-  end
+  defp own_current(_state, _group, current), do: current
 
   @impl GenServer
   def handle_info({:dispatch, token}, %{dispatch: {token, _tref}} = state),
@@ -774,8 +748,11 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   end
 
   # Never re-broadcast over a member's newer command (its own, or another
-  # group's): the rest goes to the other members directly.
+  # group's), nor over a bulb owed values it doesn't set (see "LED
+  # stream"): the rest goes to the other members directly.
   defp run(state, %{phase: :send, target: {:group, _}} = job) do
+    state = take_owed(state, job)
+
     case Enum.filter(job.resolved, &newer_command?(state, &1, job)) do
       [] -> send_step(state, job)
       superseded -> divert(state, job, job.members -- superseded)
@@ -794,6 +771,29 @@ defmodule UniversalProxy.TuyaMesh.Commander do
     if newer_command?(state, mac, job),
       do: run(state, %{job | pending: drop_mac(rest, mac)}),
       else: direct_send(state, job, mac, batch, rest)
+  end
+
+  # Each bulb the group frame would reach (a joiner too) that is owed
+  # values (see "LED stream") the frame doesn't set gets the rest of the
+  # command as its own bulb job instead (owed values first): newer there,
+  # so no group frame goes over it. An older ready job of its own has
+  # already gone (the oldest ready job goes first).
+  defp take_owed(state, job) do
+    keys = job.pending |> List.flatten() |> Keyword.keys()
+    ids = read_ids(state)
+    batches = job.pending |> List.flatten() |> Commands.split()
+
+    Enum.reduce(job.resolved, state, fn mac, state ->
+      with false <- newer_command?(state, mac, job),
+           {id, owed} <- Map.get(state.repairs, mac),
+           true <- valid?(ids, {:bulb, mac}, id),
+           true <- Enum.any?(owed, fn {key, _v} -> key not in keys end) do
+        command = %{target: {:bulb, mac}, device_id: id, settings: job.command.settings}
+        start_job(state, command, %{}, job.components, batches)
+      else
+        _not_owed -> state
+      end
+    end)
   end
 
   defp send_step(state, %{pending: [batch | rest]} = job) do
