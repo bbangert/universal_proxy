@@ -264,6 +264,13 @@ defmodule UniversalProxy.TuyaMesh.Commander do
           state it is owed (`SharedPlan.repair/3`; a value that state
           doesn't hold has nothing to put back). Only here may a shared
           frame briefly light a bulb to stay dark or show a wrong colour.
+          Such a value stays owed to the bulb (`repairs`) from when the
+          frame setting it is accepted until a frame setting that control
+          is accepted for the bulb: every later bulb job for it (an HA
+          command, a newer restore, one after a failure or a cancel) is
+          led by it, unless that job sets the control itself, and a
+          stream's snapshot of a bulb owed nothing else shows it in place
+          of the broadcast's value. A sub-device id change drops it.
         * Else bulbs are classed: every bulb to be left off, whatever
           its mode, is one class under the off frame most of them owe
           (dark is dark); bulbs to be lit only with those owed identical
@@ -501,7 +508,10 @@ defmodule UniversalProxy.TuyaMesh.Commander do
       next_followup_at: nil,
       dispatch: nil,
       # Shared frames (see "LED stream"), by id; kept apart from `jobs`.
-      shared: %{}
+      shared: %{},
+      # Values a broadcast changed on a bulb it wasn't for, owed back
+      # (see "LED stream"): MAC => {sub-device id, entries}.
+      repairs: %{}
     }
 
     {:ok, state, {:continue, :start}}
@@ -572,7 +582,9 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   def handle_call({:led_snapshot, macs}, _from, state) do
     {led, owed} = LedOverride.snapshot(state.led, macs)
     state = %{state | led: led}
-    {:reply, Map.new(macs, &{&1, owed[&1] || led_state(state, &1)}), state}
+    ids = read_ids(state)
+    snapshot = fn mac -> owed[mac] || repaired(state, ids, mac, led_state(state, mac)) end
+    {:reply, Map.new(macs, &{&1, snapshot.(&1)}), state}
   end
 
   defp admit(state, %{target: target, request: request} = command) do
@@ -661,6 +673,7 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   defp start_job(state, command, base, components, batches, led \\ nil) do
     id = state.next_id
     target = command.target
+    batches = with_repair(state, target, command.device_id, batches)
     {members, follows?} = members(state, target)
 
     job = %{
@@ -1213,7 +1226,10 @@ defmodule UniversalProxy.TuyaMesh.Commander do
 
     taken = stale |> Map.values() |> Enum.flat_map(& &1.resolved)
 
-    %{state | jobs: jobs, views: views, shared: shared}
+    repairs =
+      Map.filter(state.repairs, fn {mac, {id, _owed}} -> valid?(ids, {:bulb, mac}, id) end)
+
+    %{state | jobs: jobs, views: views, shared: shared, repairs: repairs}
     |> forget_pushed(stale_pushed)
     |> mark_dirty(renewed ++ unpushed)
     |> mark_taken(Enum.uniq(taken))
@@ -1298,6 +1314,12 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   end
 
   defp record_light(state, job, sent) do
+    state =
+      case job.target do
+        {:bulb, mac} -> settle_repair(state, mac, sent)
+        _group -> state
+      end
+
     dps =
       (known(view_dps(state, job.target, job.command.device_id)) || job.base)
       |> Map.merge(sent)
@@ -1318,6 +1340,7 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   # A member whose state isn't known yet still gets the send times (and
   # no values), so a report older than the group's send can't win later.
   defp update_member_view(state, mac, sent, components, ids) do
+    state = settle_repair(state, mac, sent)
     target = {:bulb, mac}
 
     case Map.fetch(state.views, target) do
@@ -1891,13 +1914,13 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   # into shared frames by `SharedPlan`; their bulb jobs wait behind them.
   defp share(state, effects) do
     started =
-      for {:send, mac, attempt, _seq, _dps, batches, kind} <- effects,
+      for {:send, mac, attempt, _seq, _dps, _batches, kind} <- effects,
           kind in @shareable,
           match?(
             %{led: {^mac, ^attempt}, sent: [], wait: nil},
             Map.get(state.jobs, {:bulb, mac})
           ),
-          do: {mac, batches}
+          do: {mac, state.jobs[{:bulb, mac}].pending}
 
     case started do
       [] ->
@@ -2052,7 +2075,7 @@ defmodule UniversalProxy.TuyaMesh.Commander do
     case lights_send(state, job.dest, batch) do
       :ok ->
         job = %{job | pending: rest, sent: job.sent ++ [batch]}
-        state = accepted_frame(state)
+        state = state |> accepted_frame() |> owe_repairs(job, batch)
         if rest == [], do: to_check(state, job), else: continue(state, job, 0)
 
       {:error, reason} when reason in @retryable ->
@@ -2143,8 +2166,7 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   # The waiters owed other frames than the shared ones send theirs now,
   # right after it (no check can confirm them): those to be left off
   # first, as a bulb lit that should be dark is the worst state to show.
-  # Each first puts back the value controls the shared frames set and its
-  # own frames don't (`SharedPlan.repair/3`, from the state it is owed).
+  # Each first puts back what the shared frames left owed to it.
   defp release_own(state, job) do
     now = now()
 
@@ -2161,8 +2183,7 @@ defmodule UniversalProxy.TuyaMesh.Commander do
       Enum.reduce(own, state.jobs, fn {mac, _id}, jobs ->
         Map.update!(jobs, {:bulb, mac}, fn waiter ->
           rank = if SharedPlan.off?(waiter.pending), do: 1, else: 2
-          repair = SharedPlan.repair(List.flatten(job.sent), waiter.pending, waiter.base)
-          pending = repair ++ waiter.pending
+          pending = with_repair(state, waiter.target, waiter.command.device_id, waiter.pending)
 
           %{waiter | pending: pending, wait: nil, ready_at: now, deadline: now + state.stale_ms}
           |> Map.put(:lead, {job.before, rank})
@@ -2171,6 +2192,77 @@ defmodule UniversalProxy.TuyaMesh.Commander do
 
     job = %{job | waiters: Map.new(rest), released: job.released + length(own)}
     {%{state | jobs: jobs}, job}
+  end
+
+  # A frame of `job` went: each waiter owed other frames (the broadcast
+  # wasn't for it) is owed back every value it set that the waiter's own
+  # frames don't, from the state the waiter is owed.
+  defp owe_repairs(state, job, batch) do
+    Enum.reduce(job.waiters, state, fn {mac, job_id}, state ->
+      case Map.get(state.jobs, {:bulb, mac}) do
+        %{id: ^job_id, pending: pending} = waiter when pending != job.batches ->
+          case List.flatten(SharedPlan.repair(batch, pending, waiter.base)) do
+            [] -> state
+            entries -> owe(state, mac, waiter.command.device_id, entries)
+          end
+
+        _exact_or_replaced ->
+          state
+      end
+    end)
+  end
+
+  defp owe(state, mac, id, entries) do
+    owed =
+      case Map.get(state.repairs, mac) do
+        {^id, old} -> Keyword.merge(old, entries)
+        _none_or_stale -> entries
+      end
+
+    %{state | repairs: Map.put(state.repairs, mac, {id, owed})}
+  end
+
+  # A bulb job's frames, led by what is owed to the bulb and not set by
+  # them.
+  defp with_repair(state, {:bulb, mac}, device_id, batches) do
+    case Map.get(state.repairs, mac) do
+      {^device_id, owed} ->
+        keys = batches |> List.flatten() |> Keyword.keys()
+        Commands.split(Enum.reject(owed, fn {key, _v} -> key in keys end)) ++ batches
+
+      _none_or_stale ->
+        batches
+    end
+  end
+
+  defp with_repair(_state, _group, _device_id, batches), do: batches
+
+  # An accepted frame for `mac` set `sent` (DP => value): owed no more.
+  defp settle_repair(state, mac, sent) do
+    case Map.get(state.repairs, mac) do
+      {id, owed} ->
+        case Enum.reject(owed, &Map.has_key?(sent, Commands.dp_id(&1))) do
+          [] -> %{state | repairs: Map.delete(state.repairs, mac)}
+          rest -> %{state | repairs: Map.put(state.repairs, mac, {id, rest})}
+        end
+
+      nil ->
+        state
+    end
+  end
+
+  # A snapshot of a bulb still owed values shows them, not the
+  # broadcast's.
+  defp repaired(_state, _ids, _mac, nil), do: nil
+
+  defp repaired(state, ids, mac, dps) do
+    case Map.get(state.repairs, mac) do
+      {id, owed} ->
+        if valid?(ids, {:bulb, mac}, id), do: Map.merge(dps, Commands.expected(owed)), else: dps
+
+      nil ->
+        dps
+    end
   end
 
   defp log_check(job, outcomes) do
@@ -2193,11 +2285,12 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   end
 
   # After every read before a frame, as `send_frame/4` checks a bulb's
-  # job: each waiter still waits behind it, is still the bulb its job was
-  # for (its sub-device id), and the target still reaches exactly them.
+  # job: each waiter still waits behind it, the target still reaches
+  # exactly them, and (read last, after the reach) each is still the
+  # bulb its job was for (its sub-device id).
   defp shared_intact?(state, job, read) do
     waiting? = Enum.all?(Map.keys(job.waiters), &waiting_behind?(state, job, &1))
-    waiting? and waiters_current?(state, job) and shared_reaches?(state, job, read)
+    waiting? and shared_reaches?(state, job, read) and waiters_current?(state, job)
   end
 
   defp waiters_current?(state, job) do
