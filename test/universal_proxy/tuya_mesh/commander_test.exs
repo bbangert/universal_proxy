@@ -3041,14 +3041,16 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
       {pid, _agent} =
         start(stale_ms: 150, script: %{hears: @all, bulbs: known(@all), on_frame: refuse})
 
+      # The shared frame's staleness bound runs from when it was planned
+      # (as a bulb job's from when it was queued), not from its first try.
+      asked_at = now()
       Commander.restore(all_off(), {self(), :restored}, pid)
       assert_receive {:restored, :ok}, 2_000
       state = idle(pid)
 
-      shared_at = first_frame_at()
       sets = set_times()
       assert Enum.sort(for {mac, _at} <- sets, do: mac) == Enum.sort(@all)
-      assert Enum.all?(sets, fn {_mac, at} -> at - shared_at >= 150 end)
+      assert Enum.all?(sets, fn {_mac, at} -> at - asked_at >= 150 end)
       assert LedOverride.idle?(state.led)
     end
 
