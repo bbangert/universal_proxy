@@ -56,8 +56,19 @@ defmodule UniversalProxy.LedStream.HubCommanderTest do
         true ->
           send(test, {:lights, frame})
           if mac == nil, do: Agent.update(server, &heard(&1, elem(frame, tuple_size(frame) - 1)))
+          Agent.update(server, &air(&1, Keyword.get(opts, :notify)))
           :ok
       end
+    end
+
+    # A frame sent with `notify:` airs at once, or, while `hold_air?`,
+    # stays on air (`on_air`, oldest first) until the test lets it go.
+    defp air(s, nil), do: s
+    defp air(%{hold_air?: true} = s, notify), do: %{s | on_air: s.on_air ++ [notify]}
+
+    defp air(s, {pid, ref}) do
+      send(pid, {:radio_tx, ref, :aired})
+      s
     end
 
     defp heard(%{known: known} = s, batch) when is_map(known) do
@@ -146,7 +157,9 @@ defmodule UniversalProxy.LedStream.HubCommanderTest do
              fail: [],
              known: known,
              hears: hears,
-             clock: 0
+             clock: 0,
+             hold_air?: false,
+             on_air: []
            }
          end},
         id: :lights
@@ -777,5 +790,93 @@ defmodule UniversalProxy.LedStream.HubCommanderTest do
       mesh_processes: [],
       commander: ctx.commander
     )
+  end
+
+  describe "a restore's frames still on air" do
+    defp hold_air(ctx), do: Agent.update(ctx.lights, &%{&1 | hold_air?: true})
+    defp on_air(ctx), do: Agent.get(ctx.lights, & &1.on_air)
+
+    defp air_all(ctx) do
+      for {pid, ref} <- Agent.get_and_update(ctx.lights, &{&1.on_air, %{&1 | on_air: []}}),
+          do: send(pid, {:radio_tx, ref, :aired})
+    end
+
+    # The Commander has decided a restore: more than `before` frames
+    # accepted, none left to send, no restore left unanswered there.
+    defp restore_decided(ctx, before \\ 0) do
+      wait_until(fn ->
+        s = :sys.get_state(ctx.commander)
+
+        s.jobs == %{} and s.shared == %{} and LedOverride.restore_askers(s.led) == [] and
+          length(on_air(ctx)) > before
+      end)
+
+      length(on_air(ctx))
+    end
+
+    test "the Hub restores until they aired, then clears its snapshot", ctx do
+      hub = start_hub(ctx)
+      streaming(ctx, hub)
+      hold_air(ctx)
+
+      Hub.terminated(hub)
+      restore_decided(ctx)
+      assert %{phase: :restoring} = Hub.status(hub)
+      assert {:ok, %{bulbs: _}} = Store.snapshot(ctx.store)
+
+      air_all(ctx)
+      wait_until(fn -> Store.snapshot(ctx.store) == {:ok, nil} end)
+      assert %{phase: :idle} = Hub.status(hub)
+      sent = sets()
+      for {mac, dps} <- @saved, do: assert(shown(sent, mac) == restored(dps))
+    end
+
+    test "a Hub killed meanwhile: the next restores, and streams only once all aired", ctx do
+      hub = start_hub(ctx)
+      streaming(ctx, hub)
+      hold_air(ctx)
+      Hub.terminated(hub)
+      before = restore_decided(ctx)
+
+      Process.exit(hub, :kill)
+      wait_until(fn -> :sys.get_state(ctx.commander).led_owner == nil end)
+      hub2 = start_hub(ctx)
+      restore_decided(ctx, before)
+      flush_mesh()
+
+      # The new stream is held: no frame streams while the restore airs.
+      for _ <- 1..3, do: Hub.frame(<<0, 255, 0>>, name_of(hub2))
+      assert %{phase: :restoring} = Hub.status(hub2)
+      :sys.get_state(ctx.commander)
+      :sys.get_state(ctx.mesh)
+      refute_received {:mesh, :stream, _}
+
+      air_all(ctx)
+      wait_until(fn -> Store.snapshot(ctx.store) == {:ok, nil} end)
+      streaming(ctx, hub2)
+    end
+
+    test "an HA command meanwhile goes out at once; the rest isn't restored again", ctx do
+      hub = start_hub(ctx)
+      streaming(ctx, hub)
+      hold_air(ctx)
+      Hub.terminated(hub)
+      restore_decided(ctx)
+      sets()
+
+      command(ctx, {:bulb, @a}, off())
+      wait_until(fn -> {:on, false} in a_frames() end)
+      wait_until(fn -> :sys.get_state(ctx.commander).jobs == %{} end)
+      # The Hub has re-issued its restore, and the Commander handled it.
+      Hub.status(hub)
+      :sys.get_state(ctx.commander)
+      assert sets() == []
+
+      air_all(ctx)
+      wait_until(fn -> Store.snapshot(ctx.store) == {:ok, nil} end)
+      assert %{phase: :idle} = Hub.status(hub)
+      :sys.get_state(ctx.commander)
+      assert sets() == []
+    end
   end
 end

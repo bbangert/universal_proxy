@@ -50,7 +50,16 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
         _ -> nil
       end)
 
-  defp ok(t, {mac, attempt, _seq, _dps}, now \\ @t0), do: ev(t, {:job, mac, attempt, :ok}, now)
+  # Every frame of the job accepted, then aired.
+  defp ok(t, {mac, attempt, _seq, _dps} = sent, now \\ @t0) do
+    {t, fx} = landed(t, sent, now)
+    {t, aired} = ev(t, {:aired, mac, attempt}, now)
+    {t, fx ++ aired}
+  end
+
+  # Every frame of the job accepted, none aired yet.
+  defp landed(t, {mac, attempt, _seq, _dps}, now \\ @t0),
+    do: ev(t, {:job, mac, attempt, :ok}, now)
 
   defp fail(t, {mac, attempt, _seq, _dps}, now \\ @t0),
     do: ev(t, {:job, mac, attempt, :failed}, now)
@@ -136,6 +145,126 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
       {t, fx} = fail(t, send_to(fx, @a))
       assert fx == [{:answer, :r, {:error, {:failed, [@a]}}}]
       assert LedOverride.owner_holds?(t, @a)
+    end
+
+    test "a restore landed is restored? to that state only, until a frame of it is lost" do
+      {t, _} = overlay(new(), [@a], [@a])
+      refute LedOverride.restored?(t, @a, @white)
+      {t, fx} = ev(t, {:restore, :r, %{@a => @white}})
+      {_mac, attempt, _, _} = sent = send_to(fx, @a)
+      {t, _fx} = landed(t, sent)
+      assert LedOverride.restored?(t, @a, @white)
+      refute LedOverride.restored?(t, @a, @colour)
+
+      # Another attempt's frame, or another bulb's: nothing.
+      {t, []} = ev(t, {:lost, @a, attempt - 1})
+      {t, []} = ev(t, {:lost, @b, attempt})
+      assert LedOverride.restored?(t, @a, @white)
+
+      # A held bulb: only its asker restores it again.
+      {t, []} = ev(t, {:lost, @a, attempt})
+      refute LedOverride.restored?(t, @a, @white)
+      {_t, []} = ev(t, {:lost, @a, attempt})
+    end
+
+    test "a restore of a clean held bulb losing a frame while sending is not restored?" do
+      {t, _} = overlay(new(), [@a], [@a])
+      {t, fx} = ev(t, {:restore, :r, %{@a => @white}})
+      {t, _fx} = ok(t, send_to(fx, @a))
+      assert LedOverride.restored?(t, @a, @white)
+
+      {t, fx} = ev(t, {:restore, :r2, %{@a => @colour}})
+      {_mac, attempt, _, _} = sent = send_to(fx, @a)
+      {t, []} = ev(t, {:lost, @a, attempt})
+      {t, [{:answer, :r2, {:error, {:failed, [@a]}}}]} = landed(t, sent)
+      refute LedOverride.restored?(t, @a, @colour)
+      refute LedOverride.restored?(t, @a, @white)
+    end
+
+    test "a restore of a clean held bulb that failed, or was cancelled, is not restored?" do
+      {t, _} = overlay(new(), [@a], [@a])
+      {t, fx} = ev(t, {:restore, :r, %{@a => @white}})
+      {t, _fx} = ok(t, send_to(fx, @a))
+
+      # Refused before every frame went: nothing of it is known to have landed.
+      {t, fx} = ev(t, {:restore, :r2, %{@a => @colour}})
+      {_mac, attempt, _, _} = send_to(fx, @a)
+      {t, [{:answer, :r2, {:error, {:failed, [@a]}}}]} = ev(t, {:job, @a, attempt, :failed})
+      refute LedOverride.restored?(t, @a, @colour)
+      refute LedOverride.restored?(t, @a, @white)
+
+      {t, fx} = ev(t, {:restore, :r3, %{@a => @colour}})
+      {t, _fx} = ok(t, send_to(fx, @a))
+      assert LedOverride.restored?(t, @a, @colour)
+
+      # Cancelled while it sends: the same.
+      {t, fx} = ev(t, {:restore, :r4, %{@a => @white}})
+      {_mac, attempt, _, _} = send_to(fx, @a)
+      {t, [{:cancel, @a, ^attempt}]} = ev(t, {:cancel_restore, :r4})
+      refute LedOverride.restored?(t, @a, @white)
+      refute LedOverride.restored?(t, @a, @colour)
+    end
+
+    test "a restore landed and aired stays restored?; a later loss of it changes nothing" do
+      {t, _} = overlay(new(), [@a], [@a])
+      {t, fx} = ev(t, {:restore, :r, %{@a => @white}})
+      {_mac, attempt, _, _} = sent = send_to(fx, @a)
+      {t, _fx} = landed(t, sent)
+      {t, []} = ev(t, {:aired, @a, attempt})
+      {t, []} = ev(t, {:lost, @a, attempt})
+      assert LedOverride.restored?(t, @a, @white)
+    end
+
+    test "a frame lost while its job still sends fails the job, landed or not" do
+      {t, _} = overlay(new(), [@a], [@a])
+      {t, fx} = ev(t, {:restore, :r, %{@a => @white}})
+      {_mac, attempt, _, _} = sent = send_to(fx, @a)
+      {t, []} = ev(t, {:lost, @a, attempt})
+      {t, fx} = landed(t, sent)
+      assert fx == [{:answer, :r, {:error, {:failed, [@a]}}}]
+      refute LedOverride.restored?(t, @a, @white)
+
+      # A free bulb's job with no asker is retried, not lost for good.
+      {t, _} = overlay(t, [])
+      {t, fx} = ev(t, {:restore, :r2, %{@a => @white}})
+      {_mac, attempt, _, _} = sent = send_to(fx, @a)
+      {t, []} = ev(t, {:lost, @a, attempt})
+      {_t, fx} = landed(t, sent)
+      assert {:answer, :r2, {:error, {:failed, [@a]}}} in fx
+      assert [{@a, :own}] = kinds(fx)
+    end
+
+    test "a free bulb whose landed frames are lost gets them again, record and all" do
+      {t, _} = overlay(new(), [@a], [@a])
+      {t, fx} = overlay(t, [])
+      assert [{@a, :own}] = kinds(fx)
+      {_mac, attempt, _, dps} = sent = send_to(fx, @a)
+      # Landed: the record stays until the frames aired.
+      {t, []} = landed(t, sent)
+      assert LedOverride.macs(t) == [@a]
+
+      {t, fx} = ev(t, {:lost, @a, attempt})
+      assert [{@a, :own}] = kinds(fx)
+      assert {@a, again, _, ^dps} = send_to(fx, @a)
+      assert again != attempt
+
+      {t, []} = landed(t, send_to(fx, @a))
+      {t, []} = ev(t, {:aired, @a, attempt})
+      assert LedOverride.macs(t) == [@a]
+      {t, []} = ev(t, {:aired, @a, again})
+      assert LedOverride.idle?(t)
+    end
+
+    test "a landed frame lost under a newer command: the command carries the full state" do
+      {t, _} = overlay(new(), [@a], [@a])
+      {t, fx} = overlay(t, [])
+      {_mac, attempt, _, _} = sent = send_to(fx, @a)
+      {t, []} = landed(t, sent)
+      {t, fx} = cmd(t, [@a], bri(0.5))
+      assert [{@a, :command}] = kinds(fx)
+      {t, []} = ev(t, {:lost, @a, attempt})
+      {t, []} = landed(t, send_to(fx, @a))
+      assert LedOverride.macs(t) == [@a]
     end
 
     test "an empty restore answers at once; a cancelled one never does" do
@@ -340,8 +469,33 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
       # Nothing known of A, and the owner's answer knows nothing either.
       {t, _} = overlay(new(), [@a], [@a])
       {t, fx} = cmd(t, [@a], dim)
-      {_t, fx} = ev(t, {:released, release_id(fx), %{}})
+      {t0, fx} = ev(t, {:released, release_id(fx), %{}})
       assert frames_to(fx, @a) == [[mode: :white, brightness: 500]]
+
+      # Accepted, then a frame of it never aired: it all goes again.
+      {_mac, attempt, _, _} = sent = send_to(fx, @a)
+      {t, []} = landed(t0, sent)
+      {_t, fx} = ev(t, {:lost, @a, attempt})
+      assert frames_to(fx, @a) == [[mode: :white, brightness: 500]]
+
+      # Lost under a newer command: the newer one carries it too.
+      {t, []} = landed(t0, sent)
+      temp = %Req{has_color_temperature: true, color_temperature: 300.0}
+      {t, tfx} = cmd(t, [@a], temp)
+      [[mode: :white, temp: t_dp]] = frames_to(tfx, @a)
+      {_t, fx} = ev(t, {:lost, @a, attempt})
+      assert frames_to(fx, @a) == [[mode: :white, brightness: 500, temp: t_dp]]
+
+      # Lost after a newer command landed too: both go again.
+      {t, []} = landed(t, send_to(tfx, @a))
+      {_t, fx} = ev(t, {:lost, @a, attempt})
+      assert frames_to(fx, @a) == [[mode: :white, brightness: 500, temp: t_dp]]
+
+      # Each landed state is let go only once all of them aired.
+      {t, []} = ev(t, {:aired, @a, attempt})
+      assert LedOverride.macs(t) == [@a]
+      {t, []} = ev(t, {:aired, @a, elem(send_to(tfx, @a), 1)})
+      assert LedOverride.idle?(t)
 
       # A colour one in colour mode with the on/off unknown.
       {t, _} = overlay(new(), [@a], [@a], %{@a => %{2 => 1, 11 => <<120::16, 100, 100>>}})
@@ -741,8 +895,14 @@ defmodule UniversalProxy.TuyaMesh.LedOverrideTest do
         w = %{w | jobs: jobs}
 
         if ok? do
+          # Its frames air as they land.
           w = land(w, mac, job)
-          w |> feed({:job, mac, job.attempt, :ok}) |> elem(0)
+
+          w
+          |> feed({:job, mac, job.attempt, :ok})
+          |> elem(0)
+          |> feed({:aired, mac, job.attempt})
+          |> elem(0)
         else
           w |> feed({:job, mac, job.attempt, :failed}) |> elem(0)
         end

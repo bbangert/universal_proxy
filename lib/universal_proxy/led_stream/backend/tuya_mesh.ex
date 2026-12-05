@@ -30,7 +30,8 @@ defmodule UniversalProxy.LedStream.Backend.TuyaMesh do
       task and returns, so it is as quick as a spawn. A supervisor that
       is gone or refuses (`max_children`) answers the fallback at once.
     * **Restores** are Commander commands (`Commander.restore/3`,
-      cancelled with `Commander.cancel_restore/2`), with the Commander
+      cancelled with `Commander.cancel_restore/2`), answered once their
+      frames aired, with the Commander
       monitored so a restart that loses one shows at once. One of a bulb
       HA commanded since the snapshot, or that a newer command takes
       over, is answered `:ok` unsent: HA's state stands.

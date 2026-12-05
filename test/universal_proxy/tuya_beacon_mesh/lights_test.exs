@@ -1146,6 +1146,31 @@ defmodule UniversalProxy.TuyaBeaconMesh.LightsTest do
       assert {:ok, %{tx: nil, queued: 0}} = Radio.status()
       refute_received {:radio_tx, _, _}
     end
+
+    test "notify: on a bulb, group or broadcast set reaches the Radio; a bad one takes no number" do
+      [a, b, c] = for _ <- 1..3, do: make_ref()
+
+      assert :ok = Lights.set("path light 2", [on: true], notify: {self(), a})
+      assert :ok = Lights.group_set(1, [on: true], notify: {self(), b})
+      assert :ok = Lights.broadcast_set([on: false], ack: true, notify: {self(), c})
+      refute_received {:radio_tx, _, _}
+
+      :ok = Radio.stop_tx()
+      assert_received {:radio_tx, ^a, :aired}
+      assert_received {:radio_tx, ^b, :dropped}
+      assert_received {:radio_tx, ^c, :dropped}
+
+      for send <- [
+            fn -> Lights.set("path light 2", [on: true], notify: self()) end,
+            fn -> Lights.group_set(1, [on: true], notify: :nope) end,
+            fn -> Lights.broadcast_set([on: true], notify: {self(), :ref}) end
+          ] do
+        assert {:error, :bad_notify} = send.()
+      end
+
+      assert :ok = Lights.set("path light 2", on: true)
+      assert Enum.map(advertises(), &frame_sn/1) == [100, 103]
+    end
   end
 
   describe "stream lease rates" do
