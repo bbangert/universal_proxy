@@ -222,15 +222,17 @@ defmodule UniversalProxy.TuyaMesh.Commander do
   leave the ledger, and an LED job whose frames all aired is discharged
   in `LedOverride` (`{:aired, mac, attempt}`; until then a free bulb's
   record stays). A frame replaced by a later followed one to the same
-  dest and DPs (the Radio coalesces those, so it carries at least the
-  same) hands everything it carried, and every answer waiting for it,
-  to that frame. Any other frame that never aired is lost, and
-  everything it carried is owed again: its repair entries never left;
-  its LED job fails if still sending, else `LedOverride` reinstates it
-  (`{:lost, mac, attempt}`: a free bulb's state goes again; a held bulb
-  is not restored any more, so its restore isn't skipped and its asker
-  restores it again); and its bulbs fail every unanswered restore of
-  them. What is accepted still updates the views and pushes to HA at
+  dest and DPs (the Radio coalesces those) hands its LED job, and every
+  answer waiting for it, to that frame, which reaches the same bulb with
+  newer values; its repair entries stay owed unless that frame settles
+  them itself (a group's or broadcast's reaches the bulbs it reached
+  when sent, at its own values). Any other frame that never aired is
+  lost, and everything it carried is owed again: its repair entries
+  never left; its LED job fails if still sending, else `LedOverride`
+  reinstates it (`{:lost, mac, attempt}`: a free bulb's state goes
+  again; a held bulb is not restored any more, so its restore isn't
+  skipped and its asker restores it again); and its bulbs fail every
+  unanswered restore of them. What is accepted still updates the views and pushes to HA at
   once: a loss sends the same state again, so HA already shows what the
   bulb will show. A frame carrying nothing (an HA command for a bulb the
   stream never touched, owed nothing) isn't followed: its loss is an
@@ -2077,7 +2079,7 @@ defmodule UniversalProxy.TuyaMesh.Commander do
 
   # The Radio reported `ref` (see "Restore"): aired, it discharges what
   # it carried; dropped because a later followed frame to the same dest
-  # and DPs replaced it (the Radio coalesces those), what it carried and
+  # and DPs replaced it (the Radio coalesces those), its LED jobs and
   # every answer waiting for it move to that frame; else (dropped,
   # refused) it never aired, and what it carried is owed again.
   defp aired(state, ref, outcome) do
@@ -2110,15 +2112,16 @@ defmodule UniversalProxy.TuyaMesh.Commander do
 
   defp fate(_refused, _entry, _airing), do: :lost
 
+  # The replacement has the same destination and DP ids, so it reaches
+  # the bulb of every LED job of the replaced frame (already one of its
+  # `macs`), with newer values for them: those jobs, and the answers
+  # waiting, go with it. Nothing else does: a group or broadcast
+  # replacement reaches the bulbs it reached when sent, its own `macs`
+  # and `settles` (its values, their debt's stamps).
   defp transfer(state, ref, entry, by) do
     airing =
       Map.update!(state.airing, by, fn later ->
-        %{
-          later
-          | macs: Enum.uniq(later.macs ++ entry.macs),
-            leds: Enum.uniq(later.leds ++ entry.leds),
-            settles: Map.merge(entry.settles, later.settles)
-        }
+        %{later | leds: Enum.uniq(later.leds ++ entry.leds)}
       end)
 
     answers =

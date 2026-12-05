@@ -252,6 +252,14 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
 
   defp on, do: %Req{has_state: true, state: true}
 
+  defp temp(mireds),
+    do: %Req{
+      has_brightness: true,
+      brightness: 1.0,
+      has_color_temperature: true,
+      color_temperature: mireds
+    }
+
   defp warm_full_on do
     %Req{
       has_state: true,
@@ -3488,6 +3496,7 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
       {own, opts} = Keyword.pop(opts, :own, %{1 => false, 2 => 0, 3 => 800, 4 => 100})
       {seed, opts} = Keyword.pop(opts, :seed, %{1 => true, 2 => 0, 3 => 500, 4 => 200})
       {script, opts} = Keyword.pop(opts, :script, %{})
+      {owing, opts} = Keyword.pop(opts, :owing, [@e])
       last = majority |> Commands.restore_batches() |> List.last()
 
       cancel = fn {_kind, _who, batch, _opts}, s ->
@@ -3502,7 +3511,8 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
         start([script: Map.merge(base, script), saved_states: fn -> seed end] ++ opts)
 
       Agent.update(agent, &Map.put(&1, :pid, pid))
-      Commander.restore(Map.put(Map.new(@all, &{&1, majority}), @e, own), {self(), :r}, pid)
+      states = Map.merge(Map.new(@all, &{&1, majority}), Map.new(owing, &{&1, own}))
+      Commander.restore(states, {self(), :r}, pid)
       idle(pid)
       assert for({:set, @e, b} <- frames(), do: b) == []
       assert %{@e => {14, [_ | _]}} = :sys.get_state(pid).repairs
@@ -3582,6 +3592,39 @@ defmodule UniversalProxy.TuyaMesh.CommanderTest do
 
       for _ <- on_air(agent), do: air_next(agent)
       wait_until(fn -> :sys.get_state(pid).repairs == %{} end)
+    end
+
+    test "a group frame replaced by one no longer reaching a member: its debt stays owed" do
+      group = start_supervised!({Agent, fn -> [@d, @e] end}, id: :group_2)
+
+      members = fn
+        2 -> {:ok, Agent.get(group, & &1)}
+        _ -> :error
+      end
+
+      # D and E are owed their own values; no follow-ups: only the group
+      # frames carry them.
+      pid = cancelled_mixed(true, members: members, max_followups: 0, owing: [@d, @e])
+      agent = :sys.get_state(pid).lights_opts[:server]
+      Agent.update(agent, &Map.put(&1, :hold_air, true))
+      Commander.command(cmd({:group, 2}, temp(370.0)), pid)
+      idle(pid)
+      assert [{:group_set, 2, _}] = frames()
+      assert %{@d => {_, _}, @e => {14, owed}} = :sys.get_state(pid).repairs
+
+      # E leaves the group; the group's next command replaces the frame
+      # on air (the Radio coalesces them), and only the new one airs,
+      # reaching D alone.
+      Agent.update(group, fn _ -> [@d] end)
+      Commander.command(cmd({:group, 2}, temp(250.0)), pid)
+      idle(pid)
+      assert [{:group_set, 2, _}] = frames()
+      air_next(agent, :dropped)
+      for _ <- on_air(agent), do: air_next(agent)
+      state = idle(pid)
+
+      assert state.airing == %{}
+      assert %{@e => {14, ^owed}} = state.repairs
     end
 
     test "a group command whose member's repair fails: nothing lights that member" do
