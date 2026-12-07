@@ -53,6 +53,7 @@
 #include <mutex>
 #include <optional>
 #include <poll.h>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -606,27 +607,29 @@ struct PlayerListener : PlayerRoleListener {
     PlayerRole& player;
     PlayerListener(AlsaPipeSink& s, PlayerRole& p) : sink(s), player(p) {}
 
-    size_t on_audio_write(uint8_t* data, size_t len, uint32_t timeout_ms) override {
-        return sink.write(data, len, timeout_ms);
+    size_t on_audio_output(std::span<const uint8_t> pcm, const AudioFormat& /*format*/,
+                           uint32_t timeout_ms) override {
+        // The sink is configured from stream_info() in on_stream_start(),
+        // which an in-place format change re-fires, so the format handed
+        // with each write matches what the sink is set to.
+        return sink.write(pcm.data(), pcm.size(), timeout_ms);
     }
 
     void on_stream_start() override {
-        auto& params = player.get_current_stream_params();
-        if (!params.sample_rate.has_value() || !params.channels.has_value() ||
-            !params.bit_depth.has_value()) {
+        // stream_info() is nullopt when no stream is active; its fields are
+        // plain values rather than the optionals the old params struct held.
+        const std::optional<PlayerStreamInfo> params = player.stream_info();
+        if (!params.has_value()) {
             return;
         }
-        bool ok = sink.configure(*params.sample_rate, *params.channels,
-                                 *params.bit_depth);
-        const char* codec = params.codec.has_value()
-            ? codec_name(*params.codec)
-            : "unknown";
+        bool ok = sink.configure(params->sample_rate, params->channels,
+                                 params->bit_depth);
         std::ostringstream os;
         os << "{\"event\":\"stream_start\","
-           << "\"sample_rate\":" << *params.sample_rate << ","
-           << "\"channels\":" << static_cast<int>(*params.channels) << ","
-           << "\"bit_depth\":" << static_cast<int>(*params.bit_depth) << ","
-           << "\"codec\":\"" << codec << "\"}";
+           << "\"sample_rate\":" << params->sample_rate << ","
+           << "\"channels\":" << static_cast<int>(params->channels) << ","
+           << "\"bit_depth\":" << static_cast<int>(params->bit_depth) << ","
+           << "\"codec\":\"" << codec_name(params->codec) << "\"}";
         emit_json(os.str());
         if (!ok) {
             emit_json("{\"event\":\"error\",\"kind\":\"alsa_configure\","
@@ -667,7 +670,7 @@ struct ClientListener : SendspinClientListener {
     const SendspinClient* client = nullptr;
     const DisplayRoles* display = nullptr;
 
-    void on_group_update(const GroupUpdateObject& /*delta*/) override {
+    void on_group_state(const GroupState& /*changes*/) override {
         // The library has merged the delta by now; report the full state.
         if (client != nullptr && display != nullptr) display->emit_group(*client);
     }
@@ -883,11 +886,14 @@ int main(int argc, char* argv[]) {
     // start so it follows the stored PSK. Failure is not fatal: unpaired
     // access still works, the UI just has no token to show.
     {
-        std::optional<std::string> token = client.pairing_token();
+        // The token now comes back as its PAIRING_TOKEN_LENGTH characters
+        // with no terminating NUL, so it is sized explicitly on the way out.
+        auto token = client.client_pairing_token();
         if (!token) {
             emit_json("{\"event\":\"error\",\"kind\":\"pairing_token\","
                       "\"msg\":\"pairing token unavailable\"}");
-        } else if (!persistence.write_file("pairing_token", *token)) {
+        } else if (!persistence.write_file("pairing_token",
+                                           std::string(token->data(), token->size()))) {
             emit_json("{\"event\":\"error\",\"kind\":\"pairing_token\","
                       "\"msg\":\"failed to write the pairing token\"}");
         }
@@ -983,7 +989,7 @@ int main(int argc, char* argv[]) {
     // listeners, so reverse destruction would otherwise tear those down
     // while ~SendspinClient() has yet to join the threads that call into
     // them. Every PlayerListener callback dereferences `sink` (including
-    // on_audio_write on the role thread's hot path), so a late callback
+    // on_audio_output on the role thread's hot path), so a late callback
     // would touch a destroyed stack object. Upstream states the contract
     // directly: listeners must outlive the client.
     client.stop();

@@ -37,7 +37,7 @@ class AlsaPipeSink {
     bool configure(uint32_t sample_rate, uint8_t channels, uint8_t bits_per_sample);
 
     /// Write PCM data into the ring buffer.  Returns bytes accepted.
-    size_t write(uint8_t* data, size_t length, uint32_t timeout_ms);
+    size_t write(const uint8_t* data, size_t length, uint32_t timeout_ms);
 
     /// Stop playback, close the device, and join the playback thread.
     void stop();

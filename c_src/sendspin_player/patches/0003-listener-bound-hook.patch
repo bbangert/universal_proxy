@@ -1,12 +1,9 @@
 diff --git a/src/host/ws_server.cpp b/src/host/ws_server.cpp
-index 7acef5f..f43e675 100644
+index 18957dc..2a5b7a3 100644
 --- a/src/host/ws_server.cpp
 +++ b/src/host/ws_server.cpp
-@@ -26,8 +26,18 @@
- 
- #include <atomic>
- #include <cstddef>
-+#include <cstdint>
+@@ -41,6 +41,15 @@
+ #include <string>
  #include <utility>
  
 +// universal_proxy patch: listener-bound hook. The embedding binary may
@@ -21,8 +18,8 @@ index 7acef5f..f43e675 100644
  namespace sendspin {
  
  static const char* const TAG = "sendspin.ws_server";
-@@ -164,6 +174,13 @@ bool SendspinWsServer::start(SendspinClient* client, bool /*task_stack_in_psram*
-     }
+@@ -288,6 +297,13 @@ bool SendspinWsServer::start(bool /*task_stack_in_psram*/, unsigned /*task_prior
+         });
  
      this->server_->start();
 +

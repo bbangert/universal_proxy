@@ -57,8 +57,8 @@ const char* repeat_name(SendspinRepeatMode r) {
     return "off";
 }
 
-void put_text(std::ostringstream& os, const char* key, const std::optional<std::string>& v,
-              size_t max_bytes) {
+void put_text(std::ostringstream& os, const char* key,
+              const std::optional<std::string_view>& v, size_t max_bytes) {
     if (!v) return;
     os << ",\"" << key << "\":\"" << json_escape(sanitize_text(*v, max_bytes)) << '"';
 }
@@ -135,7 +135,7 @@ void DisplayRoles::attach(SendspinClient& client) {
 
 void DisplayRoles::emit_group(const SendspinClient& client) const {
     if (!opts_.enabled) return;
-    const auto& g = client.get_group_state();
+    const GroupState g = client.group_state();
     std::ostringstream os;
     os << "{\"event\":\"group\"";
     if (g.playback_state) {
@@ -182,7 +182,7 @@ bool DisplayRoles::handle_command(const std::string& cmd, const std::string& kin
 
 // -- Metadata ---------------------------------------------------------------
 
-std::string metadata_json(const ServerMetadataStateObject& m, int64_t progress_age_ms) {
+std::string metadata_json(const TrackMetadata& m, int64_t progress_age_ms) {
     std::ostringstream os;
     os << "{\"event\":\"metadata\"";
     put_text(os, "title", m.title, MAX_TEXT_BYTES);
@@ -205,7 +205,7 @@ std::string metadata_json(const ServerMetadataStateObject& m, int64_t progress_a
 // normally delivers the update on that timestamp, but one delivered late
 // (or before time sync) is older; the age lets a consumer extrapolate from
 // the right instant with playback_speed.
-void DisplayRoles::Metadata::on_metadata(const ServerMetadataStateObject& m) {
+void DisplayRoles::Metadata::on_track_metadata(const TrackMetadata& m) {
     int64_t age_ms = 0;
     if (client != nullptr) {
         int64_t at = client->get_client_time(m.timestamp);
@@ -313,7 +313,7 @@ bool DisplayRoles::Visualizer::due(int64_t now_us) {
 }
 
 void DisplayRoles::Visualizer::emit_frame(int64_t client_timestamp,
-                                          const std::vector<uint16_t>* bins) {
+                                          std::span<const uint16_t> bins) {
     const int64_t now = SendspinClient::now_us();
     if (!due(now)) return;
 
@@ -322,17 +322,17 @@ void DisplayRoles::Visualizer::emit_frame(int64_t client_timestamp,
     // BEAM's, so an absolute timestamp would be meaningless there.
     os << "{\"event\":\"viz\",\"lead_ms\":" << (client_timestamp - now) / 1000
        << ",\"loudness\":" << (loudness.load() >> 8) << ",\"bins\":[";
-    if (bins != nullptr && !bins->empty()) {
+    if (!bins.empty()) {
         // Max-pool down to the requested bin count (the server already
         // sends that many; this only matters if it chose more), scaled to
         // 0-255 to keep the line short.
-        const size_t in = bins->size();
+        const size_t in = bins.size();
         const size_t out = std::min(in, static_cast<size_t>(opts->viz_bins));
         for (size_t i = 0; i < out; i++) {
             size_t lo = i * in / out;
             size_t hi = std::max(lo + 1, (i + 1) * in / out);
-            uint16_t v = *std::max_element(bins->begin() + static_cast<std::ptrdiff_t>(lo),
-                                           bins->begin() + static_cast<std::ptrdiff_t>(hi));
+            uint16_t v = *std::max_element(bins.begin() + static_cast<std::ptrdiff_t>(lo),
+                                           bins.begin() + static_cast<std::ptrdiff_t>(hi));
             if (i != 0) os << ',';
             os << (v >> 8);
         }
@@ -344,18 +344,23 @@ void DisplayRoles::Visualizer::emit_frame(int64_t client_timestamp,
 void DisplayRoles::Visualizer::on_loudness(int64_t client_timestamp, uint16_t value) {
     loudness.store(value);
     // With spectrum, the spectrum frame carries the latest loudness.
-    if (gate.enabled() && !has_spectrum.load()) emit_frame(client_timestamp, nullptr);
+    if (gate.enabled() && !has_spectrum.load()) emit_frame(client_timestamp, {});
 }
 
-void DisplayRoles::Visualizer::on_spectrum(int64_t client_timestamp,
-                                           const std::vector<uint16_t>& bins) {
-    if (gate.enabled()) emit_frame(client_timestamp, &bins);
+void DisplayRoles::Visualizer::on_spectrum_bins(int64_t client_timestamp,
+                                                std::span<const uint16_t> bins,
+                                                const VisualizerSpectrumConfig& /*config*/) {
+    // The config is the one THIS frame arrived under; we max-pool to our
+    // own viz_bins either way, so the frame's own bin count (bins.size())
+    // is all emit_frame needs.
+    if (gate.enabled()) emit_frame(client_timestamp, bins);
 }
 
-void DisplayRoles::Visualizer::on_visualizer_stream_start(const ServerVisualizerStreamObject& s) {
+void DisplayRoles::Visualizer::on_visualizer_stream_started(const VisualizerStream& s) {
     gate.boundary(SendspinClient::now_us());
-    has_spectrum.store(std::find(s.types.begin(), s.types.end(), VisualizerDataType::SPECTRUM) !=
-                       s.types.end());
+    // The admitted stream now states each data type as a flag rather than
+    // listing the types the server asked for.
+    has_spectrum.store(s.spectrum);
 }
 
 void DisplayRoles::Visualizer::on_visualizer_stream_end() {

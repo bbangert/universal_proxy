@@ -87,7 +87,7 @@ bool FilePersistence::init(std::string& err) {
     return true;
 }
 
-bool FilePersistence::valid_key(const std::string& key) {
+bool FilePersistence::valid_key(std::string_view key) {
     if (key.empty() || key.size() > MAX_KEY_LEN) return false;
     for (char c : key) {
         bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
@@ -96,14 +96,15 @@ bool FilePersistence::valid_key(const std::string& key) {
     return true;
 }
 
-std::string FilePersistence::path_for(const std::string& key) const {
-    return dir_ + "/" + key;
+std::string FilePersistence::path_for(std::string_view key) const {
+    return dir_ + "/" + std::string(key);
 }
 
-std::optional<std::vector<uint8_t>> FilePersistence::load_blob(const std::string& key) {
+std::optional<size_t> FilePersistence::read_blob(std::string_view key, std::span<uint8_t> out) {
     if (key == sendspin::persistence_keys::OUTPUT_DELAY) return std::nullopt;
     if (!valid_key(key)) {
-        std::fprintf(stderr, "sendspin_player: refusing persistence key '%s'\n", key.c_str());
+        std::fprintf(stderr, "sendspin_player: refusing persistence key '%.*s'\n",
+                     static_cast<int>(key.size()), key.data());
         return std::nullopt;
     }
     const std::string path = path_for(key);
@@ -116,7 +117,7 @@ std::optional<std::vector<uint8_t>> FilePersistence::load_blob(const std::string
         }
         return std::nullopt;
     }
-    std::vector<uint8_t> out;
+    std::vector<uint8_t> blob;
     uint8_t buf[512];
     bool ok = true;
     for (;;) {
@@ -129,8 +130,8 @@ std::optional<std::vector<uint8_t>> FilePersistence::load_blob(const std::string
             break;
         }
         if (n == 0) break;
-        out.insert(out.end(), buf, buf + n);
-        if (out.size() > MAX_BLOB_BYTES) {
+        blob.insert(blob.end(), buf, buf + n);
+        if (blob.size() > MAX_BLOB_BYTES) {
             std::fprintf(stderr, "sendspin_player: %s exceeds %zu bytes, ignoring\n",
                          path.c_str(), MAX_BLOB_BYTES);
             ok = false;
@@ -139,14 +140,25 @@ std::optional<std::vector<uint8_t>> FilePersistence::load_blob(const std::string
     }
     ::close(fd);
     if (!ok) return std::nullopt;
-    return out;
+    // The library sizes `out` for the key and treats a blob of the wrong
+    // length as absent, so one too long for the buffer is reported absent
+    // rather than truncated into it.
+    if (blob.size() > out.size()) {
+        std::fprintf(stderr, "sendspin_player: %s is %zu bytes, larger than the %zu expected\n",
+                     path.c_str(), blob.size(), out.size());
+        return std::nullopt;
+    }
+    std::memcpy(out.data(), blob.data(), blob.size());
+    return blob.size();
 }
 
-bool FilePersistence::save_blob(const std::string& key, const uint8_t* data, size_t len) {
+bool FilePersistence::write_blob(std::string_view key, std::span<const uint8_t> data) {
     // Accepted and dropped: the BEAM side owns the output delay (see the
     // header comment).
     if (key == sendspin::persistence_keys::OUTPUT_DELAY) return true;
-    if (key != sendspin::persistence_keys::KEYPAIR) return write_blob(key, data, len);
+    if (key != sendspin::persistence_keys::KEYPAIR) {
+        return store_bytes(key, data.data(), data.size());
+    }
     // A keypair file that exists but could not be read still holds the
     // identity; the library would replace it with the one it just minted.
     if (keypair_load_failed_) {
@@ -155,21 +167,22 @@ bool FilePersistence::save_blob(const std::string& key, const uint8_t* data, siz
         keypair_save_failed_ = true;
         return false;
     }
-    keypair_save_failed_ = !write_blob(key, data, len);
+    keypair_save_failed_ = !store_bytes(key, data.data(), data.size());
     return !keypair_save_failed_;
 }
 
 bool FilePersistence::write_file(const std::string& name, const std::string& data) {
-    return write_blob(name, reinterpret_cast<const uint8_t*>(data.data()), data.size());
+    return store_bytes(name, reinterpret_cast<const uint8_t*>(data.data()), data.size());
 }
 
-bool FilePersistence::write_blob(const std::string& key, const uint8_t* data, size_t len) {
+bool FilePersistence::store_bytes(std::string_view key, const uint8_t* data, size_t len) {
     if (!valid_key(key) || dir_fd_ < 0) {
-        std::fprintf(stderr, "sendspin_player: refusing persistence key '%s'\n", key.c_str());
+        std::fprintf(stderr, "sendspin_player: refusing persistence key '%.*s'\n",
+                     static_cast<int>(key.size()), key.data());
         return false;
     }
     const std::string path = path_for(key);
-    const std::string tmp = dir_ + "/." + key + ".tmp";
+    const std::string tmp = dir_ + "/." + std::string(key) + ".tmp";
 
     int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (fd < 0) {
