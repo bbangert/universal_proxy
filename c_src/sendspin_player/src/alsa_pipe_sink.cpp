@@ -294,7 +294,7 @@ void AlsaPipeSink::with_tap(F&& f) {
 // Ring buffer producer (called from sendspin's network/decode thread)
 // ---------------------------------------------------------------------------
 
-size_t AlsaPipeSink::write(uint8_t* data, size_t length,
+size_t AlsaPipeSink::write(const uint8_t* data, size_t length,
                            uint32_t timeout_ms) {
     if (!running_.load()) return length;  // discard if not running
 

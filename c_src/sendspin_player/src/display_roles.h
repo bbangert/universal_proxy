@@ -21,6 +21,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 
 struct DisplayRolesOptions {
@@ -41,7 +42,7 @@ struct DisplayRolesOptions {
 
 // The `metadata` event line. `progress_age_ms` is how long ago, on the
 // client clock, the progress position held.
-std::string metadata_json(const sendspin::ServerMetadataStateObject& m, int64_t progress_age_ms);
+std::string metadata_json(const sendspin::TrackMetadata& m, int64_t progress_age_ms);
 
 class DisplayRoles {
 public:
@@ -66,7 +67,7 @@ public:
 private:
     struct Metadata : sendspin::MetadataRoleListener {
         const sendspin::SendspinClient* client = nullptr;
-        void on_metadata(const sendspin::ServerMetadataStateObject& m) override;
+        void on_track_metadata(const sendspin::TrackMetadata& m) override;
         void on_metadata_clear() override;
     };
 
@@ -105,13 +106,14 @@ private:
         int64_t last_emit_us = 0;
 
         void on_loudness(int64_t client_timestamp, uint16_t loudness) override;
-        void on_spectrum(int64_t client_timestamp, const std::vector<uint16_t>& bins) override;
-        void on_visualizer_stream_start(const sendspin::ServerVisualizerStreamObject& s) override;
+        void on_spectrum_bins(int64_t client_timestamp, std::span<const uint16_t> bins,
+                              const sendspin::VisualizerSpectrumConfig& config) override;
+        void on_visualizer_stream_started(const sendspin::VisualizerStream& s) override;
         void on_visualizer_stream_end() override;
         void on_visualizer_stream_clear() override;
 
         bool due(int64_t now_us);
-        void emit_frame(int64_t client_timestamp, const std::vector<uint16_t>* bins);
+        void emit_frame(int64_t client_timestamp, std::span<const uint16_t> bins);
     };
 
     DisplayRolesOptions opts_;

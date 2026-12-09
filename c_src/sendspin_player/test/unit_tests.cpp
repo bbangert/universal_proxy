@@ -121,7 +121,8 @@ static void test_probe_pairs() {
 
 static void test_metadata_budget() {
     std::string hostile = wide(64) + std::string(300, '"');
-    ServerMetadataStateObject m;
+    // TrackMetadata holds views, so `hostile` must outlive metadata_json().
+    TrackMetadata m;
     m.title = hostile;
     m.artist = hostile;
     m.album_artist = hostile;
