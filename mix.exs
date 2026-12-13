@@ -22,7 +22,9 @@ defmodule UniversalProxy.MixProject do
 
   def project do
     [
-      app: @app,
+      # Literal atom, not @app: argus_beam's design analysis finds the
+      # project app by regex over this file, which cannot see through @app.
+      app: :universal_proxy,
       version: @version,
       elixir: "~> 1.20",
       elixirc_paths: elixirc_paths(Mix.env()),
