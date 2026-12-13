@@ -183,8 +183,9 @@ defmodule UniversalProxy.MixProject do
       # this app into bbangert/nerves_github_updater (same lineage as
       # bluez/improv above) and published as hex nerves_github_updater
       # 0.1.0. The host wires it via the `UniversalProxy.FirmwareUpdate`
-      # facade, which stays in-app.
-      {:nerves_github_updater, "~> 0.2"},
+      # facade, which stays in-app. 0.3.2 is the floor: it requires the
+      # mint/hpax releases that fix their HTTPS advisories.
+      {:nerves_github_updater, "~> 0.3.2"},
 
       # Native GUI (Skia, DRM/KMS) for the TV "now playing" screen on the
       # HDMI output (`UniversalProxy.Display`). Pi HDMI targets only: the
