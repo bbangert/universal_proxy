@@ -156,9 +156,9 @@ defmodule UniversalProxy.TuyaMesh.Entities do
   @spec key_for(String.t()) :: non_neg_integer()
   def key_for(object_id), do: :erlang.crc32(object_id)
 
-  @doc "An ISO 8601 timestamp with an explicit offset, as HA's timestamp parser wants."
+  # An ISO 8601 timestamp with an explicit offset, as HA's timestamp parser wants.
   @spec timestamp(DateTime.t()) :: String.t()
-  def timestamp(%DateTime{} = dt) do
+  defp timestamp(%DateTime{} = dt) do
     dt
     |> DateTime.shift_zone!("Etc/UTC")
     |> DateTime.truncate(:second)

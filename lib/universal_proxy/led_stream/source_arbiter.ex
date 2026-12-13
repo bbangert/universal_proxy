@@ -166,7 +166,7 @@ defmodule UniversalProxy.LedStream.SourceArbiter do
   """
   @spec new(keyword()) :: {:ok, t()} | {:error, {:bad_option, atom()}}
   def new(opts \\ []) when is_list(opts) do
-    with {:ok, _} <- int_opt(opts, :max_ips, 64, 2, nil),
+    with {:ok, _} <- int_opt(opts, :max_ips, 64, 2),
          {:ok, limiter} <- limiter(opts, rate: :rate, burst: :burst, max_keys: :max_ips),
          {:ok, global} <-
            single(opts, :global_rate, :global_burst, 1_000, 200),
@@ -178,12 +178,12 @@ defmodule UniversalProxy.LedStream.SourceArbiter do
              global.rate + limiter.rate,
              global.burst + limiter.burst
            ),
-         {:ok, takeover} <- int_opt(opts, :takeover_ms, 2_000, 1, nil),
-         {:ok, packets} <- int_opt(opts, :takeover_packets, 5, 1, nil),
-         {:ok, terminates} <- int_opt(opts, :terminate_packets, 2, 1, nil),
-         {:ok, window} <- int_opt(opts, :terminate_window_ms, 1_000, 1, nil),
-         {:ok, universes} <- int_opt(opts, :max_universes, 64, 1, nil),
-         {:ok, idle} <- int_opt(opts, :universe_idle_ms, 2_000, 1, nil) do
+         {:ok, takeover} <- int_opt(opts, :takeover_ms, 2_000, 1),
+         {:ok, packets} <- int_opt(opts, :takeover_packets, 5, 1),
+         {:ok, terminates} <- int_opt(opts, :terminate_packets, 2, 1),
+         {:ok, window} <- int_opt(opts, :terminate_window_ms, 1_000, 1),
+         {:ok, universes} <- int_opt(opts, :max_universes, 64, 1),
+         {:ok, idle} <- int_opt(opts, :universe_idle_ms, 2_000, 1) do
       {:ok,
        %__MODULE__{
          limiter: limiter,
@@ -491,9 +491,9 @@ defmodule UniversalProxy.LedStream.SourceArbiter do
     )
   end
 
-  defp int_opt(opts, key, default, min, max) do
+  defp int_opt(opts, key, default, min) do
     case Keyword.get(opts, key, default) do
-      v when is_integer(v) and v >= min and (max == nil or v <= max) -> {:ok, v}
+      v when is_integer(v) and v >= min -> {:ok, v}
       _ -> {:error, {:bad_option, key}}
     end
   end

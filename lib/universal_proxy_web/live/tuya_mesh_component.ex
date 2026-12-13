@@ -1194,7 +1194,7 @@ defmodule UniversalProxyWeb.TuyaMeshComponent do
             <span class="font-semibold">{group_title(group)}</span>
             <span class="text-[11px] text-fg-3 font-mono">id {group.local_id}</span>
             <span class="text-xs text-fg-3">
-              {length(group.members)} {pluralize(length(group.members), "bulb", "bulbs")}
+              {length(group.members)} {bulbs_noun(length(group.members))}
             </span>
             <div :if={@editable} class="flex-1"></div>
             <div :if={@editable} class="flex items-center gap-2">
@@ -1447,7 +1447,7 @@ defmodule UniversalProxyWeb.TuyaMeshComponent do
         </.button>
       </:footer>
       <p class="text-sm text-fg-2 mt-0 mb-0">
-        Its {@group.members} {pluralize(@group.members, "bulb", "bulbs")} are asked to leave it, and
+        Its {@group.members} {bulbs_noun(@group.members)} are asked to leave it, and
         Home&nbsp;Assistant removes its light. Home&nbsp;Assistant reconnects briefly.
       </p>
     </.modal>
@@ -1785,7 +1785,7 @@ defmodule UniversalProxyWeb.TuyaMeshComponent do
 
   defp confirm_copy(%{bulbs: %{removed: [_ | _] = removed}}) do
     n = length(removed)
-    bulbs = pluralize(n, "bulb", "bulbs")
+    bulbs = bulbs_noun(n)
 
     %{
       title: "Remove #{n} #{bulbs}?",
@@ -1974,8 +1974,8 @@ defmodule UniversalProxyWeb.TuyaMeshComponent do
   defp no_changes?(%{bulbs: bulbs, groups: groups}),
     do: bulbs.added == [] and bulbs.removed == [] and groups.added == [] and groups.removed == []
 
-  defp pluralize(1, singular, _plural), do: singular
-  defp pluralize(_n, _singular, plural), do: plural
+  defp bulbs_noun(1), do: "bulb"
+  defp bulbs_noun(_n), do: "bulbs"
 
   # ── Error text ──────────────────────────────────────────────────────────
   # Every reason here is key-free (see the moduledoc); MACs are validated,

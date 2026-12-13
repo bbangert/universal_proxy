@@ -127,15 +127,15 @@ defmodule UniversalProxy.WifiPolicy do
     end
   end
 
-  @doc "Whether any Ethernet-typed interface has `:lan`/`:internet`. Pure."
+  # Whether any Ethernet-typed interface has `:lan`/`:internet`. Pure.
   @spec ethernet_up?([map()]) :: boolean()
-  def ethernet_up?(ifaces) do
+  defp ethernet_up?(ifaces) do
     Enum.any?(ifaces, &(&1.type == VintageNetEthernet and &1.connection in @up_states))
   end
 
-  @doc "Whether any Ethernet-typed interface has a carrier or is connected. Pure."
+  # Whether any Ethernet-typed interface has a carrier or is connected. Pure.
   @spec ethernet_present?([map()]) :: boolean()
-  def ethernet_present?(ifaces) do
+  defp ethernet_present?(ifaces) do
     Enum.any?(
       ifaces,
       &(&1.type == VintageNetEthernet and

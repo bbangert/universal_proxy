@@ -115,13 +115,13 @@ defmodule UniversalProxy.Cec.TvPresence do
   def recheck(%{configured?: false} = t), do: {t, []}
   def recheck(t), do: {t, [:poll, {:recheck_in, next_delay(t)}]}
 
-  @doc "How long until the next poll in this state."
+  # How long until the next poll in this state.
   @spec next_delay(t()) :: pos_integer()
-  def next_delay(%{nacks: nacks, timings: timings} = t) when nacks > 0 do
+  defp next_delay(%{nacks: nacks, timings: timings} = t) when nacks > 0 do
     Enum.at(timings.nack_retries, nacks - 1) || cadence(t)
   end
 
-  def next_delay(t), do: cadence(t)
+  defp next_delay(t), do: cadence(t)
 
   defp cadence(%{presence: :present, timings: timings}), do: timings.present
   defp cadence(%{timings: timings}), do: timings.idle

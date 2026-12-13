@@ -260,9 +260,10 @@ defmodule UniversalProxy.TuyaBeaconMesh.Control do
     end
   end
 
-  @doc "A streaming send time: `ms` clamped to #{@min_stream_ms}..#{@max_stream_ms}."
+  # A streaming send time: `ms` clamped to @min_stream_ms..@max_stream_ms.
   @spec stream_send_ms(integer()) :: pos_integer()
-  def stream_send_ms(ms) when is_integer(ms), do: ms |> max(@min_stream_ms) |> min(@max_stream_ms)
+  defp stream_send_ms(ms) when is_integer(ms),
+    do: ms |> max(@min_stream_ms) |> min(@max_stream_ms)
 
   defp ack_opt(opts) do
     with true <- Keyword.keyword?(opts),

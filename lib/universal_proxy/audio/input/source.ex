@@ -710,7 +710,7 @@ defmodule UniversalProxy.Audio.Input.Source do
         %{consent_wait_gen: gen, fsm: :pairing_required, pairing: nil, socket: socket} = state
       )
       when not is_nil(gen) and not is_nil(socket) do
-    {:noreply, decline_held_offer(state, :user_cancelled)}
+    {:noreply, decline_held_offer(state)}
   end
 
   # A stale or superseded consent-wait timeout: drop it without touching the
@@ -1644,7 +1644,7 @@ defmodule UniversalProxy.Audio.Input.Source do
           "offers within the hold window; declining instead of re-holding"
       )
 
-      {:ok, decline_held_offer(state, :user_cancelled)}
+      {:ok, decline_held_offer(state)}
     else
       pending = Wire.encode_client_pair_pending(state.pairing_index, @pair_pending_message)
 
@@ -1692,11 +1692,11 @@ defmodule UniversalProxy.Audio.Input.Source do
   # pairing window has (about) elapsed too. Decline the held offer with
   # `pair/abort` and return to connected-idle, holding the connection for a
   # later offer. No pairing happened, so an un-consented attacker gains nothing.
-  defp decline_held_offer(state, reason) do
+  defp decline_held_offer(state) do
     Logger.info("Audio.Input.Source #{inspect(state.key)} pairing offer expired without consent")
 
     state = cancel_consent_wait_timer(state)
-    _ = send_json(state, Wire.encode_pair_abort(reason))
+    _ = send_json(state, Wire.encode_pair_abort(:user_cancelled))
     state = %{state | fsm: :awaiting_activate, last_pairing_params: nil}
     notify(state, :pairing_declined)
     state

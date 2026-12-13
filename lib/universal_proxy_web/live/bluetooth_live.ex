@@ -272,7 +272,7 @@ defmodule UniversalProxyWeb.BluetoothLive do
 
     case AudioManager.start_scan(p.adapter) do
       :ok ->
-        ref = Process.send_after(self(), :scan_poll, @scan_poll_ms)
+        ref = schedule_scan_poll()
 
         {:noreply,
          assign(socket, :pairing, %{
@@ -416,12 +416,15 @@ defmodule UniversalProxyWeb.BluetoothLive do
 
   def handle_info({:bt_scan, :stopped}, socket), do: {:noreply, socket}
 
-  def handle_info(:scan_poll, %{assigns: %{pairing: p}} = socket)
-      when not is_nil(p) and p.phase == :scanning do
+  # Only the timer currently kept in `poll_ref` counts: a cancelled timer
+  # whose message was already delivered (a re-entered scan, or a pick/retry
+  # racing the tick) carries a different ref and is dropped, so it can't
+  # start a second polling chain.
+  def handle_info({:timeout, ref, :scan_poll}, %{assigns: %{pairing: p}} = socket)
+      when not is_nil(p) and p.phase == :scanning and p.poll_ref == ref do
     devices = discovered(AudioManager.list_headphones(), p.adapter)
 
-    ref =
-      if p.scan_done, do: nil, else: Process.send_after(self(), :scan_poll, @scan_poll_ms)
+    ref = if p.scan_done, do: nil, else: schedule_scan_poll()
 
     {:noreply,
      assign(socket, :pairing, %{
@@ -432,7 +435,7 @@ defmodule UniversalProxyWeb.BluetoothLive do
      })}
   end
 
-  def handle_info(:scan_poll, socket), do: {:noreply, socket}
+  def handle_info({:timeout, _ref, :scan_poll}, socket), do: {:noreply, socket}
 
   def handle_info(_msg, socket), do: {:noreply, socket}
 
@@ -511,6 +514,10 @@ defmodule UniversalProxyWeb.BluetoothLive do
 
   defp cancel_timer(nil), do: :ok
   defp cancel_timer(ref), do: Process.cancel_timer(ref)
+
+  # `:erlang.start_timer/3` delivers `{:timeout, ref, :scan_poll}`, so each
+  # tick names the timer it came from (see the `:scan_poll` handler).
+  defp schedule_scan_poll, do: :erlang.start_timer(@scan_poll_ms, self(), :scan_poll)
 
   defp run_setter(socket, fun) do
     case fun.() do

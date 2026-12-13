@@ -345,9 +345,9 @@ defmodule UniversalProxy.Display.Model do
   @spec milkdrop_yield?(t()) :: boolean()
   def milkdrop_yield?(%__MODULE__{milkdrop: %{yield: yield?}}), do: yield?
 
-  @doc "Whether a party is on."
+  # Whether a party is on.
   @spec party_on?(t()) :: boolean()
-  def party_on?(%__MODULE__{party: party}), do: is_map(party)
+  defp party_on?(%__MODULE__{party: party}), do: is_map(party)
 
   @doc "The visualizer the screen shows: `:strip`, `:full` or `nil`."
   @spec viz_wanted(t()) :: viz()

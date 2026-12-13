@@ -338,9 +338,9 @@ defmodule UniversalProxy.Storage.Smbd do
     end
   end
 
-  @doc "Path of the generated config: `:conf`, else `<data_dir>/smb.conf`."
+  # Path of the generated config: `:conf`, else `<data_dir>/smb.conf`.
   @spec conf_path(keyword()) :: String.t()
-  def conf_path(opts) do
+  defp conf_path(opts) do
     Keyword.get_lazy(opts, :conf, fn ->
       Path.join(Keyword.get(opts, :data_dir, @default_data_dir), "smb.conf")
     end)
@@ -636,13 +636,13 @@ defmodule UniversalProxy.Storage.Smbd do
     Enum.any?(candidates(opts, :smbd_paths, @smbd_candidates), &File.exists?/1)
   end
 
-  @doc "Resolved `smbd` binary; the first candidate when none exists."
+  # Resolved `smbd` binary; the first candidate when none exists.
   @spec smbd_path(keyword()) :: String.t()
-  def smbd_path(opts), do: resolve(candidates(opts, :smbd_paths, @smbd_candidates))
+  defp smbd_path(opts), do: resolve(candidates(opts, :smbd_paths, @smbd_candidates))
 
-  @doc "Resolved `smbpasswd` binary; the first candidate when none exists."
+  # Resolved `smbpasswd` binary; the first candidate when none exists.
   @spec smbpasswd_path(keyword()) :: String.t()
-  def smbpasswd_path(opts) do
+  defp smbpasswd_path(opts) do
     resolve(candidates(opts, :smbpasswd_paths, @smbpasswd_candidates))
   end
 

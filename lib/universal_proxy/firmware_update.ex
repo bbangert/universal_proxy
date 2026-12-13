@@ -354,8 +354,7 @@ defmodule UniversalProxy.FirmwareUpdate do
     end
   end
 
-  @doc false
-  def download_dir do
+  defp download_dir do
     if File.dir?("/data") do
       "/data"
     else
