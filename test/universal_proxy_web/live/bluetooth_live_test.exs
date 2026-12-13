@@ -451,4 +451,67 @@ defmodule UniversalProxyWeb.BluetoothLiveTest do
       assert Settings.tuya_adapter(Settings.get()) == @mesh_b
     end
   end
+
+  describe "pairing scan poll" do
+    alias UniversalProxy.Bluetooth.Settings
+
+    # A pairing modal scanning on the audio radio (@mesh_b), over the stub
+    # subsystem and an AudioManager whose scan starts cleanly.
+    setup %{conn: conn} do
+      start_subsystem([{"hci0", @mesh_a}, {"hci1", @mesh_b}])
+      :ok = UniversalProxy.Bluetooth.set_role(@mesh_b, :audio)
+      start_supervised!({Task.Supervisor, name: __MODULE__.AudioTasks})
+
+      start_supervised!(
+        {UniversalProxy.Bluetooth.AudioManager,
+         conn: nil,
+         ops: PairedSpeakerOps,
+         settings: Settings,
+         task_supervisor: __MODULE__.AudioTasks,
+         reconnect_on_boot: false}
+      )
+
+      {:ok, view, _html} = live(conn, "/bluetooth")
+      render_click(view, "open_pair", %{})
+      render_click(view, "start_pair_scan", %{})
+      %{view: view}
+    end
+
+    defp pairing(view), do: :sys.get_state(view.pid).socket.assigns.pairing
+
+    test "a cancelled timer's already-delivered tick is dropped", %{view: view} do
+      %{phase: :scanning, poll_ref: old} = pairing(view)
+
+      # Re-entering the scan cancels `old` and arms a new timer; then the
+      # tick `old` had already delivered arrives.
+      render_click(view, "start_pair_scan", %{})
+      %{poll_ref: current} = pairing(view)
+      assert current != old
+
+      send(view.pid, {:timeout, old, :scan_poll})
+      render(view)
+
+      # Nothing rescheduled: the current timer is still the only one armed.
+      assert %{phase: :scanning, poll_ref: ^current} = pairing(view)
+      assert is_integer(:erlang.read_timer(current))
+    end
+
+    test "the current tick refreshes and arms exactly one successor", %{view: view} do
+      %{phase: :scanning, poll_ref: current} = pairing(view)
+
+      # Deliver the current timer's tick now instead of waiting for it.
+      assert is_integer(:erlang.cancel_timer(current))
+      send(view.pid, {:timeout, current, :scan_poll})
+      render(view)
+
+      assert %{phase: :scanning, poll_ref: next} = pairing(view)
+      assert is_reference(next) and next != current
+      assert is_integer(:erlang.read_timer(next))
+
+      # A second copy of the same tick is now stale: no further successor.
+      send(view.pid, {:timeout, current, :scan_poll})
+      render(view)
+      assert %{poll_ref: ^next} = pairing(view)
+    end
+  end
 end
