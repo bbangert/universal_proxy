@@ -168,11 +168,9 @@ defmodule UniversalProxy.System do
 
   # -- Uptime ---------------------------------------------------------
 
-  @doc """
-  Seconds since the BEAM started (a proxy for device uptime).
-  """
+  # Seconds since the BEAM started (a proxy for device uptime).
   @spec uptime_seconds() :: non_neg_integer()
-  def uptime_seconds do
+  defp uptime_seconds do
     {ms, _} = :erlang.statistics(:wall_clock)
     div(ms, 1000)
   end

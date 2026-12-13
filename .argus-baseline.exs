@@ -361,5 +361,23 @@
       "UniversalProxy.ESPHome.EntityProvider starts before UniversalProxy.LedStream.Store under UniversalProxy.Application, yet depends on it. During startup, UniversalProxy.ESPHome.EntityProvider can run while UniversalProxy.LedStream.Store is not yet alive — calls into it fail until the tree finishes booting.",
     reason:
       "Deliberate order: the LedStream subtree must start after ESPHome.Supervisor (its Hub needs the Commander up). The provider only reads and writes the LED stream receiver switch through LedStream.Store's catch :exit API inside its safe/2 wrapper, so a Store not yet alive (or down) reads as missing_state (HA: unavailable) and a write is refused and logged, never a crash; the provider reads it again on a backoff (1 s doubling to 30 s) until the Store answers. Covered by entity_provider_switch_test (Store not up yet at boot, Store down and back)."
+  },
+  %{
+    analysis: "unread_parameter",
+    file: "lib/universal_proxy/tuya_mesh/led_override.ex",
+    title: "Parameter nothing reads",
+    detail:
+      "UniversalProxy.TuyaMesh.LedOverride.job_outcome/6 only hands its parameter 2 on, and nothing it reaches reads it: what its callers give it does nothing.",
+    reason:
+      "False positive: parameter 2 is `fx`, the effects accumulator threaded through every event/4 handler. job_outcome/6 returns it as `{t, fx}` and restore_done/5 -> maybe_answer/3 prepend `{:answer, reply_to, result}` to it; handle/3 reverses the returned list and returns it as the effects its caller executes (see the `{t, fx} = event(t, event, now, [])` pipeline). It is the function's output, not dead input."
+  },
+  %{
+    analysis: "private_candidate",
+    file: "lib/universal_proxy_web/router.ex",
+    title: "Export only its module calls",
+    detail:
+      "Only templates or a macro's code in its module call UniversalProxyWeb.Router.put_content_security_policy/2.",
+    reason:
+      "Deliberately public: it is a function plug in the :browser pipeline, invoked from the code Phoenix.Router's pipeline macro generates (Plug.Builder). Made private, dialyzer reports it as an unused function (unused_fun) and fails the CI gate, so it stays a documented def."
   }
 ]

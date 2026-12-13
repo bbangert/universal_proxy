@@ -129,9 +129,8 @@ defmodule UniversalProxy.Cec do
   def volume_link?(%{cec_volume: value}, _default) when is_boolean(value), do: value
   def volume_link?(_output, default), do: default
 
-  @doc false
   @spec default_volume_link() :: boolean()
-  def default_volume_link do
+  defp default_volume_link do
     :universal_proxy
     |> Application.get_env(__MODULE__, [])
     |> Keyword.get(:volume_link, true)
@@ -239,7 +238,7 @@ defmodule UniversalProxy.Cec do
   count), and comes back as `result.step` so the caller can pass it in
   next time.
 
-  Options, besides those of `user_control/3` and `audio_status/2`:
+  Options, besides those of `volume_up/2` and `audio_status/2`:
 
     * `:step` - the receiver's step from an earlier run, so the first
       press is already planned (default: 1 until a press is observed).
@@ -303,17 +302,15 @@ defmodule UniversalProxy.Cec do
   @spec volume_down(dev(), keyword()) :: :ok | {:error, error()}
   def volume_down(dev, opts \\ []), do: user_control(dev, :volume_down, opts)
 
-  @doc "Toggle the receiver's mute."
+  # Toggle the receiver's mute.
   @spec mute(dev(), keyword()) :: :ok | {:error, error()}
-  def mute(dev, opts \\ []), do: user_control(dev, :mute, opts)
+  defp mute(dev, opts), do: user_control(dev, :mute, opts)
 
-  @doc """
-  Press and release one remote-control key on the receiver: `:volume_up`,
-  `:volume_down`, `:mute`, `:power_on`, `:power_off`, or any
-  `Circuits.CEC.Message.ui_command/1` name.
-  """
+  # Press and release one remote-control key on the receiver: `:volume_up`,
+  # `:volume_down`, `:mute`, `:power_on`, `:power_off`, or any
+  # `Circuits.CEC.Message.ui_command/1` name.
   @spec user_control(dev(), atom(), keyword()) :: :ok | {:error, error()}
-  def user_control(dev, key, opts \\ []) when is_atom(key) do
+  defp user_control(dev, key, opts) when is_atom(key) do
     key = Map.get(@ui_keys, key, key)
     with_adapter(dev, &Adapter.user_control(&1, to(opts), key, call_opts(opts)))
   end

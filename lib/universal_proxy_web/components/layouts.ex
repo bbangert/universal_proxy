@@ -30,9 +30,8 @@ defmodule UniversalProxyWeb.Layouts do
     """
   end
 
-  @doc false
   @spec active_tab?(String.t(), String.t()) :: boolean()
-  def active_tab?(current, path),
+  defp active_tab?(current, path),
     do: current == path or (path != "/" and String.starts_with?(current, path <> "/"))
 
   @doc "Render flash messages."

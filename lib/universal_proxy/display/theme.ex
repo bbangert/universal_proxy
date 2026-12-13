@@ -81,9 +81,9 @@ defmodule UniversalProxy.Display.Theme do
   @spec luminance(rgb()) :: float()
   def luminance({r, g, b}), do: 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
 
-  @doc "`a` blended towards `b` by `t` (0.0 = `a`, 1.0 = `b`)."
+  # `a` blended towards `b` by `t` (0.0 = `a`, 1.0 = `b`).
   @spec blend(rgb(), rgb(), float()) :: rgb()
-  def blend({r1, g1, b1}, {r2, g2, b2}, t) do
+  defp blend({r1, g1, b1}, {r2, g2, b2}, t) do
     mix = fn x, y -> round(x + (y - x) * t) end
     {mix.(r1, r2), mix.(g1, g2), mix.(b1, b2)}
   end

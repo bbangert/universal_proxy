@@ -47,13 +47,11 @@ defmodule UniversalProxy.Audio.PairingToken do
     end
   end
 
-  @doc """
-  Validate raw file contents as a token: surrounding whitespace is
-  trimmed, and the result must start with `"SP:"`, be at most 127 bytes,
-  and hold only printable ASCII.
-  """
+  # Validate raw file contents as a token: surrounding whitespace is
+  # trimmed, and the result must start with `"SP:"`, be at most 127 bytes,
+  # and hold only printable ASCII.
   @spec validate(binary()) :: {:ok, String.t()} | {:error, :unavailable}
-  def validate(data) when is_binary(data) do
+  defp validate(data) when is_binary(data) do
     token = String.trim(data)
 
     if byte_size(token) in 4..@max_bytes//1 and match?("SP:" <> _, token) and

@@ -1071,9 +1071,8 @@ defmodule UniversalProxy.ESPHome.EntityProvider do
 
   defp poll_update_value(sources, _cached), do: read_update_value(sources)
 
-  @doc false
   @spec read_update_value(map()) :: map() | nil
-  def read_update_value(sources) do
+  defp read_update_value(sources) do
     case safe(sources.fw_update, {:error, :unavailable}) do
       {:ok, fw_state} ->
         update_value(fw_state, safe(sources.fw_version, nil), safe(sources.fw_repo, nil))
@@ -1083,19 +1082,17 @@ defmodule UniversalProxy.ESPHome.EntityProvider do
     end
   end
 
-  @doc """
-  Fold a `{:fw_update_progress, payload}` event into the cached update
-  value without touching the Updater.
-
-  Only the progress-bar fields move; versions and release notes are
-  carried over from the last full read, since the payload doesn't carry
-  them. With no cached value there is nothing to merge into, so the
-  entity stays `missing_state` until the next full read.
-  """
+  # Fold a `{:fw_update_progress, payload}` event into the cached update
+  # value without touching the Updater.
+  #
+  # Only the progress-bar fields move; versions and release notes are
+  # carried over from the last full read, since the payload doesn't carry
+  # them. With no cached value there is nothing to merge into, so the
+  # entity stays `missing_state` until the next full read.
   @spec apply_progress(map() | nil, map()) :: map() | nil
-  def apply_progress(nil, _payload), do: nil
+  defp apply_progress(nil, _payload), do: nil
 
-  def apply_progress(value, payload) when is_map(value) do
+  defp apply_progress(value, payload) when is_map(value) do
     pct = Map.get(payload, :pct)
     in_progress? = Map.get(payload, :phase) in @in_progress_phases
 

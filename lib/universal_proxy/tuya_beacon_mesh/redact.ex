@@ -131,27 +131,22 @@ defmodule UniversalProxy.TuyaBeaconMesh.Redact do
     Enum.map([:type, :module, :new_index, :new_uniq], &Function.info(fun, &1))
   end
 
-  @doc """
-  A request (the body of a call, cast or plain message) with the second
-  element of one tagged in `tags` redacted by position, then `term/1`.
-  """
+  # A request (the body of a call, cast or plain message) with the second
+  # element of one tagged in `tags` redacted by position, then `term/1`.
   @spec request(term(), [atom()]) :: term()
-  def request(request, tags \\ [])
-
-  def request(request, tags) when is_tuple(request) and tuple_size(request) >= 2 do
+  defp request(request, tags) when is_tuple(request) and tuple_size(request) >= 2 do
     if elem(request, 0) in tags,
       do: request |> put_elem(1, :redacted) |> term(),
       else: term(request)
   end
 
-  def request(request, _tags), do: term(request)
+  defp request(request, _tags), do: term(request)
 
-  @doc "A mailbox message (a call, a cast, or anything else) through `request/2`."
+  # A mailbox message (a call, a cast, or anything else) through `request/2`.
   @spec message(term(), [atom()]) :: term()
-  def message(message, tags \\ [])
-  def message({:"$gen_call", from, req}, tags), do: {:"$gen_call", from, request(req, tags)}
-  def message({:"$gen_cast", req}, tags), do: {:"$gen_cast", request(req, tags)}
-  def message(other, tags), do: request(other, tags)
+  defp message({:"$gen_call", from, req}, tags), do: {:"$gen_call", from, request(req, tags)}
+  defp message({:"$gen_cast", req}, tags), do: {:"$gen_cast", request(req, tags)}
+  defp message(other, tags), do: request(other, tags)
 
   @doc """
   A gen_server `format_status/1` built on `term/1`; `tags` as in
@@ -170,17 +165,17 @@ defmodule UniversalProxy.TuyaBeaconMesh.Redact do
     end)
   end
 
-  @doc "A crash reason with its stack cut to arities and its terms redacted."
+  # A crash reason with its stack cut to arities and its terms redacted.
   @spec reason(term()) :: term()
-  def reason({reason, [_ | _] = stack} = full) do
+  defp reason({reason, [_ | _] = stack} = full) do
     if proper_list?(stack), do: {term(reason), stack(stack)}, else: term(full)
   end
 
-  def reason(reason), do: term(reason)
+  defp reason(reason), do: term(reason)
 
-  @doc "Stack frames without their arguments."
+  # Stack frames without their arguments.
   @spec stack(list()) :: list()
-  def stack(stack) when is_list(stack), do: Enum.map(stack, &arity_frame/1)
+  defp stack(stack) when is_list(stack), do: Enum.map(stack, &arity_frame/1)
 
   @doc """
   Runs `fun`, re-raising anything it raises, throws or exits as a key-free

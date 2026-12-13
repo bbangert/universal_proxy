@@ -85,17 +85,15 @@ defmodule UniversalProxy.TuyaMesh.Redact do
   def unseal(sealed) when is_function(sealed, 0), do: sealed.()
   def unseal(other), do: other
 
-  @doc """
-  A request (the body of a call, cast or plain message) with the inventory
-  of an inventory-carrying request redacted by position, then `term/1`.
-  """
+  # A request (the body of a call, cast or plain message) with the inventory
+  # of an inventory-carrying request redacted by position, then `term/1`.
   @spec request(term()) :: term()
-  def request({tag, _inventory}) when tag in @inventory_requests, do: {tag, :redacted}
+  defp request({tag, _inventory}) when tag in @inventory_requests, do: {tag, :redacted}
 
-  def request({tag, _inventory, rest}) when tag in @inventory_requests,
+  defp request({tag, _inventory, rest}) when tag in @inventory_requests,
     do: {tag, :redacted, term(rest)}
 
-  def request(other), do: term(other)
+  defp request(other), do: term(other)
 
   @doc "A mailbox message (a call, a cast, or anything else) through `request/1`."
   @spec message(term()) :: term()
@@ -117,16 +115,16 @@ defmodule UniversalProxy.TuyaMesh.Redact do
     end)
   end
 
-  @doc "A crash reason with its stack cut to arities and its terms redacted."
+  # A crash reason with its stack cut to arities and its terms redacted.
   @spec reason(term()) :: term()
-  def reason({reason, [_ | _] = stack}) when is_list(stack),
+  defp reason({reason, [_ | _] = stack}) when is_list(stack),
     do: {term(reason), stack(stack)}
 
-  def reason(reason), do: term(reason)
+  defp reason(reason), do: term(reason)
 
-  @doc "Stack frames without their arguments."
+  # Stack frames without their arguments.
   @spec stack(list()) :: list()
-  def stack(stack), do: Enum.map(stack, &arity_frame/1)
+  defp stack(stack), do: Enum.map(stack, &arity_frame/1)
 
   @doc """
   Runs `fun`, re-raising anything it raises, throws or exits as a key-free

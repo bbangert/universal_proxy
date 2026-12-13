@@ -86,15 +86,13 @@ defmodule UniversalProxyWeb.Components.Storage do
     }
   end
 
-  @doc """
-  The row/drawer status badge for a drive.
-
-  `Stale` (a mount the kernel is still detaching) outranks everything: the
-  mount point cannot be trusted while it is set. A share error is next,
-  since it is the one state a user has to act on.
-  """
+  # The row/drawer status badge for a drive.
+  #
+  # `Stale` (a mount the kernel is still detaching) outranks everything: the
+  # mount point cannot be trusted while it is set. A share error is next,
+  # since it is the one state a user has to act on.
   @spec drive_status(map(), map(), boolean(), boolean()) :: %{label: String.t(), variant: atom()}
-  def drive_status(drive, storage, ejected?, first?) do
+  defp drive_status(drive, storage, ejected?, first?) do
     mount = if first?, do: mount_for(storage, drive), else: nil
 
     cond do
@@ -126,8 +124,7 @@ defmodule UniversalProxyWeb.Components.Storage do
   # `Storage.Probe` reads capacity and identity out of sysfs block
   # attributes, which carry no vendor/model strings — so the row is named
   # generically and identified by its USB ids and bus path.
-  @doc false
-  def drive_display_name(_drive), do: "USB drive"
+  defp drive_display_name(_drive), do: "USB drive"
 
   defp drive_detail(drive) do
     [vidpid(drive), size_label(drive)]
@@ -135,22 +132,22 @@ defmodule UniversalProxyWeb.Components.Storage do
     |> Enum.join(" · ")
   end
 
-  @doc "`VID:PID` of the drive's USB bridge, uppercase hex, or `nil`."
+  # `VID:PID` of the drive's USB bridge, uppercase hex, or `nil`.
   @spec vidpid(map()) :: String.t() | nil
-  def vidpid(%{vendor_id: vid, product_id: pid}) when is_integer(vid) and is_integer(pid) do
+  defp vidpid(%{vendor_id: vid, product_id: pid}) when is_integer(vid) and is_integer(pid) do
     "#{hex4(vid)}:#{hex4(pid)}"
   end
 
-  def vidpid(_drive), do: nil
+  defp vidpid(_drive), do: nil
 
   defp hex4(id), do: id |> Integer.to_string(16) |> String.upcase() |> String.pad_leading(4, "0")
 
-  @doc "Decimal-GB size label (`\"931 GB\"`), or `nil` when unknown."
+  # Decimal-GB size label (`"931 GB"`), or `nil` when unknown.
   @spec size_label(map()) :: String.t() | nil
-  def size_label(%{size_bytes: bytes}) when is_integer(bytes) and bytes > 0,
+  defp size_label(%{size_bytes: bytes}) when is_integer(bytes) and bytes > 0,
     do: "#{gb(bytes)} GB"
 
-  def size_label(_drive), do: nil
+  defp size_label(_drive), do: nil
 
   # One decimal below 100 GB, whole numbers above — the design's fmtGB.
   defp gb(bytes) do
@@ -161,34 +158,30 @@ defmodule UniversalProxyWeb.Components.Storage do
       else: :erlang.float_to_binary(value, decimals: 1)
   end
 
-  @doc """
-  Filesystem badge label + variant.
-
-  A non-journalled filesystem is a `warning`: it works, but a backup
-  target that can be left inconsistent by a power cut is worth flagging.
-  `nil` is "not sniffed" (drives past the first), distinct from `:unknown`.
-  """
+  # Filesystem badge label + variant.
+  #
+  # A non-journalled filesystem is a `warning`: it works, but a backup
+  # target that can be left inconsistent by a power cut is worth flagging.
+  # `nil` is "not sniffed" (drives past the first), distinct from `:unknown`.
   @spec fs_badge(atom()) :: %{label: String.t(), variant: atom(), journalled?: boolean()}
-  def fs_badge(:ext4), do: %{label: "ext4", variant: :success, journalled?: true}
-  def fs_badge(:exfat), do: %{label: "exFAT", variant: :warning, journalled?: false}
-  def fs_badge(:ntfs3), do: %{label: "NTFS", variant: :warning, journalled?: false}
-  def fs_badge(:vfat), do: %{label: "FAT", variant: :warning, journalled?: false}
-  def fs_badge(:unknown), do: %{label: "Unrecognised", variant: :neutral, journalled?: true}
-  def fs_badge(_not_sniffed), do: %{label: "Not checked", variant: :neutral, journalled?: true}
+  defp fs_badge(:ext4), do: %{label: "ext4", variant: :success, journalled?: true}
+  defp fs_badge(:exfat), do: %{label: "exFAT", variant: :warning, journalled?: false}
+  defp fs_badge(:ntfs3), do: %{label: "NTFS", variant: :warning, journalled?: false}
+  defp fs_badge(:vfat), do: %{label: "FAT", variant: :warning, journalled?: false}
+  defp fs_badge(:unknown), do: %{label: "Unrecognised", variant: :neutral, journalled?: true}
+  defp fs_badge(_not_sniffed), do: %{label: "Not checked", variant: :neutral, journalled?: true}
 
-  @doc """
-  Whether the filesystem on show was left dirty by an unclean unmount.
-
-  While something is mounted the mount's own verdict is the only one that
-  counts: `Storage.Server` reads the dirty bit before mounting and carries
-  that reading on the mount record, because the FAT/exFAT drivers hold the
-  bit set for the whole life of a writable mount. An adopted mount was
-  never sniffed and stays `nil` — not known, and not shown as dirty. With
-  nothing mounted, the drive's own sniffed partitions answer.
-  """
+  # Whether the filesystem on show was left dirty by an unclean unmount.
+  #
+  # While something is mounted the mount's own verdict is the only one that
+  # counts: `Storage.Server` reads the dirty bit before mounting and carries
+  # that reading on the mount record, because the FAT/exFAT drivers hold the
+  # bit set for the whole life of a writable mount. An adopted mount was
+  # never sniffed and stays `nil` — not known, and not shown as dirty. With
+  # nothing mounted, the drive's own sniffed partitions answer.
   @spec fs_dirty?(map() | nil, map()) :: boolean()
-  def fs_dirty?(mount, _drive) when is_map(mount), do: Map.get(mount, :dirty?) == true
-  def fs_dirty?(_mount, drive), do: sniffed_dirty?(drive)
+  defp fs_dirty?(mount, _drive) when is_map(mount), do: Map.get(mount, :dirty?) == true
+  defp fs_dirty?(_mount, drive), do: sniffed_dirty?(drive)
 
   defp sniffed_dirty?(drive) do
     [drive | drive |> Map.get(:partitions, []) |> List.wrap()]
@@ -196,10 +189,10 @@ defmodule UniversalProxyWeb.Components.Storage do
     |> Enum.any?(&(Map.get(&1, :dirty?) == true))
   end
 
-  @doc "The hostname for HA's \"Server\" field, from the advertised hostname."
+  # The hostname for HA's "Server" field, from the advertised hostname.
   @spec server_host(String.t() | nil) :: String.t()
-  def server_host(host) when is_binary(host) and host != "", do: host
-  def server_host(_host), do: "universal-proxy"
+  defp server_host(host) when is_binary(host) and host != "", do: host
+  defp server_host(_host), do: "universal-proxy"
 
   @doc "The folder mapping as shown to the user (`\"/\"` reads as the drive root)."
   @spec folder_label(String.t() | nil) :: String.t()
@@ -598,11 +591,9 @@ defmodule UniversalProxyWeb.Components.Storage do
       trimmed not in siblings
   end
 
-  @doc """
-  Breadcrumb segments for `path` as `{label, path}` pairs, root first.
-  """
+  # Breadcrumb segments for `path` as `{label, path}` pairs, root first.
   @spec crumbs(String.t()) :: [{String.t(), String.t()}]
-  def crumbs(path) do
+  defp crumbs(path) do
     segments =
       path
       |> String.split("/", trim: true)
@@ -612,10 +603,10 @@ defmodule UniversalProxyWeb.Components.Storage do
     [{"drive", @root_folder} | segments]
   end
 
-  @doc "Append `name` to drive-relative `path`."
+  # Append `name` to drive-relative `path`.
   @spec join_folder(String.t(), String.t()) :: String.t()
-  def join_folder(path, name) when path in [@root_folder, ""], do: name
-  def join_folder(path, name), do: "#{path}/#{name}"
+  defp join_folder(path, name) when path in [@root_folder, ""], do: name
+  defp join_folder(path, name), do: "#{path}/#{name}"
 
   attr(:chooser, :map, required: true)
 

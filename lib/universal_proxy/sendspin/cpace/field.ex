@@ -50,9 +50,9 @@ defmodule UniversalProxy.Sendspin.CPace.Field do
   @spec p() :: pos_integer()
   def p, do: @p
 
-  @doc "`base^exp mod p`."
+  # `base^exp mod p`.
   @spec pow(non_neg_integer(), non_neg_integer()) :: non_neg_integer()
-  def pow(base, exp) when base >= 0 and exp >= 0 do
+  defp pow(base, exp) when base >= 0 and exp >= 0 do
     :crypto.mod_pow(base, exp, @p) |> :binary.decode_unsigned()
   end
 
