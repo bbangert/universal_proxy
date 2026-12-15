@@ -93,6 +93,83 @@ defmodule UniversalProxyWeb.Components.HaLowTest do
       assert %{text: "Connecting…"} = HaLow.status(running(mode: :client, network: :none))
     end
 
+    test "client link from the supplicant" do
+      client = %{
+        ssid: "Barn",
+        state: :completed,
+        bssid: "0c:bf:74:00:00:09",
+        rssi: -52,
+        ip: "192.168.1.50"
+      }
+
+      assert %{
+               label: "Connected",
+               text: "Connected to Barn",
+               detail: "Connected to 0c:bf:74:00:00:09 · -52 dBm · IP address 192.168.1.50"
+             } = HaLow.status(running(mode: :client, network: :dhcp, client: client))
+
+      # Associated but Ethernet-preferred: link only, with the link shown.
+      assert %{label: "Link only", detail: "Connected to 0c:bf:74:00:00:09 · -52 dBm"} =
+               HaLow.status(
+                 running(
+                   mode: :client,
+                   network: {:link_only, :ethernet_preferred},
+                   client: %{client | ip: nil}
+                 )
+               )
+
+      # Not associated: connecting, whatever the addressing says.
+      for {state, detail} <- [
+            {:scanning, "Scanning for the network"},
+            {:associating, "Joining"},
+            {:four_way_handshake, "Authenticating"},
+            {:disconnected, "Not connected"},
+            {:unknown, nil}
+          ] do
+        assert %{label: "Connecting", text: "Connecting to Barn…", detail: ^detail} =
+                 HaLow.status(
+                   running(
+                     mode: :client,
+                     network: {:link_only, :ethernet_preferred},
+                     client: %{client | state: state, bssid: nil, rssi: nil}
+                   )
+                 )
+      end
+    end
+
+    test "associated without an address yet is still connecting" do
+      client = %{ssid: "Barn", state: :completed, bssid: "0c:bf:74:00:00:09", rssi: -52, ip: nil}
+
+      assert %{
+               label: "Connecting",
+               detail: "Connected to 0c:bf:74:00:00:09 · -52 dBm · waiting for an IP address"
+             } = HaLow.status(running(mode: :client, network: :dhcp, client: client))
+    end
+
+    test "connected_stations/1 lists only authorized stations" do
+      authorized = %{mac: "00:3c:b7:a0:d4:68", authorized?: true}
+      joining = %{mac: "00:3c:b7:a0:d4:69", authorized?: false}
+
+      assert HaLow.connected_stations([authorized, joining]) == [authorized]
+
+      assert HaLow.connected_stations([%{mac: "00:3c:b7:a0:d4:70"}]) == [
+               %{mac: "00:3c:b7:a0:d4:70"}
+             ]
+
+      assert HaLow.connected_stations([]) == []
+      assert HaLow.connected_stations(nil) == nil
+    end
+
+    test "client_link/1" do
+      assert HaLow.client_link(nil) == nil
+      assert HaLow.client_link(%{state: nil}) == nil
+      assert HaLow.client_link(%{state: :scanning, bssid: "aa:bb:cc:dd:ee:ff"}) == nil
+      assert HaLow.client_link(%{state: :completed, bssid: nil, rssi: -40}) == "Connected"
+
+      assert HaLow.client_link(%{state: :completed, bssid: "aa:bb:cc:dd:ee:ff", rssi: nil}) ==
+               "Connected to aa:bb:cc:dd:ee:ff"
+    end
+
     test "client link-only while wired" do
       assert %{text: "Ethernet preferred — link only, no IP"} =
                HaLow.status(
@@ -177,7 +254,7 @@ defmodule UniversalProxyWeb.Components.HaLowTest do
 
     test "station helpers tolerate missing keys" do
       assert HaLow.station_signal(%{}) == "—"
-      assert HaLow.station_signal(%{rssi: -52}) == "-52 dBm"
+      assert HaLow.station_signal(%{signal_dbm: -52}) == "-52 dBm"
       assert HaLow.station_connected(%{}) == "—"
       assert HaLow.station_connected(%{connected_secs: 42}) == "42s"
       assert HaLow.station_connected(%{connected_secs: 125}) == "2m 5s"

@@ -146,6 +146,18 @@ defmodule UniversalProxy.HaLow.Server do
   daemon does: it is deleted whenever the daemon stops or exits (every
   start renders it again), and stale ones are deleted at start.
 
+  ## Status
+
+  While a daemon runs, its control socket is read every
+  `:status_interval_ms` (first after `:status_first_ms`) by
+  `UniversalProxy.HaLow.StatusPoll` in a task under the task supervisor
+  (alongside, not in, the job slot), each command bounded by
+  `:cli_timeout_ms`: `ap.stations` (AP) or the client's `state`, `bssid`,
+  `rssi` and, without DHCP, the supplicant's `ip`. They stay `nil` until
+  a read succeeds, go back to `nil` when one fails, and are dropped with
+  any read in flight whenever the daemon stops or changes (mode, netdev,
+  restart). `poll_status/2` reads now.
+
   ## State broadcast
 
   `{:halow_state, payload}` on `"halow:state"`, only when the payload
@@ -173,9 +185,11 @@ defmodule UniversalProxy.HaLow.Server do
       `:backoff_base_ms`, `:backoff_max_ms`, `:fast_failure_ms`,
       `:max_fast_failures`, `:log_lines`, `:regdom_flap_max`,
       `:regdom_flap_window_ms`, `:regdom_flap_backoff_ms`.
+    * `:status_interval_ms`, `:status_first_ms`, `:cli_timeout_ms`.
     * `:subscribe_uevents?` — `false` skips the uevent subscription.
-    * `:start_timer` — `false` disables the initial pass and the poll;
-      tests drive passes with `check_now/1`.
+    * `:start_timer` — `false` disables the initial pass, the poll and the
+      status reads; tests drive passes with `check_now/1` and reads with
+      `poll_status/2`.
   """
 
   use GenServer
@@ -193,6 +207,7 @@ defmodule UniversalProxy.HaLow.Server do
     Runner,
     Settings,
     Station,
+    StatusPoll,
     Supplicant
   }
 
@@ -220,6 +235,11 @@ defmodule UniversalProxy.HaLow.Server do
   @policy_refresh_ms 5_000
   @job_timeout_ms 60_000
   @call_timeout_ms 1_000
+  # Status reads through the daemons' control sockets. Kept slow on
+  # purpose: the adapter has wedged under frequent traffic.
+  @status_interval_ms 15_000
+  @status_first_ms 2_000
+  @cli_timeout_ms 3_000
 
   @type daemon :: :stopped | :starting | :running | {:error, term()}
 
@@ -348,7 +368,21 @@ defmodule UniversalProxy.HaLow.Server do
             crashloop?: false,
             # Daemon output: the live tail (tagged by token), and the lines
             # of the last exit.
-            log: %{token: nil, tail: [], last: []}
+            log: %{token: nil, tail: [], last: []},
+            # The control-socket status poll (see "Status" in the moduledoc):
+            # `key` is the `{daemon pid, mode, ifname}` it reads, `task` the
+            # read in flight, `waiters` the `poll_status/2` callers.
+            status: %{
+              interval_ms: @status_interval_ms,
+              first_ms: @status_first_ms,
+              cli_timeout_ms: @cli_timeout_ms,
+              key: nil,
+              timer: nil,
+              task: nil,
+              waiters: [],
+              link: nil,
+              stations: nil
+            }
 
   # -- Client API --
 
@@ -369,6 +403,16 @@ defmodule UniversalProxy.HaLow.Server do
   @doc "Run a convergence pass now. Tests use this instead of timers."
   @spec check_now(GenServer.server()) :: :ok
   def check_now(server \\ __MODULE__), do: GenServer.call(server, :check_now)
+
+  @doc """
+  Read the running daemon's status now, outside the interval. Returns
+  once the read is applied (`:ok`), `:not_running` when no daemon runs,
+  or `:error` when the read's task could not be started. The read itself
+  runs in a task, so the server stays responsive.
+  """
+  @spec poll_status(GenServer.server(), timeout()) :: :ok | :not_running | :error
+  def poll_status(server \\ __MODULE__, timeout \\ 15_000),
+    do: GenServer.call(server, :poll_status, timeout)
 
   @doc "The PubSub topic the payload is broadcast on."
   @spec topic() :: String.t()
@@ -451,7 +495,13 @@ defmodule UniversalProxy.HaLow.Server do
       supported?: Keyword.get(opts, :supported?, true),
       subscribe_uevents?: Keyword.get(opts, :subscribe_uevents?, true),
       auto?: Keyword.get(opts, :start_timer, true),
-      fp_key: :crypto.strong_rand_bytes(32)
+      fp_key: :crypto.strong_rand_bytes(32),
+      status: %{
+        %__MODULE__{}.status
+        | interval_ms: Keyword.get(opts, :status_interval_ms, @status_interval_ms),
+          first_ms: Keyword.get(opts, :status_first_ms, @status_first_ms),
+          cli_timeout_ms: Keyword.get(opts, :cli_timeout_ms, @cli_timeout_ms)
+      }
     }
 
     timeout = state.limits.call_timeout_ms
@@ -495,6 +545,23 @@ defmodule UniversalProxy.HaLow.Server do
   @impl true
   def handle_call(:get_state, _from, state), do: {:reply, payload(state), state}
   def handle_call(:check_now, _from, state), do: {:reply, :ok, converge(state)}
+
+  def handle_call(:poll_status, from, %{status: %{key: key}} = state) when key != nil do
+    state = start_status_read(state)
+
+    state = put_status(state, waiters: [from | state.status.waiters])
+
+    # No read could be started (the one in flight was dropped for it):
+    # nothing would ever answer the callers.
+    if state.status.task do
+      {:noreply, state}
+    else
+      for waiter <- state.status.waiters, do: GenServer.reply(waiter, :error)
+      {:noreply, put_status(state, waiters: [])}
+    end
+  end
+
+  def handle_call(:poll_status, _from, state), do: {:reply, :not_running, state}
 
   @impl true
   def handle_info({:halow_settings_changed, _redacted}, state) do
@@ -646,6 +713,24 @@ defmodule UniversalProxy.HaLow.Server do
     {:noreply, daemon_down(state, reason)}
   end
 
+  def handle_info({:status_poll, token}, %{status: %{timer: {_t, token}}} = state) do
+    # A read still running a whole interval later has failed: what an
+    # earlier one reported is no longer known.
+    state = if state.status.task, do: status_failed(state), else: state
+    {:noreply, state |> start_status_read() |> arm_status(state.status.interval_ms)}
+  end
+
+  def handle_info({ref, result}, %{status: %{task: %{ref: ref}}} = state)
+      when is_reference(ref) do
+    Process.demonitor(ref, [:flush])
+    {:noreply, status_done(state, result)}
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, reason}, %{status: %{task: %{ref: ref}}} = state) do
+    Logger.warning("HaLow: status read crashed: #{inspect(reason)}")
+    {:noreply, status_done(state, :failed)}
+  end
+
   def handle_info(_msg, state), do: {:noreply, state}
 
   # -- Convergence --
@@ -656,6 +741,7 @@ defmodule UniversalProxy.HaLow.Server do
   defp converge(state, before \\ nil) do
     before = before || payload(state)
     state = if state.job, do: state, else: do_converge(state)
+    state = sync_status(state)
     maybe_broadcast(state, before)
     state
   end
@@ -1689,6 +1775,130 @@ defmodule UniversalProxy.HaLow.Server do
     }
   end
 
+  # -- Status --
+
+  # The status read follows the daemon: a new `{pid, mode, ifname}` drops
+  # the old data and any read in flight, and (with timers on) arms the
+  # first read; no running daemon clears everything.
+  defp sync_status(state) do
+    key = status_key(state)
+
+    cond do
+      key == state.status.key ->
+        state
+
+      key == nil ->
+        drop_status(state)
+
+      true ->
+        state = put_status(drop_status(state), key: key)
+        if state.auto?, do: arm_status(state, state.status.first_ms), else: state
+    end
+  end
+
+  defp status_key(%{daemon: :running, daemon_pid: pid, config: %{mode: mode}} = state)
+       when is_pid(pid) and mode in [:ap, :client] do
+    case state.scan.netdev do
+      %{ifname: ifname} when is_binary(ifname) -> {pid, mode, ifname}
+      _ -> nil
+    end
+  end
+
+  defp status_key(_state), do: nil
+
+  defp drop_status(state) do
+    state = state |> cancel_status_timer() |> kill_status_read()
+    for from <- state.status.waiters, do: GenServer.reply(from, :not_running)
+    put_status(state, key: nil, waiters: [], link: nil, stations: nil)
+  end
+
+  defp arm_status(state, ms) do
+    state = cancel_status_timer(state)
+
+    if is_integer(ms) and ms > 0 do
+      token = make_ref()
+      put_status(state, timer: {Process.send_after(self(), {:status_poll, token}, ms), token})
+    else
+      state
+    end
+  end
+
+  defp cancel_status_timer(%{status: %{timer: {timer, _}}} = state) do
+    Process.cancel_timer(timer)
+    put_status(state, timer: nil)
+  end
+
+  defp cancel_status_timer(state), do: state
+
+  # A read still running at the next tick is overdue (every command in it
+  # has its own timeout): it is killed and a fresh one started.
+  defp start_status_read(%{status: %{key: {_pid, mode, ifname} = key}} = state) do
+    state = kill_status_read(state)
+    opts = status_opts(state)
+    fun = fn -> {key, StatusPoll.read(mode, ifname, opts)} end
+
+    case safe(fn -> Task.Supervisor.async_nolink(state.task_supervisor, fun) end, :status) do
+      %Task{ref: ref, pid: pid} -> put_status(state, task: %{ref: ref, pid: pid})
+      _ -> status_failed(state)
+    end
+  end
+
+  defp start_status_read(state), do: state
+
+  defp kill_status_read(%{status: %{task: %{ref: ref, pid: pid}}} = state) do
+    Process.demonitor(ref, [:flush])
+    safe(fn -> Task.Supervisor.terminate_child(state.task_supervisor, pid) end, :terminate)
+    put_status(state, task: nil)
+  end
+
+  defp kill_status_read(state), do: state
+
+  defp status_opts(state) do
+    [
+      runner: Runner.resolve(kmod_opts(state)),
+      daemon_opts: state.daemon_opts,
+      cli_timeout_ms: state.status.cli_timeout_ms
+    ]
+  end
+
+  # A read for another key (the daemon changed under it) is dropped.
+  defp status_done(state, result) do
+    before = payload(state)
+    state = put_status(state, task: nil)
+
+    state =
+      case result do
+        {key, %{mode: :ap, stations: stations}} when key == state.status.key ->
+          put_status(state, stations: stations)
+
+        {key, %{mode: :client, link: link}} when key == state.status.key ->
+          put_status(state, link: link)
+
+        :failed ->
+          put_status(state, link: nil, stations: nil)
+
+        _ ->
+          state
+      end
+
+    for from <- state.status.waiters, do: GenServer.reply(from, :ok)
+    state = put_status(state, waiters: [])
+    maybe_broadcast(state, before)
+    state
+  end
+
+  # A read that could not even start is a failed read: what an earlier one
+  # reported is no longer known.
+  defp status_failed(state) do
+    before = payload(state)
+    state = put_status(state, link: nil, stations: nil)
+    maybe_broadcast(state, before)
+    state
+  end
+
+  defp put_status(state, changes),
+    do: %{state | status: Map.merge(state.status, Map.new(changes))}
+
   # -- Payload --
 
   defp payload(state) do
@@ -1711,31 +1921,40 @@ defmodule UniversalProxy.HaLow.Server do
       daemon: state.daemon,
       regdom_flapping?: state.regdom.flap.flapping?,
       network: state.network,
-      ap: ap_payload(view),
-      client: client_payload(view, state.net.client_ip),
+      ap: ap_payload(view, state.status.stations),
+      client: client_payload(view, state.net.client_ip, state.status.link),
       last_log: state.log.last
     }
   end
 
-  defp ap_payload(%{mode: :ap, country: country, ap: ap}) do
+  defp ap_payload(%{mode: :ap, country: country, ap: ap}, stations) do
     %{
       ssid: ap.ssid,
       channel: ap.channel,
       op_class: Channels.op_class(country, ap.width_mhz),
       width_mhz: ap.width_mhz,
       freq_mhz: Channels.center_freq_mhz(country, ap.channel),
-      # Not reported yet (nil, unlike [] for "none connected").
-      stations: nil
+      # nil until a status read succeeds (unlike [] for "none connected").
+      stations: stations
     }
   end
 
-  defp ap_payload(_view), do: nil
+  defp ap_payload(_view, _stations), do: nil
 
-  defp client_payload(%{mode: :client, client: client}, ip) do
-    %{ssid: client.ssid, state: nil, bssid: nil, rssi: nil, ip: ip}
+  # `ip`: VintageNet's address while DHCP runs, else the supplicant's.
+  defp client_payload(%{mode: :client, client: client}, ip, link) do
+    link = link || %{state: nil, bssid: nil, rssi: nil, ip: nil}
+
+    %{
+      ssid: client.ssid,
+      state: link.state,
+      bssid: link.bssid,
+      rssi: link.rssi,
+      ip: ip || link.ip
+    }
   end
 
-  defp client_payload(_view, _ip), do: nil
+  defp client_payload(_view, _ip, _link), do: nil
 
   defp maybe_broadcast(state, before) do
     after_payload = payload(state)
