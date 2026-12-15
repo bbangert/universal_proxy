@@ -195,12 +195,19 @@ defmodule UniversalProxy.HaLow.ConfigTest do
       assert {:error, {:passphrase, :edge_space}} =
                Config.validate_ap(%{@ap | passphrase: "abcdefgh "})
 
-      for opt <- ["|mac=aa", "|vlanid=1", "|id=x"] do
-        assert {:error, {:passphrase, :reserved_sequence}} =
+      for opt <- ["|mac=aa", "|vlanid=1", "|id=x", "|pk=abc", "|", "a|b"] do
+        assert {:error, {:passphrase, :pipe}} =
                  Config.validate_ap(%{@ap | passphrase: "abcdefgh" <> opt})
+
+        assert {:error, {:passphrase, :pipe}} =
+                 Config.validate_client(%{
+                   ssid: "x",
+                   passphrase: "abcdefgh" <> opt,
+                   country: "US"
+                 })
       end
 
-      assert {:ok, _} = Config.validate_ap(%{@ap | passphrase: "ab|cd#ef gh'$"})
+      assert {:ok, _} = Config.validate_ap(%{@ap | passphrase: "abcd#ef gh'$"})
     end
   end
 
@@ -275,7 +282,7 @@ defmodule UniversalProxy.HaLow.ConfigTest do
       ap =
         Map.merge(@ap, %{
           ssid: "x\nchannel=1\r\nwpa=0",
-          passphrase: "a b|c#d=e'f$g",
+          passphrase: "a b#c;d=e'f$g",
           bridge: "br0"
         })
 
@@ -285,13 +292,13 @@ defmodule UniversalProxy.HaLow.ConfigTest do
       assert Enum.count(lines, &String.starts_with?(&1, "channel=")) == 1
       assert Enum.count(lines, &String.starts_with?(&1, "wpa=")) == 1
       assert "wpa=2" in lines
-      assert "sae_password=a b|c#d=e'f$g" in lines
+      assert "sae_password=a b#c;d=e'f$g" in lines
       assert "ssid2=#{Base.encode16("x\nchannel=1\r\nwpa=0", case: :lower)}" in lines
 
       client =
         %{
           ssid: "x\"\n}\nnetwork={",
-          passphrase: "a b|c#d=e'f$g",
+          passphrase: "a b#c;d=e'f$g",
           country: "US",
           ctrl_interface: "/r"
         }

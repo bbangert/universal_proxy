@@ -17,8 +17,9 @@ defmodule UniversalProxy.HaLow.Config do
     * Passphrases are printable ASCII (0x20-0x7E), 8-63 chars, with no
       leading or trailing space, no `"` and no `\\` (the wpa_supplicant
       value is quoted, and the same rule applies to hostapd so one
-      passphrase works in either role), and no `|mac=`, `|vlanid=` or
-      `|id=` (hostapd parses those as `sae_password` options).
+      passphrase works in either role), and no `|` at all (hostapd parses
+      `|mac=`, `|vlanid=`, `|id=`, `|pk=`... in `sae_password` as options,
+      and the set grows with hostapd versions).
     * `interface` and `bridge` match `[A-Za-z0-9_.-]{1,15}`;
       `ctrl_interface` is an absolute path without control characters,
       whitespace or `#`.
@@ -60,7 +61,6 @@ defmodule UniversalProxy.HaLow.Config do
   @max_sta_limit 32
   @name_re ~r/\A[A-Za-z0-9_.-]{1,15}\z/
   @path_re ~r/\A\/[A-Za-z0-9_.\/-]*\z/
-  @pass_options ["|mac=", "|vlanid=", "|id="]
 
   # -- Validation --
 
@@ -242,8 +242,8 @@ defmodule UniversalProxy.HaLow.Config do
       String.starts_with?(pass, " ") or String.ends_with?(pass, " ") ->
         {:error, {:passphrase, :edge_space}}
 
-      String.contains?(pass, @pass_options) ->
-        {:error, {:passphrase, :reserved_sequence}}
+      String.contains?(pass, "|") ->
+        {:error, {:passphrase, :pipe}}
 
       true ->
         {:ok, pass}

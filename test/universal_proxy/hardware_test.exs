@@ -26,6 +26,14 @@ defmodule UniversalProxy.HardwareTest do
       assert %{kind: :halow, vendor: "Morse Micro", chip: "MM8108", locked: true} = info
     end
 
+    test "the table entry and HaLow.Probe name the same adapter" do
+      ids = {UniversalProxy.HaLow.Probe.vendor_id(), UniversalProxy.HaLow.Probe.product_id()}
+
+      assert Enum.any?(Hardware.known_devices(), fn {vid, pid, info} ->
+               {vid, pid} == ids and info.kind == :halow
+             end)
+    end
+
     test "resolves to the :halow kind and label in a port row" do
       [port] =
         Hardware.list_ports(
