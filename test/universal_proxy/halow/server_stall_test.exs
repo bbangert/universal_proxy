@@ -301,6 +301,35 @@ defmodule UniversalProxy.HaLow.ServerStallTest do
     assert %{present?: true, radio: :ok} = Server.get_state(server)
   end
 
+  test "an adapter moved to another port during a reset is a replug, not a failure", ctx do
+    {server, cycle} = held_reset(ctx, :ap)
+    Fake.put(:enable, :dead)
+    other = Path.join(ctx.sys, "bus/usb/devices/1-1.4")
+    File.mkdir_p!(other)
+    File.write!(Path.join(other, "idVendor"), "325b\n")
+    File.write!(Path.join(other, "idProduct"), "8100\n")
+
+    capture_log(fn ->
+      ref = Process.monitor(cycle)
+      send(cycle, :release)
+      assert_receive {:DOWN, ^ref, :process, ^cycle, :normal}, 2_000
+      :ok = Server.check_now(server)
+    end)
+
+    assert %{present?: true, radio: :ok} = Server.get_state(server)
+  end
+
+  test "an adapter unplugged before its reset starts is not left recovering", ctx do
+    {server, _pid} = start_running(ctx, :ap)
+    remove_adapter(ctx.sys)
+    # A stall seen, its reset not started yet (a job held the pass).
+    :sys.replace_state(server, fn s -> put_in(s.status.stall.phase, :pending) end)
+
+    capture_log(fn -> :ok = Server.check_now(server) end)
+    assert %{present?: false, radio: :ok} = Server.get_state(server)
+    refute_received {:port_off, _, _}
+  end
+
   test "a settings change during a reset that then hangs: the deadline still reports it", ctx do
     {_server, cycle} = held_reset(ctx, :ap, recovery_deadline_ms: 300)
 

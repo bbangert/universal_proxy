@@ -901,6 +901,13 @@ defmodule UniversalProxy.HaLow.Server do
   # sticky errors and the per-attempt reload guards, the same as a
   # settings change.
   defp absorb_scan(state, scan) do
+    # A stall seen but its reset not started yet: the adapter gone meanwhile
+    # is an unplug, which clears it like a replug.
+    state =
+      if scan.adapter == nil and state.status.stall.phase == :pending,
+        do: reset_stall(state),
+        else: state
+
     state =
       if scan.adapter != nil and
            (scan.adapter != state.scan.adapter or Map.get(state.scan, :removed?, false)) do
@@ -2146,8 +2153,16 @@ defmodule UniversalProxy.HaLow.Server do
     # does not read it as a replug; nor its coming back, if it is still away.
     adapter = scan(state).adapter
     state = %{state | scan: state.scan |> Map.put(:adapter, adapter) |> Map.delete(:removed?)}
-    away = if adapter == nil, do: slot
-    converge(sweep_port(put_stall(state, away: away)), before)
+
+    # Found in another slot: moved there during the reset, a replug.
+    state =
+      case adapter do
+        nil -> put_stall(state, away: slot)
+        ^slot -> put_stall(state, away: nil)
+        _moved -> reset_stall(state)
+      end
+
+    converge(sweep_port(state), before)
   end
 
   defp port_marker(state), do: Path.join(Daemon.run_dir(state.daemon_opts), "usb_port_reset")
