@@ -4,6 +4,7 @@ defmodule UniversalProxy.HaLow.NetworkTest do
   alias UniversalProxy.HaLow.{BridgeTechnology, FakeNet, Network}
 
   @mac "b8:27:eb:01:02:03"
+  @dhcp %{method: :dhcp}
   @static %{
     type: VintageNetEthernet,
     ipv4: %{
@@ -263,6 +264,177 @@ defmodule UniversalProxy.HaLow.NetworkTest do
       ExUnit.CaptureLog.capture_log(fn ->
         assert {:error, :unavailable} = Network.enable_bridge(opts)
       end)
+    end
+  end
+
+  describe "sequencing against the modelled VintageNet state machine" do
+    # FakeNet `model: true`: a configure during :reconfiguring exits like
+    # VintageNet 0.13.14, and removing br0 re-runs each port's config
+    # (present nil -> true) as early as possible.
+    defp model(props \\ FakeNet.ethernet("eth0", @mac)) do
+      agent = start_supervised!({FakeNet, model: true, props: props})
+      {agent, FakeNet.opts(agent)}
+    end
+
+    # Records, at each configure/deconfigure, the state the target and the
+    # uplink were in when the call was made.
+    defp observe(opts, agent) do
+      test = self()
+      configure = opts[:configure_fn]
+      deconfigure = opts[:deconfigure_fn]
+
+      seen = fn ifname ->
+        send(
+          test,
+          {:call_at, ifname, FakeNet.get(agent, ["interface", ifname, "state"]),
+           FakeNet.get(agent, ["interface", "eth0", "state"]),
+           FakeNet.get(agent, {:master, "eth0"})}
+        )
+      end
+
+      Keyword.merge(opts,
+        configure_fn: fn i, c, o ->
+          seen.(i)
+          configure.(i, c, o)
+        end,
+        deconfigure_fn: fn i, o ->
+          seen.(i)
+          deconfigure.(i, o)
+        end
+      )
+    end
+
+    test "the model has the hazard: configuring a port right after removing br0 crashes it" do
+      {agent, opts} = model()
+      :ok = Network.enable_bridge(opts)
+      FakeNet.settle(agent)
+
+      assert :ok = opts[:deconfigure_fn].("br0", persist: false)
+
+      assert {{:function_clause, _}, _} =
+               catch_exit(
+                 opts[:configure_fn].("eth0", %{type: VintageNetEthernet, ipv4: @dhcp}, [])
+               )
+
+      assert FakeNet.crashes(agent) == ["eth0"]
+    end
+
+    test "enable: br0 is created only once the uplink finished going IPv4-disabled" do
+      {agent, opts} = model()
+      assert :ok = Network.enable_bridge(observe(opts, agent))
+
+      assert_received {:call_at, "eth0", :configured, :configured, nil}
+      assert_received {:call_at, "br0", nil, :configured, nil}
+      assert FakeNet.crashes(agent) == []
+    end
+
+    test "disable: the uplink is touched only after it left br0 and re-settled" do
+      {agent, opts} = model(FakeNet.ethernet("eth0", @mac, @static))
+      :ok = Network.enable_bridge(opts)
+      FakeNet.settle(agent)
+
+      assert :ok = Network.disable_bridge(observe(opts, agent))
+
+      assert_received {:call_at, "br0", :configured, :configured, "br0"}
+      # Released (no master) and done re-running its config.
+      assert_received {:call_at, "eth0", :configured, :configured, nil}
+      assert FakeNet.crashes(agent) == []
+      assert FakeNet.get(agent, ["interface", "eth0", "config"]) == @static
+
+      # Unsubscribed, nothing left in the mailbox.
+      refute_received {VintageNet, _, _, _, _}
+      assert Agent.get(agent, & &1.subs) |> Map.values() |> List.flatten() == []
+    end
+
+    test "disable straight after enable waits for br0 to finish coming up first" do
+      {agent, opts} = model()
+      :ok = Network.enable_bridge(opts)
+
+      assert :ok = Network.disable_bridge(observe(opts, agent))
+      assert_received {:call_at, "br0", :configured, _, "br0"}
+      assert FakeNet.crashes(agent) == []
+    end
+
+    test "a failed enable rolls back through the same release wait" do
+      {agent, opts} = model()
+      base = opts[:configure_fn]
+
+      # br0's config is stored and the bridge comes up, but the call fails.
+      opts =
+        Keyword.put(opts, :configure_fn, fn
+          "br0", config, o ->
+            :ok = base.("br0", config, o)
+            {:error, :boom}
+
+          ifname, config, o ->
+            base.(ifname, config, o)
+        end)
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:error, :boom} = Network.enable_bridge(observe(opts, agent))
+      end)
+
+      assert_received {:call_at, "br0", _, _, nil}
+      assert_received {:call_at, "br0", :configured, :configured, "br0"}
+      assert_received {:call_at, "eth0", :configured, :configured, nil}
+      assert FakeNet.crashes(agent) == []
+      assert FakeNet.get(agent, ["interface", "eth0", "config"]).ipv4 == @dhcp
+      assert FakeNet.get(agent, ["interface", "br0", "type"]) == VintageNet.Technology.Null
+    end
+
+    test "repeated bridge on/off cycles never crash an interface" do
+      {agent, opts} = model()
+
+      for n <- 1..10 do
+        assert :ok = Network.enable_bridge(opts)
+        # Half the time the bridge is fully up before it goes.
+        if rem(n, 2) == 0, do: FakeNet.settle(agent)
+        assert :ok = Network.disable_bridge(opts)
+      end
+
+      FakeNet.settle(agent)
+      assert FakeNet.crashes(agent) == []
+      assert FakeNet.get(agent, ["interface", "eth0", "config"]).ipv4 == @dhcp
+      assert FakeNet.get(agent, ["interface", "eth0", "state"]) == :configured
+    end
+
+    test "an uplink whose netdev vanished is configured only once it acted on that" do
+      {agent, opts} = model()
+      :ok = Network.enable_bridge(opts)
+      FakeNet.settle(agent)
+      :ok = Network.disable_bridge(opts)
+      FakeNet.settle(agent)
+      FakeNet.put(agent, ["interface", "eth0", "config"], Network.uplink_disabled(%{}))
+      FakeNet.remove_netdev(agent, "eth0")
+
+      assert :ok = Network.disable_bridge(observe(opts, agent))
+      assert_received {:call_at, "eth0", :retrying, :retrying, nil}
+      assert FakeNet.crashes(agent) == []
+    end
+
+    test "a port that never reports leaving the bridge is given up on, bounded" do
+      {agent, opts} = fake(FakeNet.ethernet("eth0", @mac))
+      :ok = Network.enable_bridge(opts)
+      FakeNet.clear(agent)
+
+      opts =
+        Keyword.merge(opts,
+          bridge_master_fn: fn "eth0" -> "br0" end,
+          sleep_fn: fn _ -> :ok end,
+          settle_poll_ms: 10,
+          release_timeout_ms: 50
+        )
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn -> assert :ok = Network.disable_bridge(opts) end)
+
+      assert log =~ "eth0 did not settle after leaving br0"
+
+      assert [
+               {:subscribe, ["interface", "eth0", "present"]},
+               {:deconfigure, "br0", _},
+               {:configure, "eth0", _, _}
+             ] = FakeNet.calls(agent)
     end
   end
 

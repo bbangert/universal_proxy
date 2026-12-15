@@ -864,6 +864,49 @@ defmodule UniversalProxy.HaLow.ServerTest do
              ]
     end
 
+    test "AP <-> off against the modelled VintageNet never crashes an interface", ctx do
+      net =
+        start_supervised!(
+          {FakeNet, model: true, props: FakeNet.ethernet("eth0", @eth_mac)},
+          id: :model_net
+        )
+
+      ctx = %{ctx | net: net}
+      {_server, _pid} = running_ap(ctx)
+
+      for _ <- 1..3 do
+        FakeNet.settle(net)
+        :ok = Settings.put(ctx.settings, %{mode: :off})
+        await_state(&(&1.mode == :off and &1.network == :none))
+        ap_mode(ctx)
+        assert_receive {:daemon_pid, :ap, _}, @wait
+        await_state(&(&1.mode == :ap and &1.daemon == :running))
+      end
+
+      :ok = Settings.put(ctx.settings, %{mode: :off})
+      await_state(&(&1.mode == :off and &1.network == :none))
+      # `network: :none` is announced when the removal starts.
+      await_uplink_restored(net)
+      FakeNet.settle(net)
+
+      assert FakeNet.crashes(net) == []
+      assert FakeNet.get(net, ["interface", "eth0", "state"]) == :configured
+    end
+
+    defp await_uplink_restored(net, tries \\ 100) do
+      cond do
+        FakeNet.get(net, ["interface", "eth0", "config"]).ipv4 == %{method: :dhcp} ->
+          :ok
+
+        tries == 0 ->
+          flunk("eth0 never restored")
+
+        true ->
+          Process.sleep(10)
+          await_uplink_restored(net, tries - 1)
+      end
+    end
+
     test "topology :routed is blocked: no bridge, no daemon", ctx do
       add_adapter(ctx.sys)
 

@@ -8,16 +8,50 @@ defmodule UniversalProxy.HaLow.FakeNet do
   #
   # Persisted configs live under `{:persisted, ifname}`; nothing the fakes
   # do writes there, so a test can assert nothing was persisted.
+  #
+  # `model: true` adds VintageNet 0.13.14's interface state machine, played
+  # adversarially:
+  #
+  #   * every interface with a `type` has a `state` (`:configured` at start)
+  #     and, if Ethernet, `present: true`;
+  #   * an accepted configure moves `:configured` → `:reconfiguring` →
+  #     `:configuring` → `:configured`, one step per `sleep_fn`/`wait_fn`
+  #     tick; `:reconfiguring` ends in `:retrying` instead for a
+  #     presence-bound interface whose netdev is gone;
+  #   * a configure arriving while `:reconfiguring` exits like the real
+  #     `FunctionClauseError` (recorded in `crashes/1`; the config is stored
+  #     first, as `VintageNet.configure/3` does);
+  #   * removing the bridge (its teardown step) releases every port
+  #     (`{:master, port}`): `present` goes `nil` (a `:configured` port
+  #     starts `:reconfiguring`) then `true`, sent to subscribers. That
+  #     teardown is assumed to finish as early as possible — before any
+  #     later call is handled — so a call that only read a state can lose
+  #     the race, as on hardware;
+  #   * `remove_netdev/2` drops `present` at once but lets the interface
+  #     react only at the next call or tick (an event still on its way).
 
   use Agent
 
+  @presence_bound [VintageNetEthernet]
+  @bridge_tech UniversalProxy.HaLow.BridgeTechnology
+  @null VintageNet.Technology.Null
+
   def start_link(opts) do
+    model? = Keyword.get(opts, :model, false)
+    props = Keyword.get(opts, :props, %{})
+
     init = %{
-      props: Keyword.get(opts, :props, %{}),
+      props: if(model?, do: model_props(props), else: props),
       calls: [],
       auto_present: Keyword.get(opts, :auto_present, true),
       auto_connect: Keyword.get(opts, :auto_connect, true),
-      notify: Keyword.get(opts, :notify)
+      notify: Keyword.get(opts, :notify),
+      model?: model?,
+      steps: %{},
+      teardown: MapSet.new(),
+      events: [],
+      subs: %{},
+      crashes: []
     }
 
     Agent.start_link(fn -> init end)
@@ -37,7 +71,7 @@ defmodule UniversalProxy.HaLow.FakeNet do
   end
 
   def opts(agent) do
-    [
+    base = [
       get_fn: fn path -> Agent.get(agent, &Map.get(&1.props, path)) end,
       match_fn: fn ["interface", :_, prop] ->
         Agent.get(agent, fn s ->
@@ -46,7 +80,7 @@ defmodule UniversalProxy.HaLow.FakeNet do
       end,
       configure_fn: fn ifname, config, opts -> configure(agent, ifname, config, opts) end,
       deconfigure_fn: fn ifname, opts ->
-        configure(agent, ifname, %{type: VintageNet.Technology.Null}, opts, :deconfigure)
+        configure(agent, ifname, %{type: @null}, opts, :deconfigure)
       end,
       load_persisted_fn: fn ifname ->
         Agent.get(agent, &Map.get(&1.props, {:persisted, ifname}))
@@ -54,14 +88,69 @@ defmodule UniversalProxy.HaLow.FakeNet do
       default_config_fn: fn _ifname -> nil end,
       subscribe_fn: fn path -> record(agent, {:subscribe, path}) end
     ]
+
+    if Agent.get(agent, & &1.model?) do
+      Keyword.merge(base,
+        subscribe_fn: fn path -> subscribe(agent, path, self()) end,
+        unsubscribe_fn: fn path -> unsubscribe(agent, path, self()) end,
+        bridge_master_fn: fn ifname -> get(agent, {:master, ifname}) end,
+        sleep_fn: fn _ms -> tick(agent) end,
+        wait_fn: fn ifname, _timeout -> wait(agent, ifname) end
+      )
+    else
+      base
+    end
   end
 
   def calls(agent), do: Agent.get(agent, & &1.calls)
+  def crashes(agent), do: Agent.get(agent, &Enum.reverse(&1.crashes))
   def clear(agent), do: Agent.update(agent, &%{&1 | calls: []})
   def get(agent, path), do: Agent.get(agent, &Map.get(&1.props, path))
   def put(agent, path, value), do: Agent.update(agent, &put_in(&1, [:props, path], value))
   def auto_present(agent, flag), do: Agent.update(agent, &%{&1 | auto_present: flag})
   def auto_connect(agent, flag), do: Agent.update(agent, &%{&1 | auto_connect: flag})
+
+  @doc "Model: one unit of time — every in-flight interface steps, then queued events fire."
+  def tick(agent) do
+    Agent.get_and_update(agent, fn s ->
+      s = Enum.reduce(Map.keys(s.steps), s, &step/2)
+      fire(s)
+    end)
+    |> deliver()
+  end
+
+  @doc "Model: tick until `ifname` is `:configured` or `:retrying` (the `wait_until_configured` fence)."
+  def wait(agent, ifname, ticks \\ 50) do
+    cond do
+      get(agent, ["interface", ifname, "state"]) in [:configured, :retrying] ->
+        :ok
+
+      ticks == 0 ->
+        {:error, :timeout}
+
+      true ->
+        tick(agent)
+        wait(agent, ifname, ticks - 1)
+    end
+  end
+
+  @doc "Model: tick until nothing is in flight."
+  def settle(agent, ticks \\ 50) do
+    if ticks > 0 and Agent.get(agent, &(map_size(&1.steps) > 0 or &1.events != [])) do
+      tick(agent)
+      settle(agent, ticks - 1)
+    else
+      :ok
+    end
+  end
+
+  @doc "Model: the netdev vanishes; the interface hears of it at the next call or tick."
+  def remove_netdev(agent, ifname) do
+    Agent.update(agent, fn s ->
+      s = %{s | props: Map.delete(s.props, ["interface", ifname, "present"])}
+      %{s | events: s.events ++ [{:react, ifname, nil}]}
+    end)
+  end
 
   defp configure(agent, ifname, config, opts, kind \\ :configure) do
     call =
@@ -69,35 +158,214 @@ defmodule UniversalProxy.HaLow.FakeNet do
 
     record(agent, call)
 
-    Agent.update(agent, fn s ->
-      props =
-        s.props
-        |> Map.put(["interface", ifname, "config"], config)
-        |> Map.put(["interface", ifname, "type"], config.type)
+    if Agent.get(agent, & &1.model?) do
+      model_configure(agent, ifname, config)
+    else
+      Agent.update(agent, &store(&1, ifname, config))
+      :ok
+    end
+  end
 
-      props =
-        cond do
-          config.type == UniversalProxy.HaLow.BridgeTechnology and s.auto_present ->
-            props
-            |> Map.put(["interface", ifname, "present"], true)
-            |> Map.put(
-              ["interface", ifname, "connection"],
-              if(s.auto_connect, do: :internet, else: :disconnected)
-            )
+  defp store(s, ifname, config) do
+    props =
+      s.props
+      |> Map.put(["interface", ifname, "config"], config)
+      |> Map.put(["interface", ifname, "type"], config.type)
 
-          ifname == "br0" and config.type == VintageNet.Technology.Null ->
-            props
-            |> Map.put(["interface", ifname, "present"], nil)
-            |> Map.put(["interface", ifname, "connection"], nil)
+    props =
+      cond do
+        config.type == @bridge_tech and s.auto_present ->
+          props
+          |> Map.put(["interface", ifname, "present"], true)
+          |> Map.put(
+            ["interface", ifname, "connection"],
+            if(s.auto_connect, do: :internet, else: :disconnected)
+          )
 
-          true ->
-            props
+        ifname == "br0" and config.type == @null ->
+          props
+          |> Map.put(["interface", ifname, "present"], nil)
+          |> Map.put(["interface", ifname, "connection"], nil)
+
+        true ->
+          props
+      end
+
+    %{s | props: props}
+  end
+
+  # -- Model --
+
+  defp model_props(props) do
+    for {["interface", ifname, "type"], type} <- props, reduce: props do
+      acc ->
+        acc = Map.put_new(acc, ["interface", ifname, "state"], :configured)
+
+        if type in @presence_bound,
+          do: Map.put_new(acc, ["interface", ifname, "present"], true),
+          else: acc
+    end
+  end
+
+  defp model_configure(agent, ifname, config) do
+    result =
+      Agent.get_and_update(agent, fn s ->
+        # A teardown in flight is assumed to win the race against this call.
+        s = Enum.reduce(MapSet.to_list(s.teardown), s, &step/2)
+        {msgs, s} = fire(s)
+        {result, s} = accept(s, ifname, config)
+        {{msgs, result}, s}
+      end)
+
+    {msgs, result} = result
+    deliver(msgs)
+
+    case result do
+      :ok ->
+        :ok
+
+      :crash ->
+        exit(
+          {{:function_clause, [{VintageNet.Interface, :handle_event, 4, []}]},
+           {:gen_statem, :call, [ifname]}}
+        )
+    end
+  end
+
+  # VintageNet.configure/3 answers an unchanged config without a call.
+  defp accept(s, ifname, config) do
+    old = Map.get(s.props, ["interface", ifname, "config"])
+
+    cond do
+      old == config ->
+        {:ok, s}
+
+      Map.get(s.props, ["interface", ifname, "state"]) == :reconfiguring ->
+        # Stored, then the call crashes the state machine; its restart
+        # applies the stored config.
+        s = store(s, ifname, config)
+        s = %{s | crashes: [ifname | s.crashes]}
+        {:crash, put_steps(s, ifname, :reconfiguring, [:configuring, :configured])}
+
+      true ->
+        s = store(s, ifname, config)
+        state = Map.get(s.props, ["interface", ifname, "state"])
+
+        s =
+          if match?(%{type: @bridge_tech}, old) and state in [nil, :configured],
+            do: %{s | teardown: MapSet.put(s.teardown, ifname)},
+            else: s
+
+        s =
+          case config do
+            %{type: @bridge_tech, halow_bridge: %{interfaces: ports}} ->
+              Enum.reduce(ports, s, &put_in(&2, [:props, {:master, &1}], ifname))
+
+            _ ->
+              s
+          end
+
+        {:ok, start_config(s, ifname, state)}
+    end
+  end
+
+  defp start_config(s, ifname, state) when state in [nil, :configured],
+    do: put_steps(s, ifname, :reconfiguring, [:configuring, :configured])
+
+  defp start_config(s, ifname, _configuring_or_retrying),
+    do: put_steps(s, ifname, :configuring, [:configured])
+
+  defp put_steps(s, ifname, state, steps) do
+    s = put_in(s, [:props, ["interface", ifname, "state"]], state)
+    %{s | steps: Map.put(s.steps, ifname, steps)}
+  end
+
+  defp step(ifname, s) do
+    case Map.get(s.steps, ifname) do
+      nil ->
+        s
+
+      [next | rest] ->
+        from = Map.get(s.props, ["interface", ifname, "state"])
+        s = if from == :reconfiguring, do: teardown_done(s, ifname), else: s
+
+        if from == :reconfiguring and absent?(s, ifname) do
+          put_steps(s, ifname, :retrying, []) |> done(ifname)
+        else
+          s = put_in(s, [:props, ["interface", ifname, "state"]], next)
+          if rest == [], do: done(s, ifname), else: %{s | steps: Map.put(s.steps, ifname, rest)}
         end
+    end
+  end
 
-      %{s | props: props}
-    end)
+  defp done(s, ifname), do: %{s | steps: Map.delete(s.steps, ifname)}
 
+  defp absent?(s, ifname) do
+    Map.get(s.props, ["interface", ifname, "type"]) in @presence_bound and
+      Map.get(s.props, ["interface", ifname, "present"]) != true
+  end
+
+  # The bridge's down commands ran `brctl delbr`: each port is released.
+  defp teardown_done(s, ifname) do
+    if MapSet.member?(s.teardown, ifname) do
+      ports = for {{:master, port}, ^ifname} <- s.props, do: port
+      props = Enum.reduce(ports, s.props, &Map.delete(&2, {:master, &1}))
+      events = Enum.flat_map(ports, &[{:react, &1, nil}, {:react, &1, true}])
+      %{s | props: props, teardown: MapSet.delete(s.teardown, ifname), events: s.events ++ events}
+    else
+      s
+    end
+  end
+
+  # Applies queued presence events; returns the messages for subscribers.
+  defp fire(s) do
+    {msgs, s} =
+      Enum.reduce(s.events, {[], %{s | events: []}}, fn {:react, ifname, present}, {msgs, s} ->
+        path = ["interface", ifname, "present"]
+        old = Map.get(s.props, path)
+        props = if present, do: Map.put(s.props, path, present), else: Map.delete(s.props, path)
+        s = react(%{s | props: props}, ifname, present)
+
+        sent =
+          for pid <- Map.get(s.subs, path, []), do: {pid, {VintageNet, path, old, present, %{}}}
+
+        {msgs ++ sent, s}
+      end)
+
+    {msgs, s}
+  end
+
+  # VintageNet.Interface's handling of its own `present` going nil / true.
+  defp react(s, ifname, nil) do
+    case Map.get(s.props, ["interface", ifname, "state"]) do
+      :configured -> put_steps(s, ifname, :reconfiguring, [:configuring, :configured])
+      :configuring -> put_steps(s, ifname, :retrying, [])
+      _ -> s
+    end
+  end
+
+  defp react(s, ifname, true) do
+    case Map.get(s.props, ["interface", ifname, "state"]) do
+      :retrying -> put_steps(s, ifname, :configuring, [:configured])
+      _ -> s
+    end
+  end
+
+  defp deliver(msgs) do
+    Enum.each(msgs, fn {pid, msg} -> send(pid, msg) end)
     :ok
+  end
+
+  defp subscribe(agent, path, pid) do
+    Agent.update(agent, fn s ->
+      %{s | subs: Map.update(s.subs, path, [pid], &[pid | &1])}
+    end)
+  end
+
+  defp unsubscribe(agent, path, pid) do
+    Agent.update(agent, fn s ->
+      %{s | subs: Map.update(s.subs, path, [], &List.delete(&1, pid))}
+    end)
   end
 
   defp record(agent, call) do
