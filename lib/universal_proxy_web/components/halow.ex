@@ -453,7 +453,7 @@ defmodule UniversalProxyWeb.Components.HaLow do
             <span>Clients join your Ethernet network (bridged).</span>
           </div>
 
-          <.stations stations={get_in(@payload, [:ap, :stations]) || []} />
+          <.stations stations={get_in(@payload, [:ap, :stations])} />
         </div>
 
         <%!-- Client --%>
@@ -623,19 +623,27 @@ defmodule UniversalProxyWeb.Components.HaLow do
     """
   end
 
-  attr(:stations, :list, required: true)
+  # `nil` is "not reported" (the server does not list stations yet, or
+  # the AP is not running), never a measured zero.
+  attr(:stations, :any, required: true)
 
   defp stations(assigns) do
     ~H"""
     <div>
       <.eyebrow>Connected stations</.eyebrow>
       <div
+        :if={not is_list(@stations)}
+        class="mt-2 px-3.5 py-3 rounded-md border border-border-1 text-sm text-fg-3"
+      >
+        Connected stations aren't reported yet
+      </div>
+      <div
         :if={@stations == []}
         class="mt-2 px-3.5 py-3 rounded-md border border-border-1 text-sm text-fg-3"
       >
         No stations connected
       </div>
-      <table :if={@stations != []} class="mt-2 w-full border-collapse text-sm">
+      <table :if={is_list(@stations) and @stations != []} class="mt-2 w-full border-collapse text-sm">
         <thead>
           <tr class="bg-sunken">
             <th class="text-left text-xs font-bold uppercase tracking-wide text-fg-1 px-3 py-2">MAC</th>

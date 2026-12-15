@@ -59,9 +59,16 @@ defmodule UniversalProxyWeb.HaLowForm do
     }
   end
 
-  @doc "Set the draft's mode."
+  @doc """
+  Set the draft's mode. A change of mode forgets typed passphrases: the
+  passphrase inputs are client-owned and come back empty when their section
+  is shown again, so the draft must not keep a value the page no longer has.
+  """
   @spec put_mode(draft(), :off | :ap | :client) :: draft()
-  def put_mode(draft, mode) when mode in [:off, :ap, :client], do: %{draft | mode: mode}
+  def put_mode(%{mode: mode} = draft, mode), do: draft
+
+  def put_mode(draft, mode) when mode in [:off, :ap, :client],
+    do: %{clear_passphrase(clear_passphrase(draft, :ap), :client) | mode: mode}
 
   @doc "The mode for a form value; `:error` for anything else."
   @spec parse_mode(term()) :: {:ok, :off | :ap | :client} | :error

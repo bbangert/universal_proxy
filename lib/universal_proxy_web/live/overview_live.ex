@@ -307,9 +307,14 @@ defmodule UniversalProxyWeb.OverviewLive do
   def handle_event("halow_set_mode", %{"mode" => mode}, socket) do
     with %{} = draft <- socket.assigns.halow_draft,
          {:ok, mode} <- HaLowForm.parse_mode(mode) do
+      # A mode change drops typed passphrases (see HaLowForm.put_mode/2), so
+      # a stored one goes back to its "set" state rather than an empty edit.
+      pass_edit = if mode == draft.mode, do: socket.assigns.halow_pass_edit, else: MapSet.new()
+
       {:noreply,
        socket
        |> assign(:halow_draft, HaLowForm.put_mode(draft, mode))
+       |> assign(:halow_pass_edit, pass_edit)
        |> assign(:halow_confirm?, false)
        |> assign(:halow_errors, %{})}
     else

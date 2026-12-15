@@ -139,7 +139,7 @@ defmodule UniversalProxyWeb.OverviewHaLowTest do
       assert has_element?(view, "#halow-ap-ssid")
       assert has_element?(view, "label[for='halow-ap-ssid']")
       assert html =~ "Clients join your Ethernet network (bridged)"
-      assert html =~ "No stations connected"
+      assert html =~ "Connected stations aren&#39;t reported yet"
       assert html =~ "Enter a network name."
       assert has_element?(view, "#halow-save[disabled]")
 
@@ -392,6 +392,46 @@ defmodule UniversalProxyWeb.OverviewHaLowTest do
 
       assert_put(%{client: %{ssid: "Up 2"}})
       refute log =~ "HaLow mode changed"
+    end
+
+    test "switching modes away and back drops typed passphrases", %{conn: conn} do
+      {:ok, view, _html} = live(conn, "/")
+      open_drawer(view)
+
+      # A stored client passphrase being replaced, and a new AP one typed.
+      view |> element("button[phx-value-mode='client']") |> render_click()
+
+      view
+      |> element("button[phx-click='halow_edit_passphrase'][phx-value-section='client']")
+      |> render_click()
+
+      change(view, %{
+        "_target" => ["client_passphrase"],
+        "client_ssid" => "Upstream",
+        "client_passphrase" => "replacement-pass"
+      })
+
+      view |> element("button[phx-value-mode='ap']") |> render_click()
+
+      change(view, %{
+        "_target" => ["ap_passphrase"],
+        "ap_ssid" => "Barn",
+        "ap_passphrase" => "typed-ap-pass"
+      })
+
+      view |> element("button[phx-value-mode='client']") |> render_click()
+
+      # The stored passphrase shows as set again, not as an empty edit.
+      refute has_element?(view, "input[name='client_passphrase']")
+      assert render(view) =~ "Passphrase set"
+      submit(view)
+      assert_put(%{mode: :client})
+
+      # The AP input comes back empty, and so does the draft.
+      view |> element("button[phx-value-mode='ap']") |> render_click()
+      assert has_element?(view, "input[name='ap_passphrase']")
+      change(view, %{"_target" => ["ap_ssid"], "ap_ssid" => "Barn"})
+      assert has_element?(view, "#halow-save[disabled]")
     end
 
     test "keep current drops a typed replacement passphrase", %{conn: conn} do
