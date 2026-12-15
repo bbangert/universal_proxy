@@ -305,6 +305,53 @@ defmodule UniversalProxyWeb.OverviewHaLowTest do
       assert_put(%{mode: :off})
     end
 
+    test "an AP enabled in another tab since the drawer opened still needs confirming",
+         %{conn: conn} do
+      {:ok, view, _html} = live(conn, "/")
+      open_drawer(view)
+      view |> element("button[phx-value-mode='client']") |> render_click()
+      change(view, %{"_target" => ["client_ssid"], "client_ssid" => "Upstream 2"})
+
+      # Another tab turns the AP on.
+      :ok = HaLowStub.put_settings(%{mode: :ap, ap: %{ssid: "Barn", passphrase: "longenough"}})
+      assert_receive {:halow_call, :put_settings, [%{mode: :ap}]}
+
+      html = submit(view)
+      refute_receive {:halow_call, :put_settings, _}, 50
+      assert has_element?(view, "#halow-bridge-confirm")
+      assert html =~ "must reconnect through another network"
+
+      confirm(view, %{})
+      assert_put(%{mode: :client, client: %{ssid: "Upstream 2"}})
+    end
+
+    test "a confirmation armed before another tab changed the mode is not used",
+         %{conn: conn} do
+      {:ok, view, _html} = live(conn, "/")
+      open_drawer(view)
+      view |> element("button[phx-value-mode='ap']") |> render_click()
+
+      change(view, %{
+        "_target" => ["ap_ssid"],
+        "ap_ssid" => "Barn",
+        "ap_passphrase" => "longenough"
+      })
+
+      submit(view, %{"ap_passphrase" => "longenough"})
+      assert has_element?(view, "#halow-bridge-confirm")
+
+      # Another tab moves the device to client mode meanwhile.
+      :ok = HaLowStub.put_settings(%{mode: :client})
+      assert_receive {:halow_call, :put_settings, [%{mode: :client}]}
+
+      confirm(view, %{"ap_passphrase" => "longenough"})
+      refute_receive {:halow_call, :put_settings, _}, 50
+      assert has_element?(view, "#halow-bridge-confirm")
+
+      confirm(view, %{"ap_passphrase" => "longenough"})
+      assert_put(%{mode: :ap, ap: %{ssid: "Barn", passphrase: "longenough"}})
+    end
+
     test "cancelling the bridge warning saves nothing", %{conn: conn} do
       {:ok, view, _html} = live(conn, "/")
       open_drawer(view)

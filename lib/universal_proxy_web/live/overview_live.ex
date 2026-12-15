@@ -372,11 +372,18 @@ defmodule UniversalProxyWeb.OverviewLive do
   # on a draft a debounce left behind. "Save and reconnect" submits the
   # form as well (`halow_confirm`), so the confirmed save is of the fields
   # on screen. The confirmation is held server-side: a confirm submit only
-  # saves while armed.
+  # saves while armed. The settings are re-read here: another tab may have
+  # changed the mode since the drawer opened, and a confirmation given
+  # against the old mode does not carry over.
   def handle_event("halow_save", params, socket) do
     case socket.assigns.halow_draft do
       %{} = draft ->
-        confirmed? = socket.assigns.halow_confirm? and params["halow_confirm"] == "true"
+        {socket, mode_moved?} = refresh_halow_settings(socket)
+
+        confirmed? =
+          socket.assigns.halow_confirm? and params["halow_confirm"] == "true" and
+            not mode_moved?
+
         socket = assign(socket, :halow_draft, HaLowForm.apply_params(draft, params))
         form = halow_form_view(socket.assigns)
 
@@ -1294,6 +1301,20 @@ defmodule UniversalProxyWeb.OverviewLive do
     |> assign(:halow_confirm?, false)
     |> assign(:halow_pass_edit, MapSet.new())
     |> assign(:halow_rev, socket.assigns.halow_rev + 1)
+  end
+
+  # The live settings, keeping the draft; whether the stored mode moved
+  # since the drawer last read it.
+  defp refresh_halow_settings(socket) do
+    case halow().settings() do
+      %{} = fresh ->
+        previous = socket.assigns.halow_settings
+        moved? = is_map(previous) and Map.get(previous, :mode) != Map.get(fresh, :mode)
+        {assign(socket, :halow_settings, fresh), moved?}
+
+      _ ->
+        {socket, false}
+    end
   end
 
   defp put_touched(touched, input) do
