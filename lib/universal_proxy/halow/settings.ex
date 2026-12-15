@@ -134,9 +134,8 @@ defmodule UniversalProxy.HaLow.Settings do
   @spec topic() :: String.t()
   def topic, do: @topic
 
-  @doc "The defaults every stored record is merged over."
-  @spec defaults() :: t()
-  def defaults do
+  # The defaults every stored record is merged over.
+  defp defaults do
     plan = Map.take(Channels.default(@default_country), @plan_keys)
 
     %{
@@ -170,14 +169,6 @@ defmodule UniversalProxy.HaLow.Settings do
   @spec put(GenServer.server(), map()) :: :ok | error()
   def put(server \\ __MODULE__, params) when is_map(params),
     do: GenServer.call(server, {:put, params})
-
-  @doc "Redact a settings map (`t()`)."
-  @spec redact(t()) :: redacted()
-  def redact(settings) do
-    settings
-    |> Map.update!(:ap, &redact_section/1)
-    |> Map.update!(:client, &redact_section/1)
-  end
 
   # -- Server callbacks --
 
@@ -241,6 +232,8 @@ defmodule UniversalProxy.HaLow.Settings do
   defp persist_changed(state, current, current), do: {:reply, :ok, state}
 
   defp persist_changed(state, _current, merged) do
+    previous = :dets.lookup(state.table, @key)
+
     case state.persist_fun.(state.table, {@key, merged}) do
       :ok ->
         broadcast(state, redact(merged))
@@ -248,9 +241,15 @@ defmodule UniversalProxy.HaLow.Settings do
 
       {:error, reason} ->
         Logger.error("HaLow settings save failed: #{inspect(reason)}")
+        restore(state.table, previous)
         {:reply, {:error, :not_persisted}, state}
     end
   end
+
+  # A write can fail after the insert (the sync): the last committed record
+  # stays authoritative, so a retry of the same update is not a no-op.
+  defp restore(table, []), do: :dets.delete(table, @key)
+  defp restore(table, [record]), do: :dets.insert(table, record)
 
   # -- Merge --
 
@@ -276,9 +275,10 @@ defmodule UniversalProxy.HaLow.Settings do
   defp merge_section(section, current, params) do
     allowed = if section == :ap, do: @ap_keys, else: @client_keys
 
-    case Enum.find(Map.keys(params), &(&1 not in allowed)) do
+    # Search pairs, not keys: a `nil` key must not read as "none found".
+    case Enum.find(params, fn {key, _value} -> key not in allowed end) do
       nil -> {:ok, Map.merge(current, params)}
-      key -> {:error, {:unknown_field, {section, field_name(key)}}}
+      {key, _value} -> {:error, {:unknown_field, {section, field_name(key)}}}
     end
   end
 
@@ -409,6 +409,12 @@ defmodule UniversalProxy.HaLow.Settings do
     do: Map.merge(defaults, Map.take(stored, Map.keys(defaults)))
 
   defp merge_known(defaults, _), do: defaults
+
+  defp redact(settings) do
+    settings
+    |> Map.update!(:ap, &redact_section/1)
+    |> Map.update!(:client, &redact_section/1)
+  end
 
   defp redact_section(section) do
     {pass, rest} = Map.pop(section, :passphrase)

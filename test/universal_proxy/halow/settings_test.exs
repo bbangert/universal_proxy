@@ -117,6 +117,11 @@ defmodule UniversalProxy.HaLow.SettingsTest do
                Settings.put(server, %{client: %{channel: 1}})
 
       assert {:error, {:ap, :not_a_map}} = Settings.put(server, %{ap: "x"})
+
+      assert {:error, {:unknown_field, {:client, :unknown}}} =
+               Settings.put(server, %{client: %{nil => "x"}})
+
+      refute_received {:halow_settings_changed, _}
     end
 
     test "a failed validation leaves the stored record unchanged", %{server: server} do
@@ -203,6 +208,63 @@ defmodule UniversalProxy.HaLow.SettingsTest do
     refute log =~ @pass
     assert Settings.get_unredacted(server).client.ssid == nil
     refute_received {:halow_settings_changed, _}
+  end
+
+  test "a sync that fails after the insert keeps the last committed record", %{
+    tmp_dir: tmp_dir
+  } do
+    fail? = :counters.new(1, [])
+
+    server =
+      start_supervised!(
+        {Settings,
+         name: nil,
+         table: :"halow_sync_#{System.unique_integer([:positive])}",
+         dets_path: Path.join(tmp_dir, "sync.dets"),
+         persist_fun: fn table, record ->
+           :ok = :dets.insert(table, record)
+           if :counters.get(fail?, 1) == 1, do: {:error, :sync_failed}, else: :dets.sync(table)
+         end},
+        id: :sync_failing
+      )
+
+    :ok = Settings.put(server, %{client: %{ssid: "old"}})
+    assert_receive {:halow_settings_changed, _}
+    :counters.put(fail?, 1, 1)
+
+    capture_log(fn ->
+      assert {:error, :not_persisted} = Settings.put(server, %{client: %{ssid: "new"}})
+    end)
+
+    assert Settings.get_unredacted(server).client.ssid == "old"
+    refute_received {:halow_settings_changed, _}
+
+    # The retry is not mistaken for a no-op: it is written and announced.
+    :counters.put(fail?, 1, 0)
+    assert :ok = Settings.put(server, %{client: %{ssid: "new"}})
+    assert_receive {:halow_settings_changed, %{client: %{ssid: "new"}}}
+    assert Settings.get_unredacted(server).client.ssid == "new"
+  end
+
+  test "a failed first write leaves no record behind", %{tmp_dir: tmp_dir} do
+    server =
+      start_supervised!(
+        {Settings,
+         name: nil,
+         table: :"halow_first_#{System.unique_integer([:positive])}",
+         dets_path: Path.join(tmp_dir, "first.dets"),
+         persist_fun: fn table, record ->
+           :ok = :dets.insert(table, record)
+           {:error, :sync_failed}
+         end},
+        id: :first_failing
+      )
+
+    capture_log(fn ->
+      assert {:error, :not_persisted} = Settings.put(server, %{client: %{ssid: "c"}})
+    end)
+
+    assert Settings.get_unredacted(server).client.ssid == nil
   end
 
   describe "file permissions" do
