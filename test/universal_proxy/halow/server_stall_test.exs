@@ -301,6 +301,24 @@ defmodule UniversalProxy.HaLow.ServerStallTest do
     assert %{present?: true, radio: :ok} = Server.get_state(server)
   end
 
+  test "a reset that left the adapter off the bus: back in its slot much later is a replug",
+       ctx do
+    Fake.put(:enable, :dead)
+    now = :atomics.new(1, [])
+    {server, _pid} = start_running(ctx, :ap, now_fun: fn -> :atomics.get(now, 1) end)
+
+    capture_log(fn ->
+      stall(server)
+      await_state(&(&1.radio == {:error, :stalled} and not &1.present?))
+    end)
+
+    # Long past any re-enumeration of the reset's own: the user replugged it.
+    :atomics.put(now, 1, 60_000)
+    add_adapter(ctx.sys)
+    capture_log(fn -> :ok = Server.check_now(server) end)
+    assert %{present?: true, radio: :ok} = Server.get_state(server)
+  end
+
   test "an adapter moved to another port during a reset is a replug, not a failure", ctx do
     {server, cycle} = held_reset(ctx, :ap)
     Fake.put(:enable, :dead)

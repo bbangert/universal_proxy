@@ -288,6 +288,9 @@ defmodule UniversalProxy.HaLow.Server do
   @stall_max_recoveries 3
   @stall_window_ms 1_800_000
   @recovery_deadline_ms 120_000
+  # How long after a reset left the adapter off the bus its reappearance in
+  # the same slot still counts as that reset's own late re-enumeration.
+  @away_ms 60_000
 
   @type daemon :: :stopped | :starting | :running | {:error, term()}
 
@@ -449,8 +452,9 @@ defmodule UniversalProxy.HaLow.Server do
                 method: nil,
                 recoveries: [],
                 deadline: nil,
-                # The slot the last reset left off the bus: the adapter coming
-                # back there is that reset's own re-enumeration, not a replug.
+                # `{slot, at}`: the last reset left the adapter off the bus;
+                # back in that slot within `@away_ms` is that reset's own
+                # re-enumeration, not a replug.
                 away: nil
               }
             }
@@ -2157,7 +2161,7 @@ defmodule UniversalProxy.HaLow.Server do
     # Found in another slot: moved there during the reset, a replug.
     state =
       case adapter do
-        nil -> put_stall(state, away: slot)
+        nil -> put_stall(state, away: {slot, state.now_fun.()})
         ^slot -> put_stall(state, away: nil)
         _moved -> reset_stall(state)
       end
@@ -2217,8 +2221,11 @@ defmodule UniversalProxy.HaLow.Server do
 
   # Back where the last reset left it off the bus: that reset's own late
   # re-enumeration. Plugged in anywhere else, it is a replug.
-  defp replug_stall(%{status: %{stall: %{away: slot}}} = state, slot) when slot != nil,
-    do: put_stall(state, away: nil)
+  defp replug_stall(%{status: %{stall: %{away: {slot, at}}}} = state, slot) do
+    if state.now_fun.() - at < @away_ms,
+      do: put_stall(state, away: nil),
+      else: reset_stall(state)
+  end
 
   defp replug_stall(state, _slot), do: reset_stall(state)
 
