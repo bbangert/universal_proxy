@@ -872,6 +872,25 @@ defmodule UniversalProxy.HaLow.Server do
     end
   end
 
+  # The status of a station already applied on `ifname`, without
+  # touching it (nothing when none is).
+  defp station_status(%{daemon_pid: pid} = state, %{mode: :client}, ifname) when pid != nil do
+    method = Station.method_for(state.net.policy)
+
+    cond do
+      state.net.station_error != nil ->
+        %{state | network: {:error, state.net.station_error}}
+
+      state.net.station == {ifname, method} ->
+        %{state | network: Station.network_status(method, state.net.policy)}
+
+      true ->
+        state
+    end
+  end
+
+  defp station_status(state, _settings, _ifname), do: state
+
   # What is applied, for the `:deciding` hold: after a restart nothing is
   # known yet, so a bridge VintageNet still has counts as ours to keep.
   defp applied_hint(%{net: %{applied: :unknown, policy: mode}} = state)
@@ -1001,8 +1020,11 @@ defmodule UniversalProxy.HaLow.Server do
       state.failsafe == :unchecked ->
         start_job(state, :dmesg)
 
+      # A running client keeps its station through the check: report it.
       not state.regdom.ok? and daemon_startable?(state, settings) ->
-        start_job(state, {:regdom, Map.get(netdev, :phy), settings.country})
+        state
+        |> start_job({:regdom, Map.get(netdev, :phy), settings.country})
+        |> station_status(settings, ifname)
 
       true ->
         state = converge_daemon(state, settings, ifname)

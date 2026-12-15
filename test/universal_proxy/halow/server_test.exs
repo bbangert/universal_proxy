@@ -1419,6 +1419,21 @@ defmodule UniversalProxy.HaLow.ServerTest do
              ] = await_events(8)
     end
 
+    test "a regulatory poll keeps reporting the station's status", ctx do
+      {server, _pid} = running_client(ctx, policy_mode_fun: fn -> :wireless end)
+      await_state(&(&1.network == :dhcp and &1.daemon == :running))
+      Fake.put(:block, "iw")
+
+      send(server, :poll)
+      assert_receive {:blocked, task}, @wait
+      assert Server.get_state(server).network == :dhcp
+
+      send(task, {:release, {"phy#0\ncountry US: DFS-invalid\n\n", 0}})
+      :ok = Server.check_now(server)
+      assert Server.get_state(server).network == :dhcp
+      assert [{:configure, "wlan1", @station_dhcp, _}] = net_events()
+    end
+
     test "adapter removal deconfigures the station", ctx do
       {_server, pid} = running_client(ctx)
       await_state(&match?({:link_only, _}, &1.network))
