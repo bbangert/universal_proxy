@@ -4,7 +4,7 @@ defmodule UniversalProxy.HaLow.Network do
   # credo:disable-for-this-file Credo.Check.Refactor.Apply
   @moduledoc """
   The VintageNet side of the HaLow network shape: the Ethernet bridge a
-  bridged access point joins.
+  bridged access point joins, and the client-mode station's addressing.
 
   ## Bridged AP
 
@@ -83,6 +83,16 @@ defmodule UniversalProxy.HaLow.Network do
   module and leave the device unreachable. After a reboot the on-disk
   config brings the uplink up normally and `HaLow.Server` bridges again.
 
+  ## Client addressing
+
+  `configure_station/3` types the HaLow netdev as a
+  `UniversalProxy.HaLow.StationTechnology` interface (see
+  `UniversalProxy.HaLow.Station`) with DHCP or IPv4 disabled;
+  `deconfigure_station/2` undoes it, for one interface or (`:all`) every
+  station-typed interface left from an earlier run. Also `persist:
+  false`: the netdev's name and existence depend on a USB adapter and a
+  module this server loads.
+
   ## Seams
 
   Every function takes `opts` with injectable VintageNet functions:
@@ -99,7 +109,7 @@ defmodule UniversalProxy.HaLow.Network do
 
   require Logger
 
-  alias UniversalProxy.HaLow.{BridgeCommands, BridgeTechnology}
+  alias UniversalProxy.HaLow.{BridgeCommands, BridgeTechnology, Station}
 
   @bridge "br0"
   @dhcp %{method: :dhcp}
@@ -326,6 +336,61 @@ defmodule UniversalProxy.HaLow.Network do
 
     :ok
   end
+
+  # -- Station --
+
+  @doc "Configure `ifname` as the client-mode station (`Station.config/1`)."
+  @spec configure_station(String.t(), Station.method(), keyword()) :: :ok | {:error, term()}
+  def configure_station(ifname, method, opts \\ []) do
+    Logger.info("HaLow: #{ifname} IPv4 #{method}")
+    configure(ifname, Station.config(method), opts)
+  end
+
+  @doc """
+  Deconfigure the station `ifname`, or with `:all` every interface VintageNet
+  has typed as a station. No calls when there is none.
+  """
+  @spec deconfigure_station(String.t() | :all, keyword()) :: :ok | {:error, term()}
+  def deconfigure_station(:all, opts) do
+    match = Keyword.get(opts, :match_fn, &vintage_match/1)
+    technology = Station.technology()
+
+    stations =
+      for {["interface", ifname, "type"], ^technology} <-
+            safe(fn -> match.(["interface", :_, "type"]) end, []) || [],
+          do: ifname
+
+    Enum.reduce_while(stations, :ok, fn ifname, :ok ->
+      case deconfigure_station(ifname, opts) do
+        :ok -> {:cont, :ok}
+        error -> {:halt, error}
+      end
+    end)
+  end
+
+  def deconfigure_station(ifname, opts) when is_binary(ifname) do
+    if get(["interface", ifname, "type"], opts) == Station.technology() do
+      Logger.info("HaLow: deconfiguring #{ifname}")
+      deconfigure(ifname, opts)
+    else
+      :ok
+    end
+  end
+
+  @doc "The first IPv4 address VintageNet reports for `ifname`, dotted, or nil."
+  @spec ipv4_address(String.t(), keyword()) :: String.t() | nil
+  def ipv4_address(ifname, opts \\ []),
+    do: Station.ipv4(get(["interface", ifname, "addresses"], opts))
+
+  @doc "Subscribe the caller to every interface's `addresses` property."
+  @spec subscribe_addresses(keyword()) :: :ok
+  def subscribe_addresses(opts \\ []) do
+    fun = Keyword.get(opts, :subscribe_fn, &vintage_subscribe/1)
+    _ = safe(fn -> fun.(["interface", :_, "addresses"]) end, :ok)
+    :ok
+  end
+
+  # -- Pure --
 
   # The bridge's VintageNet config, with the uplink's `:hostname` (what DHCP
   # sends) when it has one.
