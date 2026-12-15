@@ -130,5 +130,20 @@ defmodule UniversalProxy.HaLow.ProbeTest do
       assert Probe.parse_failsafe(log) == {:failsafe, "new"}
       assert Probe.parse_failsafe("firmware is in failsafe mode due to:\n") == {:failsafe, nil}
     end
+
+    test "only the latest module load counts" do
+      old_load =
+        "[ 3.4] morse micro driver registration. Version 0-rel\n" <>
+          "[ 3.5] morse_usb 1-1.3:1.0: ERROR: MM8108 firmware is in failsafe mode due to: BCF not found\n" <>
+          "[ 3.6] morse_usb 1-1.3:1.0: Chip started in failsafe mode\n"
+
+      new_load =
+        "[ 9.1] morse micro driver registration. Version 0-rel\n" <>
+          "[ 9.2] morse_usb 1-1.3:1.0: Loaded BCF from morse/bcf_boardtype_0a02.bin\n"
+
+      assert Probe.parse_failsafe(old_load) == {:failsafe, "BCF not found"}
+      assert Probe.parse_failsafe(old_load <> new_load) == :ok
+      assert Probe.parse_failsafe(new_load <> old_load) == {:failsafe, "BCF not found"}
+    end
   end
 end
