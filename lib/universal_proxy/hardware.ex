@@ -70,7 +70,7 @@ defmodule UniversalProxy.Hardware do
   #
   # Each entry: `{vendor_id, product_id, %{...}}` where the map carries:
   #   * `:kind`      — port kind atom (`:ttl`, `:rs232`, `:rs485`,
-  #                    `:zwave`, `:zigbee`, `:ir`)
+  #                    `:zwave`, `:zigbee`, `:ir`, `:bt_audio`, `:halow`)
   #   * `:name`      — adapter name shown in the table
   #   * `:vendor`    — overrides USB descriptor manufacturer (optional)
   #   * `:chip`      — chipset shown in the detail drawer (optional)
@@ -152,6 +152,18 @@ defmodule UniversalProxy.Hardware do
        locked: true
      }},
 
+    # Morse Micro MM8108 Wi-Fi HaLow (802.11ah) USB adapter. It exposes a
+    # network interface (`morse_usb` driver), not a serial port, so it never
+    # becomes a UART port; the entry is for the device table and labels.
+    {0x325B, 0x8100,
+     %{
+       kind: :halow,
+       name: "Wi-Fi HaLow adapter",
+       vendor: "Morse Micro",
+       chip: "MM8108",
+       locked: true
+     }},
+
     # ── Generic USB-to-serial chipsets (kind is editable) ─────────
     # The same chip is sold in both TTL pigtails and DB9 RS-232 cables;
     # the level shifter sits on the cable PCB, outside the USB
@@ -188,7 +200,8 @@ defmodule UniversalProxy.Hardware do
     zigbee: "Zigbee",
     ir: "IR",
     infrared: "IR",
-    bt_audio: "BT Audio"
+    bt_audio: "BT Audio",
+    halow: "Wi-Fi HaLow"
   }
 
   @doc "List of all VID/PID entries the module recognises (for introspection)."
