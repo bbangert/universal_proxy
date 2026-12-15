@@ -114,7 +114,7 @@ defmodule UniversalProxy.HaLow.DaemonTest do
   describe "logging" do
     test "a real daemon runs with the PATH env", %{tmp_dir: tmp_dir} do
       script = Path.join(tmp_dir, "echo_path")
-      File.write!(script, "#!/bin/sh\necho \"PATH=$PATH\"\nexec /bin/sleep 5\n")
+      File.write!(script, "#!/bin/sh\necho \"PATH=$PATH\"\nexec /bin/sleep 60\n")
       File.chmod!(script, 0o755)
       test = self()
 
@@ -127,8 +127,10 @@ defmodule UniversalProxy.HaLow.DaemonTest do
 
       capture_log(fn ->
         pid = start_supervised!(spec)
-        assert_receive {:line, "PATH=/x:/y"}, 2_000
-        stop_supervised(:t)
+        # Generous: a real subprocess under a loaded async run. MuonTrap
+        # kills the sleep on stop.
+        assert_receive {:line, "PATH=/x:/y"}, 10_000
+        :ok = stop_supervised(:t)
         refute Process.alive?(pid)
       end)
     end

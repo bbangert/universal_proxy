@@ -1,6 +1,7 @@
 defmodule UniversalProxy.HaLow.RegdomTest do
-  # async: false — the fake runner keeps its reply in a named Agent.
-  use ExUnit.Case, async: false
+  # The fake runner keeps its reply in the test process's dictionary:
+  # `Regdom` calls the runner from the calling process.
+  use ExUnit.Case, async: true
 
   alias UniversalProxy.HaLow.Regdom
 
@@ -22,14 +23,14 @@ defmodule UniversalProxy.HaLow.RegdomTest do
     @moduledoc false
     @behaviour UniversalProxy.HaLow.Runner
 
-    def start(reply), do: Agent.start_link(fn -> %{reply: reply, calls: []} end, name: __MODULE__)
-    def calls, do: Agent.get(__MODULE__, &Enum.reverse(&1.calls))
+    def start(reply), do: Process.put(__MODULE__, %{reply: reply, calls: []})
+    def calls, do: Enum.reverse(Process.get(__MODULE__).calls)
 
     @impl true
     def cmd(binary, args, _opts) do
-      Agent.get_and_update(__MODULE__, fn s ->
-        {s.reply, %{s | calls: [[binary | args] | s.calls]}}
-      end)
+      s = Process.get(__MODULE__)
+      Process.put(__MODULE__, %{s | calls: [[binary | args] | s.calls]})
+      s.reply
     end
   end
 
