@@ -1,0 +1,395 @@
+defmodule UniversalProxyWeb.OverviewHaLowTest do
+  @moduledoc "The Wi-Fi HaLow row and drawer on the Overview tab."
+  use ExUnit.Case, async: false
+
+  import Phoenix.LiveViewTest
+  import Phoenix.ConnTest
+
+  alias UniversalProxy.HaLowStub
+
+  @endpoint UniversalProxyWeb.Endpoint
+  @pubsub UniversalProxy.PubSub
+
+  # Never a valid value anywhere on screen: if it shows, a secret leaked.
+  @stored_secret "STORED-SECRET-sentinel-9f2c"
+
+  setup do
+    {:ok, conn: build_conn()}
+  end
+
+  defp present(overrides \\ []),
+    do:
+      HaLowStub.payload_fixture(
+        [present?: true, slot_sub: "1-1.2", ifname: "wlan1", mac: "0c:bf:74:00:11:22"] ++
+          overrides
+      )
+
+  defp push_state(payload),
+    do: Phoenix.PubSub.broadcast(@pubsub, "halow:state", {:halow_state, payload})
+
+  defp open_drawer(view), do: view |> element("tr[phx-click='select_halow']") |> render_click()
+
+  defp change(view, params), do: view |> element("#halow-drawer form") |> render_change(params)
+
+  # The passphrase inputs are `phx-update="ignore"`: a browser keeps the
+  # typed value in the DOM and submits it, the test DOM has none, so tests
+  # pass it explicitly as a browser would.
+  defp submit(view, params \\ %{}),
+    do: view |> element("#halow-drawer form") |> render_submit(params)
+
+  defp assert_put(expected) do
+    assert_receive {:halow_call, :put_settings, [params]}
+    assert params == expected
+    refute_receive {:halow_call, :put_settings, _}, 50
+  end
+
+  describe "row" do
+    test "no row when HaLow is unsupported (the host default)", %{conn: conn} do
+      {:ok, _view, html} = live(conn, "/")
+      refute html =~ "select_halow"
+      refute html =~ "Wi-Fi HaLow"
+    end
+
+    test "no row when the stub reports unsupported even if configured", %{conn: conn} do
+      HaLowStub.install(self(),
+        state: HaLowStub.payload_fixture(supported?: false, present?: true, mode: :ap)
+      )
+
+      {:ok, _view, html} = live(conn, "/")
+      refute html =~ "select_halow"
+    end
+
+    test "no row when unplugged and off", %{conn: conn} do
+      HaLowStub.install(self())
+      {:ok, _view, html} = live(conn, "/")
+      refute html =~ "select_halow"
+    end
+
+    test "a configured but unplugged adapter shows as Not connected", %{conn: conn} do
+      HaLowStub.install(self(),
+        state: HaLowStub.payload_fixture(mode: :ap),
+        settings:
+          HaLowStub.settings_fixture(mode: :ap, ap: %{ssid: "Barn", passphrase_set?: true})
+      )
+
+      {:ok, _view, html} = live(conn, "/")
+      assert html =~ "select_halow"
+      assert html =~ "Wi-Fi HaLow adapter"
+      assert html =~ "Not connected"
+    end
+
+    test "an attached adapter appears on broadcast", %{conn: conn} do
+      HaLowStub.install(self())
+      {:ok, view, _html} = live(conn, "/")
+
+      push_state(present())
+      html = render(view)
+      assert html =~ "select_halow"
+      assert html =~ "1-1.2"
+      assert html =~ "Morse Micro MM8108 · wlan1"
+    end
+  end
+
+  describe "drawer" do
+    setup do
+      HaLowStub.install(self(),
+        state: present(),
+        settings: HaLowStub.settings_fixture(client: %{ssid: "Upstream", passphrase_set?: true})
+      )
+
+      :ok
+    end
+
+    test "opens with status, identity and the mode control", %{conn: conn} do
+      {:ok, view, _html} = live(conn, "/")
+      html = open_drawer(view)
+
+      assert has_element?(view, "#halow-drawer")
+      assert has_element?(view, "#halow-status[aria-live='polite']", "Wi-Fi HaLow is off")
+      assert html =~ "wlan1"
+      assert html =~ "0c:bf:74:00:11:22"
+      assert has_element?(view, "button[phx-value-mode='off'][aria-pressed='true']")
+      assert has_element?(view, "label[for='halow-country']")
+      assert has_element?(view, "#halow-save[disabled]")
+
+      view |> element("#halow-drawer button[phx-click='close_halow_drawer']") |> render_click()
+      refute has_element?(view, "#halow-drawer")
+    end
+
+    test "switching mode shows the matching form and what it needs", %{conn: conn} do
+      {:ok, view, _html} = live(conn, "/")
+      open_drawer(view)
+
+      html = view |> element("button[phx-value-mode='ap']") |> render_click()
+      assert has_element?(view, "#halow-ap-ssid")
+      assert has_element?(view, "label[for='halow-ap-ssid']")
+      assert html =~ "Clients join your Ethernet network (bridged)"
+      assert html =~ "No stations connected"
+      assert html =~ "Enter a network name."
+      assert has_element?(view, "#halow-save[disabled]")
+
+      view |> element("button[phx-value-mode='client']") |> render_click()
+      assert has_element?(view, "#halow-client-ssid[value='Upstream']")
+      # Stored client passphrase: no input, a Change affordance instead.
+      assert render(view) =~ "Passphrase set"
+      refute has_element?(view, "input[name='client_passphrase']")
+    end
+
+    test "AP validation errors render inline", %{conn: conn} do
+      {:ok, view, _html} = live(conn, "/")
+      open_drawer(view)
+      view |> element("button[phx-value-mode='ap']") |> render_click()
+
+      html =
+        change(view, %{
+          "_target" => ["ap_passphrase"],
+          "ap_ssid" => "",
+          "ap_passphrase" => "short"
+        })
+
+      assert html =~ "Passphrase must be 8–63 characters."
+
+      html =
+        change(view, %{
+          "_target" => ["ap_passphrase"],
+          "ap_ssid" => "Barn",
+          "ap_passphrase" => ~s(abc"defghij)
+        })
+
+      assert html =~ "printable ASCII characters only"
+
+      html =
+        change(view, %{"_target" => ["ap_ssid"], "ap_ssid" => "", "ap_passphrase" => "longenough"})
+
+      assert html =~ "Enter a network name."
+      assert has_element?(view, "#halow-save[disabled]")
+    end
+
+    test "a width change repopulates the channel list", %{conn: conn} do
+      {:ok, view, _html} = live(conn, "/")
+      open_drawer(view)
+      view |> element("button[phx-value-mode='ap']") |> render_click()
+
+      assert has_element?(
+               view,
+               "#halow-ap-channel option[value='28'][selected]",
+               "28 — 916.0 MHz"
+             )
+
+      change(view, %{"_target" => ["ap_width"], "ap_width" => "2", "ap_channel" => "28"})
+
+      assert has_element?(view, "#halow-ap-width option[value='2'][selected]")
+      refute has_element?(view, "#halow-ap-channel option[value='28']")
+      # Nearest 2 MHz channel to 28 (26 and 30 tie; the lower wins).
+      assert has_element?(
+               view,
+               "#halow-ap-channel option[value='26'][selected]",
+               "26 — 915.0 MHz"
+             )
+
+      assert has_element?(view, "#halow-ap-channel option[value='50']")
+    end
+
+    test "enabling the AP warns about the bridge, then saves exactly the change", %{conn: conn} do
+      {:ok, view, _html} = live(conn, "/")
+      open_drawer(view)
+      view |> element("button[phx-value-mode='ap']") |> render_click()
+
+      change(view, %{
+        "_target" => ["ap_passphrase"],
+        "ap_ssid" => "Barn",
+        "ap_passphrase" => "correct horse"
+      })
+
+      refute has_element?(view, "#halow-save[disabled]")
+      html = submit(view, %{"ap_passphrase" => "correct horse"})
+      assert html =~ "This moves the device&#39;s network connection onto a bridge."
+      refute_receive {:halow_call, :put_settings, _}, 50
+
+      view |> element("button[phx-click='halow_confirm_save']") |> render_click()
+
+      assert_put(%{mode: :ap, ap: %{ssid: "Barn", passphrase: "correct horse"}})
+
+      html = render(view)
+      assert html =~ "Wi-Fi HaLow settings saved."
+      refute html =~ "correct horse"
+      refute has_element?(view, "#halow-bridge-confirm")
+      # Now stored: shown as set, never as a value.
+      assert html =~ "Passphrase set"
+    end
+
+    test "cancelling the bridge warning saves nothing", %{conn: conn} do
+      {:ok, view, _html} = live(conn, "/")
+      open_drawer(view)
+      view |> element("button[phx-value-mode='ap']") |> render_click()
+
+      change(view, %{
+        "_target" => ["ap_ssid"],
+        "ap_ssid" => "Barn",
+        "ap_passphrase" => "longenough"
+      })
+
+      submit(view, %{"ap_passphrase" => "longenough"})
+
+      view |> element("button[phx-click='halow_cancel_confirm']") |> render_click()
+      refute has_element?(view, "#halow-bridge-confirm")
+      refute_receive {:halow_call, :put_settings, _}, 50
+
+      # A crafted confirm without arming does nothing either.
+      render_click(view, "halow_confirm_save", %{})
+      refute_receive {:halow_call, :put_settings, _}, 50
+    end
+
+    test "a client change saves without the bridge warning and only its section", %{conn: conn} do
+      {:ok, view, _html} = live(conn, "/")
+      open_drawer(view)
+      view |> element("button[phx-value-mode='client']") |> render_click()
+      change(view, %{"_target" => ["client_ssid"], "client_ssid" => "Upstream 2"})
+
+      submit(view)
+      assert_put(%{mode: :client, client: %{ssid: "Upstream 2"}})
+      refute has_element?(view, "#halow-bridge-confirm")
+    end
+
+    test "save errors render their copy", %{conn: conn} do
+      {:ok, view, _html} = live(conn, "/")
+      open_drawer(view)
+      view |> element("button[phx-value-mode='client']") |> render_click()
+
+      for {reply, copy} <- [
+            {{:error, :timeout}, "The device didn&#39;t answer in time."},
+            {{:error, :unavailable}, "Wi-Fi HaLow settings are unavailable right now."},
+            {{:error, {{:client, :passphrase}, :bad_length}},
+             "Passphrase must be 8–63 characters."},
+            {{:error, {{:client, :ssid}, :bad_length}}, "Network name must be 1–32 bytes."},
+            {{:error, :not_persisted}, "couldn&#39;t be written to storage"},
+            {{:error, {:bogus, make_ref()}}, "The settings couldn&#39;t be saved."}
+          ] do
+        HaLowStub.put_replies(%{put_settings: reply})
+        change(view, %{"_target" => ["client_ssid"], "client_ssid" => "Other"})
+        html = submit(view)
+        assert_receive {:halow_call, :put_settings, _}
+        assert html =~ copy
+        refute html =~ "#Reference"
+      end
+    end
+
+    test "an AP passphrase error from the store lands next to the field", %{conn: conn} do
+      HaLowStub.put_replies(%{put_settings: {:error, {{:ap, :passphrase}, :bad_length}}})
+      {:ok, view, _html} = live(conn, "/")
+      open_drawer(view)
+      view |> element("button[phx-value-mode='ap']") |> render_click()
+
+      change(view, %{
+        "_target" => ["ap_ssid"],
+        "ap_ssid" => "Barn",
+        "ap_passphrase" => "longenough"
+      })
+
+      submit(view, %{"ap_passphrase" => "longenough"})
+      view |> element("button[phx-click='halow_confirm_save']") |> render_click()
+
+      assert_receive {:halow_call, :put_settings, _}
+
+      assert has_element?(
+               view,
+               "#halow-drawer .text-danger",
+               "Passphrase must be 8–63 characters."
+             )
+    end
+
+    test "a state broadcast updates the status but keeps the draft", %{conn: conn} do
+      {:ok, view, _html} = live(conn, "/")
+      open_drawer(view)
+      view |> element("button[phx-value-mode='ap']") |> render_click()
+
+      change(view, %{
+        "_target" => ["ap_ssid"],
+        "ap_ssid" => "Half typed",
+        "ap_width" => "4",
+        "ap_channel" => "24"
+      })
+
+      push_state(present(mode: :ap, daemon: :starting))
+
+      assert has_element?(view, "#halow-status", "Starting…")
+      assert has_element?(view, "#halow-ap-ssid[value='Half typed']")
+      assert has_element?(view, "#halow-ap-width option[value='4'][selected]")
+      assert has_element?(view, "button[phx-value-mode='ap'][aria-pressed='true']")
+    end
+
+    test "discard restores the stored settings", %{conn: conn} do
+      {:ok, view, _html} = live(conn, "/")
+      open_drawer(view)
+      view |> element("button[phx-value-mode='client']") |> render_click()
+      change(view, %{"_target" => ["client_ssid"], "client_ssid" => "Changed"})
+
+      view |> element("button[phx-click='halow_discard']") |> render_click()
+      assert has_element?(view, "button[phx-value-mode='off'][aria-pressed='true']")
+      assert has_element?(view, "#halow-save[disabled]")
+    end
+
+    test "errors show their log lines collapsed", %{conn: conn} do
+      {:ok, view, _html} = live(conn, "/")
+
+      push_state(
+        present(mode: :ap, daemon: {:error, :crashloop}, last_log: ["line one", "line two"])
+      )
+
+      html = open_drawer(view)
+
+      assert html =~ "keeps crashing"
+      assert has_element?(view, "#halow-drawer details summary", "Last log lines")
+      assert html =~ "line one"
+    end
+  end
+
+  describe "secrets" do
+    test "the stored passphrase never reaches the page", %{conn: conn} do
+      # A stub that (wrongly) hands the LiveView a passphrase must still
+      # never get it rendered: the drawer only reads `passphrase_set?`.
+      settings =
+        HaLowStub.settings_fixture(mode: :ap, ap: %{ssid: "Barn", passphrase_set?: true})
+        |> put_in([:ap, :passphrase], @stored_secret)
+        |> put_in([:client, :passphrase], @stored_secret)
+
+      HaLowStub.install(self(), state: present(mode: :ap), settings: settings)
+
+      {:ok, view, html} = live(conn, "/")
+      refute html =~ @stored_secret
+
+      html = open_drawer(view)
+      refute html =~ @stored_secret
+      assert html =~ "Passphrase set"
+
+      view
+      |> element("button[phx-click='halow_edit_passphrase'][phx-value-section='ap']")
+      |> render_click()
+
+      refute render(view) =~ @stored_secret
+
+      view |> element("button[phx-value-mode='client']") |> render_click()
+      refute render(view) =~ @stored_secret
+    end
+
+    test "a typed passphrase is never echoed into a value attribute", %{conn: conn} do
+      HaLowStub.install(self(), state: present(), settings: HaLowStub.settings_fixture())
+      {:ok, view, _html} = live(conn, "/")
+      open_drawer(view)
+      view |> element("button[phx-value-mode='client']") |> render_click()
+
+      html =
+        change(view, %{
+          "_target" => ["client_passphrase"],
+          "client_ssid" => "Upstream",
+          "client_passphrase" => "typed-secret-123"
+        })
+
+      refute html =~ "typed-secret-123"
+
+      submit(view, %{"client_passphrase" => "typed-secret-123"})
+      assert_put(%{mode: :client, client: %{ssid: "Upstream", passphrase: "typed-secret-123"}})
+      refute render(view) =~ "typed-secret-123"
+    end
+  end
+end
