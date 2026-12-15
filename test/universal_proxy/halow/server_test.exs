@@ -1214,6 +1214,64 @@ defmodule UniversalProxy.HaLow.ServerTest do
       assert Agent.get(policy, &elem(&1, 1)) == reads
     end
 
+    test "a failed bridge removal is retried after :retry_interval", ctx do
+      {:ok, fail?} = Agent.start_link(fn -> true end)
+      base = FakeNet.opts(ctx.net)[:deconfigure_fn]
+
+      opts =
+        Keyword.put(FakeNet.opts(ctx.net), :deconfigure_fn, fn ifname, o ->
+          if ifname == "br0" and Agent.get(fail?, & &1),
+            do: {:error, :busy},
+            else: base.(ifname, o)
+        end)
+
+      add_adapter(ctx.sys)
+      ap_mode(ctx)
+      server = start_server(ctx, network_opts: opts, retry_interval: 50)
+      :ok = Server.check_now(server)
+      await_state(&(&1.daemon == :running))
+
+      capture_log(fn ->
+        :ok = Settings.put(ctx.settings, %{mode: :off})
+        await_state(&(&1.network == {:error, :busy}))
+        Agent.update(fail?, fn _ -> false end)
+        await_state(&(&1.network == :none))
+      end)
+
+      assert FakeNet.get(ctx.net, ["interface", "eth0", "config"]).ipv4 == %{method: :dhcp}
+    end
+
+    test "a superseded bridge enable is still recorded, then undone", ctx do
+      test = self()
+      base = FakeNet.opts(ctx.net)[:configure_fn]
+
+      opts =
+        Keyword.put(FakeNet.opts(ctx.net), :configure_fn, fn
+          "br0", config, o ->
+            send(test, {:held, self()})
+
+            receive do
+              :go -> base.("br0", config, o)
+            end
+
+          ifname, config, o ->
+            base.(ifname, config, o)
+        end)
+
+      ap_mode(ctx)
+      server = start_server(ctx, network_opts: opts)
+      :ok = Server.check_now(server)
+      assert_receive {:held, task}, @wait
+
+      :ok = Settings.put(ctx.settings, %{mode: :off})
+      _ = Server.get_state(server)
+      send(task, :go)
+
+      await_state(&(&1.mode == :off and &1.network == :none))
+      assert {:deconfigure, "br0", [persist: false]} in await_net_events(4)
+      assert FakeNet.get(ctx.net, ["interface", "eth0", "config"]).ipv4 == %{method: :dhcp}
+    end
+
     test "a failed network change is an error with no daemon", ctx do
       add_adapter(ctx.sys)
       ap_mode(ctx)
@@ -1386,6 +1444,50 @@ defmodule UniversalProxy.HaLow.ServerTest do
       await_state(&(&1.daemon == :running))
 
       assert [{:deconfigure, "wlan1", [persist: false]} | _] = net_events()
+    end
+
+    test "a failed start-up sweep does not hold the AP", ctx do
+      FakeNet.put(ctx.net, ["interface", "wlan9", "type"], StationTechnology)
+      add_adapter(ctx.sys)
+      ap_mode(ctx)
+
+      opts =
+        Keyword.put(FakeNet.opts(ctx.net), :deconfigure_fn, fn _, _ -> {:error, :busy} end)
+
+      server = start_server(ctx, network_opts: opts)
+
+      capture_log(fn ->
+        :ok = Server.check_now(server)
+        assert_receive {:daemon_pid, :ap, _}, @wait
+        assert %{network: :bridged} = await_state(&(&1.daemon == :running))
+      end)
+    end
+
+    test "a failed station_up keeps the supplicant and retries the addressing", ctx do
+      {:ok, fail?} = Agent.start_link(fn -> true end)
+      base = FakeNet.opts(ctx.net)[:configure_fn]
+
+      opts =
+        Keyword.put(FakeNet.opts(ctx.net), :configure_fn, fn
+          "wlan1", config, o ->
+            if Agent.get(fail?, & &1), do: {:error, :boom}, else: base.("wlan1", config, o)
+
+          ifname, config, o ->
+            base.(ifname, config, o)
+        end)
+
+      capture_log(fn ->
+        {server, pid} = running_client(ctx, network_opts: opts, retry_interval: 50)
+
+        assert %{daemon: :running} = await_state(&(&1.network == {:error, :boom}))
+        assert Process.alive?(pid)
+        refute {:daemon_stopped, :client} in Fake.events()
+
+        Agent.update(fail?, fn _ -> false end)
+        await_state(&(&1.network == {:link_only, :ethernet_preferred}))
+        assert Process.alive?(pid)
+        assert %{daemon: :running} = Server.get_state(server)
+      end)
     end
 
     test "nothing is swept or configured when there is no station", ctx do
