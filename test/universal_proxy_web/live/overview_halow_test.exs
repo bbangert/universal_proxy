@@ -352,6 +352,26 @@ defmodule UniversalProxyWeb.OverviewHaLowTest do
       assert_put(%{mode: :ap, ap: %{ssid: "Barn", passphrase: "longenough"}})
     end
 
+    test "a save writes only the fields edited here, not another tab's older values",
+         %{conn: conn} do
+      HaLowStub.install(self(),
+        state: present(mode: :ap, daemon: :running, network: :bridged),
+        settings:
+          HaLowStub.settings_fixture(mode: :ap, ap: %{ssid: "Barn", passphrase_set?: true})
+      )
+
+      {:ok, view, _html} = live(conn, "/")
+      open_drawer(view)
+      change(view, %{"_target" => ["ap_ssid"], "ap_ssid" => "Barn 2"})
+
+      # Another tab moves the channel meanwhile.
+      :ok = HaLowStub.put_settings(%{ap: %{channel: 44}})
+      assert_receive {:halow_call, :put_settings, _}
+
+      submit(view)
+      assert_put(%{ap: %{ssid: "Barn 2"}})
+    end
+
     test "cancelling the bridge warning saves nothing", %{conn: conn} do
       {:ok, view, _html} = live(conn, "/")
       open_drawer(view)
