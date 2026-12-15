@@ -33,7 +33,11 @@ defmodule UniversalProxy.HaLow.ServerTest do
       log({:cmd, binary, args})
       send(get(:test), {:cmd, binary, args})
 
-      case Agent.get_and_update(__MODULE__, fn s -> {s.block, %{s | block: nil}} end) do
+      # `:block` holds the next command of that binary (others pass through).
+      case Agent.get_and_update(__MODULE__, fn
+             %{block: ^binary} = s -> {binary, %{s | block: nil}}
+             s -> {nil, s}
+           end) do
         ^binary ->
           send(get(:test), {:blocked, self()})
 
@@ -586,6 +590,57 @@ defmodule UniversalProxy.HaLow.ServerTest do
 
     refute_received {:daemon_spec, _, _, _}
     assert Enum.count(Fake.events(), &match?({:cmd, "modprobe", _}, &1)) == 2
+  end
+
+  test "a replug after a regdom mismatch gets a fresh corrective reload", ctx do
+    Fake.put(:regdom_on_load, "00")
+    add_adapter(ctx.sys)
+    ap_mode(ctx)
+    server = start_server(ctx)
+
+    capture_log(fn ->
+      :ok = Server.check_now(server)
+      await_state(&match?({:error, {:module, {:regdom_mismatch, "00"}}}, &1.daemon))
+
+      remove_adapter(ctx.sys)
+      :ok = Server.check_now(server)
+      await_state(&(not &1.present?))
+
+      # The replugged radio still reads "00" until morse is reloaded.
+      Fake.put(:regdom_on_load, "US")
+      Fake.put(:log, [])
+      add_adapter(ctx.sys)
+      add_netdev(ctx.sys)
+      :ok = Server.check_now(server)
+      assert_receive {:daemon_pid, :ap, _}, @wait
+    end)
+
+    assert {:cmd, "rmmod", ["morse"]} in Fake.events()
+    assert %{daemon: :running} = Server.get_state(server)
+  end
+
+  test "a failed corrective reload does not use up the retry", ctx do
+    add_adapter(ctx.sys)
+    add_netdev(ctx.sys)
+    File.mkdir_p!(Path.join(ctx.sys, "module/morse/parameters"))
+    File.write!(Path.join(ctx.sys, "module/morse/parameters/country"), "US\n")
+    Fake.put(:regdom, "00")
+    Fake.put(:block, "rmmod")
+    ap_mode(ctx)
+    server = start_server(ctx, retry_interval: 50)
+
+    capture_log(fn ->
+      :ok = Server.check_now(server)
+      assert_receive {:blocked, task}, @wait
+      send(task, {:release, {"rmmod: busy\n", 1}})
+      await_state(&match?({:error, {:module, {1, "rmmod: busy"}}}, &1.daemon))
+
+      # The retry reads the domain again and reloads, this time for real.
+      assert_receive {:daemon_pid, :ap, _}, @wait
+    end)
+
+    assert Enum.count(Fake.events(), &(&1 == {:cmd, "rmmod", ["morse"]})) == 2
+    assert %{daemon: :running} = Server.get_state(server)
   end
 
   test "an unreadable regulatory domain does not hold the daemon", ctx do

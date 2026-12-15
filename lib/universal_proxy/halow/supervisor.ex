@@ -1,14 +1,18 @@
 defmodule UniversalProxy.HaLow.Supervisor do
   @moduledoc """
-  Groups the HaLow `DaemonSupervisor` and `Server` under `:one_for_all`
-  (the `UniversalProxy.Storage.Supervisor` precedent).
+  Groups the HaLow `DaemonSupervisor`, `TaskSupervisor` and `Server`
+  under `:one_for_all` (the `UniversalProxy.Storage.Supervisor`
+  precedent).
 
   If `HaLow.Server` crashes, the `DaemonSupervisor` — and with it a
   running `hostapd_s1g` / `wpa_supplicant_s1g` — is torn down too. An
   orphaned daemon would keep beaconing (or associating) with a config the
   restarted Server knows nothing about and never monitors. A fresh
   `Server` re-derives everything from `Probe` + `Settings` and starts its
-  own daemon.
+  own daemon. The same goes for the Server's in-flight
+  `modprobe`/`rmmod` jobs: they run under the subtree's own
+  `TaskSupervisor`, so a restarted Server never races a job of its
+  predecessor (an old `rmmod` removing the new daemon's module).
 
   `HaLow.Settings` is deliberately **not** a child here: it sits at the
   top level of `application.ex` so a crash in this subtree never closes
@@ -24,6 +28,7 @@ defmodule UniversalProxy.HaLow.Supervisor do
   alias UniversalProxy.HaLow
 
   @daemon_supervisor HaLow.DaemonSupervisor
+  @task_supervisor HaLow.TaskSupervisor
 
   @spec start_link(keyword()) :: Supervisor.on_start() | :ignore
   def start_link(opts \\ []) do
@@ -47,14 +52,17 @@ defmodule UniversalProxy.HaLow.Supervisor do
   @impl true
   def init(opts) do
     daemon_supervisor = Keyword.get(opts, :daemon_supervisor, @daemon_supervisor)
+    task_supervisor = Keyword.get(opts, :task_supervisor, @task_supervisor)
 
     server_opts =
       opts
       |> Keyword.delete(:name)
       |> Keyword.put(:daemon_supervisor, daemon_supervisor)
+      |> Keyword.put(:task_supervisor, task_supervisor)
 
     children = [
       {DynamicSupervisor, name: daemon_supervisor, strategy: :one_for_one},
+      {Task.Supervisor, name: task_supervisor},
       {HaLow.Server, server_opts}
     ]
 

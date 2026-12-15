@@ -51,7 +51,8 @@ defmodule UniversalProxy.HaLow.Server do
        `HaLow.DaemonSupervisor`, then monitored.
 
   `modprobe`/`rmmod`/`dmesg`/`iw` run in a `Task.Supervisor.async_nolink/2`
-  task, one at a time, so a slow module load never blocks `get_state/1`.
+  task under `HaLow.TaskSupervisor` (inside this subtree, so a job never
+  outlives the server that started it), one at a time, so a slow module load never blocks `get_state/1`.
   Every job carries the generation it was started in; a settings change
   bumps the generation, and a result from an older generation is dropped
   (only a successful module load still resets the failsafe check,
@@ -172,7 +173,7 @@ defmodule UniversalProxy.HaLow.Server do
             daemon_fun: nil,
             daemon_opts: [],
             daemon_supervisor: UniversalProxy.HaLow.DaemonSupervisor,
-            task_supervisor: UniversalProxy.TaskSupervisor,
+            task_supervisor: UniversalProxy.HaLow.TaskSupervisor,
             now_fun: nil,
             poll_interval: @poll_interval,
             fallback_poll_interval: @fallback_poll_interval,
@@ -298,7 +299,7 @@ defmodule UniversalProxy.HaLow.Server do
       daemon_opts: Keyword.get(opts, :daemon_opts, []),
       daemon_supervisor:
         Keyword.get(opts, :daemon_supervisor, UniversalProxy.HaLow.DaemonSupervisor),
-      task_supervisor: Keyword.get(opts, :task_supervisor, UniversalProxy.TaskSupervisor),
+      task_supervisor: Keyword.get(opts, :task_supervisor, UniversalProxy.HaLow.TaskSupervisor),
       now_fun: Keyword.get(opts, :now_fun, fn -> System.monotonic_time(:millisecond) end),
       poll_interval: Keyword.get(opts, :poll_interval, @poll_interval),
       fallback_poll_interval: Keyword.get(opts, :fallback_poll_interval, @fallback_poll_interval),
@@ -464,20 +465,24 @@ defmodule UniversalProxy.HaLow.Server do
     end
   end
 
-  # A new or different adapter is a replug: it wipes the crash history and
-  # sticky errors, the same as a settings change.
+  # A new or different adapter is a replug: it wipes the crash history,
+  # sticky errors and the per-attempt reload guards, the same as a
+  # settings change.
   defp absorb_scan(state, scan) do
     state =
       if scan.adapter != nil and scan.adapter != state.scan.adapter do
         state
         |> cancel_backoff()
+        |> cancel_retry()
         |> Map.merge(%{
           crashloop?: false,
           fast_failures: 0,
           netdev_error?: false,
           netdev_attempts: 0,
-          module_error: nil
+          module_error: nil,
+          module_loads: 0
         })
+        |> then(&%{&1 | flap: %{&1.flap | reloads: 0}})
       else
         state
       end
@@ -853,8 +858,14 @@ defmodule UniversalProxy.HaLow.Server do
     module_loaded(state, kind)
   end
 
+  # A reload that failed did not reset the domain, so it does not use up
+  # the one corrective reload a drift gets.
   defp apply_result(state, kind, {:module, {:error, reason}}) do
     Logger.error("HaLow: #{inspect(kind)} failed: #{inspect(reason)}")
+
+    state =
+      if match?({:reload, _}, kind), do: %{state | flap: %{state.flap | reloads: 0}}, else: state
+
     set_module_error(state, reason)
   end
 

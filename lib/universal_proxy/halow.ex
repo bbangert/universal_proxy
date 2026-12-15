@@ -11,6 +11,7 @@ defmodule UniversalProxy.HaLow do
                                 # (top-level in application.ex)
       HaLow.Supervisor          # :one_for_all, :ignore unless enabled
         HaLow.DaemonSupervisor  # DynamicSupervisor, holds the daemon
+        HaLow.TaskSupervisor    # the Server's modprobe/rmmod/iw jobs
         HaLow.Server            # convergence: module, netdev, daemon
       HaLow.{Probe,Kmod,Config,Channels,Hostapd,Supplicant,Daemon}
                                 # pure/seamed helpers

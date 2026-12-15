@@ -14,6 +14,17 @@ defmodule UniversalProxy.HaLowTest do
     assert :ok = HaLow.subscribe()
   end
 
+  test "the server's jobs run under the subtree's own task supervisor" do
+    {:ok, {flags, children}} = UniversalProxy.HaLow.Supervisor.init([])
+    assert flags.strategy == :one_for_all
+
+    ids = Enum.map(children, & &1.id)
+    assert ids == [HaLow.DaemonSupervisor, HaLow.TaskSupervisor, Server]
+
+    %{start: {Server, :start_link, [server_opts]}} = List.last(children)
+    assert server_opts[:task_supervisor] == UniversalProxy.HaLow.TaskSupervisor
+  end
+
   test "settings work through the top-level store, redacted" do
     settings = HaLow.settings()
     assert settings.mode in [:off, :ap, :client]
