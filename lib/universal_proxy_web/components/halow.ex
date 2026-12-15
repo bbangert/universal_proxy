@@ -157,23 +157,73 @@ defmodule UniversalProxyWeb.Components.HaLow do
   defp status(label, variant, text, detail \\ nil),
     do: %{label: label, variant: variant, text: text, detail: detail}
 
+  # `client.state` is the supplicant's link state once the server has read
+  # it (`nil` before): a link that is not up is "Connecting" whatever the
+  # addressing says.
   defp client_status(payload) do
     client = payload[:client] || %{}
     ssid = client[:ssid]
     ip = client[:ip]
+    link = client_link(client)
 
-    case payload[:network] do
-      :dhcp when is_binary(ip) ->
-        status("Connected", :success, connected_text(ssid), "IP address #{ip}")
+    case {client[:state], payload[:network]} do
+      {state, _network} when state not in [nil, :completed] ->
+        status("Connecting", :neutral, connecting_text(ssid), link_state_label(state))
 
-      {:link_only, :ethernet_preferred} ->
-        status("Link only", :neutral, "Ethernet preferred — link only, no IP")
+      {_state, :dhcp} when is_binary(ip) ->
+        status(
+          "Connected",
+          :success,
+          connected_text(ssid),
+          join_detail([link, "IP address #{ip}"])
+        )
 
-      {:link_only, :policy_deciding} ->
-        status("Link only", :neutral, "Waiting for the network policy — link only, no IP")
+      {_state, {:link_only, :ethernet_preferred}} ->
+        status("Link only", :neutral, "Ethernet preferred — link only, no IP", link)
+
+      {_state, {:link_only, :policy_deciding}} ->
+        status("Link only", :neutral, "Waiting for the network policy — link only, no IP", link)
 
       _connecting ->
-        status("Connecting", :neutral, connecting_text(ssid))
+        status("Connecting", :neutral, connecting_text(ssid), link)
+    end
+  end
+
+  @doc """
+  The client's association as `"Connected to <bssid> · <rssi> dBm"`, or
+  `nil` unless the supplicant reports a completed link.
+  """
+  @spec client_link(map() | nil) :: String.t() | nil
+  def client_link(%{state: :completed} = client) do
+    case {client[:bssid], client[:rssi]} do
+      {bssid, rssi} when is_binary(bssid) and is_integer(rssi) ->
+        "Connected to #{bssid} · #{rssi} dBm"
+
+      {bssid, _rssi} when is_binary(bssid) ->
+        "Connected to #{bssid}"
+
+      _ ->
+        "Connected"
+    end
+  end
+
+  def client_link(_client), do: nil
+
+  defp link_state_label(:disconnected), do: "Not connected"
+  defp link_state_label(:inactive), do: "Not connected"
+  defp link_state_label(:interface_disabled), do: "Interface disabled"
+  defp link_state_label(:scanning), do: "Scanning for the network"
+  defp link_state_label(state) when state in [:authenticating, :associating], do: "Joining"
+
+  defp link_state_label(state) when state in [:associated, :four_way_handshake, :group_handshake],
+    do: "Authenticating"
+
+  defp link_state_label(_state), do: nil
+
+  defp join_detail(parts) do
+    case Enum.filter(parts, &is_binary/1) do
+      [] -> nil
+      parts -> Enum.join(parts, " · ")
     end
   end
 
@@ -241,8 +291,8 @@ defmodule UniversalProxyWeb.Components.HaLow do
   @doc "A station row's signal, tolerant of missing keys."
   @spec station_signal(map()) :: String.t()
   def station_signal(station) do
-    case station[:rssi] || station[:signal] do
-      rssi when is_integer(rssi) -> "#{rssi} dBm"
+    case station[:signal_dbm] do
+      dbm when is_integer(dbm) -> "#{dbm} dBm"
       _ -> "—"
     end
   end
@@ -250,7 +300,7 @@ defmodule UniversalProxyWeb.Components.HaLow do
   @doc "A station row's connected time, tolerant of missing keys."
   @spec station_connected(map()) :: String.t()
   def station_connected(station) do
-    case station[:connected_secs] || station[:connected_time] do
+    case station[:connected_secs] do
       secs when is_integer(secs) and secs >= 3600 ->
         "#{div(secs, 3600)}h #{div(rem(secs, 3600), 60)}m"
 
@@ -493,7 +543,9 @@ defmodule UniversalProxyWeb.Components.HaLow do
             class="m-0 grid grid-cols-[120px_1fr] gap-x-4 gap-y-2.5 text-sm"
           >
             <dt class="text-fg-3">Link</dt>
-            <dd class="m-0 text-fg-1">{status(@payload).text}</dd>
+            <dd class="m-0 text-fg-1">
+              {client_link(@payload.client) || status(@payload).text}
+            </dd>
             <dt class="text-fg-3">IP address</dt>
             <dd class="m-0 text-fg-1 font-mono">{get_in(@payload, [:client, :ip]) || "—"}</dd>
           </dl>
@@ -650,8 +702,8 @@ defmodule UniversalProxyWeb.Components.HaLow do
     """
   end
 
-  # `nil` is "not reported" (the server does not list stations yet, or
-  # the AP is not running), never a measured zero.
+  # `nil` is "not reported" (no status read has succeeded yet, or the AP
+  # is not running), never a measured zero.
   attr(:stations, :any, required: true)
 
   defp stations(assigns) do

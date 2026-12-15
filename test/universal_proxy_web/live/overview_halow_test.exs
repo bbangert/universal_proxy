@@ -474,6 +474,68 @@ defmodule UniversalProxyWeb.OverviewHaLowTest do
       assert has_element?(view, "button[phx-value-mode='ap'][aria-pressed='true']")
     end
 
+    test "a running AP lists its stations from the state", %{conn: conn} do
+      {:ok, view, _html} = live(conn, "/")
+      open_drawer(view)
+      view |> element("button[phx-value-mode='ap']") |> render_click()
+
+      ap = %{ssid: "Barn", channel: 28, op_class: 71, width_mhz: 8, freq_mhz: 916.0}
+
+      push_state(
+        present(mode: :ap, daemon: :running, network: :bridged, ap: Map.put(ap, :stations, []))
+      )
+
+      assert render(view) =~ "No stations connected"
+
+      station = %{
+        mac: "00:3c:b7:a0:d4:68",
+        signal_dbm: -20,
+        connected_secs: 482,
+        rx_bytes: 10_402,
+        tx_bytes: 4021,
+        authorized?: true
+      }
+
+      push_state(
+        present(
+          mode: :ap,
+          daemon: :running,
+          network: :bridged,
+          ap: Map.put(ap, :stations, [station])
+        )
+      )
+
+      assert has_element?(view, "#halow-drawer td", "00:3c:b7:a0:d4:68")
+      assert has_element?(view, "#halow-drawer td", "-20 dBm")
+      assert has_element?(view, "#halow-drawer td", "8m 2s")
+    end
+
+    test "a connected client shows its access point and signal", %{conn: conn} do
+      {:ok, view, _html} = live(conn, "/")
+      open_drawer(view)
+      view |> element("button[phx-value-mode='client']") |> render_click()
+
+      client = %{
+        ssid: "Upstream",
+        state: :completed,
+        bssid: "0c:bf:74:00:00:09",
+        rssi: -52,
+        ip: nil
+      }
+
+      push_state(
+        present(
+          mode: :client,
+          daemon: :running,
+          network: {:link_only, :ethernet_preferred},
+          client: client
+        )
+      )
+
+      assert has_element?(view, "#halow-drawer dd", "Connected to 0c:bf:74:00:00:09 · -52 dBm")
+      assert has_element?(view, "#halow-status", "Connected to 0c:bf:74:00:00:09 · -52 dBm")
+    end
+
     test "discard restores the stored settings", %{conn: conn} do
       {:ok, view, _html} = live(conn, "/")
       open_drawer(view)
