@@ -1466,6 +1466,46 @@ defmodule UniversalProxy.HaLow.ServerTest do
       assert FakeNet.get(ctx.net, ["interface", "wlan9", "type"]) == VintageNet.Technology.Null
     end
 
+    test "a settings change during the start-up sweep still cleans up the kept station",
+         ctx do
+      FakeNet.put(ctx.net, ["interface", "wlan1", "type"], StationTechnology)
+      FakeNet.put(ctx.net, ["interface", "wlan1", "config"], @station_dhcp)
+      add_adapter(ctx.sys)
+      add_netdev(ctx.sys)
+      File.mkdir_p!(Path.join(ctx.sys, "module/morse/parameters"))
+      File.write!(Path.join(ctx.sys, "module/morse/parameters/country"), "US\n")
+      client_mode(ctx)
+
+      test = self()
+      {:ok, gate} = Agent.start_link(fn -> true end)
+      base = FakeNet.opts(ctx.net)[:match_fn]
+
+      opts =
+        Keyword.put(FakeNet.opts(ctx.net), :match_fn, fn
+          ["interface", :_, "config"] = pattern ->
+            if Agent.get_and_update(gate, &{&1, false}) do
+              send(test, {:sweep_blocked, self()})
+              receive do: (:release -> :ok)
+            end
+
+            base.(pattern)
+
+          pattern ->
+            base.(pattern)
+        end)
+
+      server = start_server(ctx, network_opts: opts)
+      :ok = Server.check_now(server)
+      assert_receive {:sweep_blocked, job}, @wait
+
+      :ok = Settings.put(ctx.settings, %{mode: :off})
+      _ = Server.get_state(server)
+      send(job, :release)
+
+      assert {:deconfigure, "wlan1", [persist: false]} in await_net_events(1)
+      assert FakeNet.get(ctx.net, ["interface", "wlan1", "type"]) == VintageNet.Technology.Null
+    end
+
     test "a failed start-up sweep does not hold the AP", ctx do
       FakeNet.put(ctx.net, ["interface", "wlan9", "type"], StationTechnology)
       FakeNet.put(ctx.net, ["interface", "wlan9", "config"], @station_dhcp)

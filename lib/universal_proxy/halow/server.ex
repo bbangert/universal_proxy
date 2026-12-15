@@ -1452,6 +1452,11 @@ defmodule UniversalProxy.HaLow.Server do
   defp net_done(state, {:station_up, ifname, method}),
     do: put_net(state, station: {ifname, method}, error: nil)
 
+  # The sweep that kept one station still owns it (method unknown), so a
+  # later pass deconfigures it if client mode is gone by then.
+  defp net_done(state, {:station_down, {:all_except, keep}}),
+    do: put_net(state, station: {keep, :unknown}, client_ip: nil, error: nil)
+
   defp net_done(state, {:station_down, _which}),
     do: put_net(state, station: nil, client_ip: nil, error: nil)
 
