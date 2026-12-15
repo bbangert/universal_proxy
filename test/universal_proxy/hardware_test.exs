@@ -16,6 +16,34 @@ defmodule UniversalProxy.HardwareTest do
     end
   end
 
+  describe "Morse Micro HaLow adapter" do
+    test "325b:8100 is a locked :halow device" do
+      assert {0x325B, 0x8100, info} =
+               Enum.find(Hardware.known_devices(), fn {vid, pid, _} ->
+                 {vid, pid} == {0x325B, 0x8100}
+               end)
+
+      assert %{kind: :halow, vendor: "Morse Micro", chip: "MM8108", locked: true} = info
+    end
+
+    test "resolves to the :halow kind and label in a port row" do
+      [port] =
+        Hardware.list_ports(
+          slots: nil,
+          enumerated: %{"ttyACM0" => %{vendor_id: 0x325B, product_id: 0x8100}},
+          bus_paths: %{"ttyACM0" => "1-1.2"},
+          saved_configs: %{},
+          line_settings: %{},
+          in_use_ports: MapSet.new()
+        )
+
+      assert port.kind == :halow
+      assert port.kind_label == "Wi-Fi HaLow"
+      assert port.name == "Wi-Fi HaLow adapter"
+      assert port.vidpid == "325B:8100"
+    end
+  end
+
   describe "list_ports/1 in dynamic mode (no slot mapping)" do
     test "auto-detects a Z-Wave ZWA-2 by VID/PID and locks the kind" do
       [port] =
