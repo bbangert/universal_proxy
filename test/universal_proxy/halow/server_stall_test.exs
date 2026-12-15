@@ -90,6 +90,8 @@ defmodule UniversalProxy.HaLow.ServerStallTest do
 
       _ ->
         add_adapter(ctx.sys)
+        # A module still loaded binds the device again as it re-enumerates.
+        if File.dir?(Path.join(ctx.sys, "module/morse")), do: add_netdev(ctx.sys)
     end
   end
 
@@ -350,7 +352,7 @@ defmodule UniversalProxy.HaLow.ServerStallTest do
   end
 
   test "one URB hiccup is not a stall; a burst over the threshold in one read is", ctx do
-    {server, _pid} = start_running(ctx, :ap)
+    {server, _pid} = start_running(ctx, :ap, stall_threshold: 6)
 
     kmsg(@wedge)
     :ok = Server.poll_status(server)
@@ -367,7 +369,8 @@ defmodule UniversalProxy.HaLow.ServerStallTest do
   end
 
   test "benign lines and another adapter's errors are not a stall", ctx do
-    {server, _pid} = start_running(ctx, :ap)
+    # A threshold the three lines of either kind would reach in one read.
+    {server, _pid} = start_running(ctx, :ap, stall_threshold: 3)
 
     kmsg([
       "morse_usb 1-1.3:1.0: morse_usb_reg32_read failed -16",
@@ -382,10 +385,19 @@ defmodule UniversalProxy.HaLow.ServerStallTest do
     :ok = Server.poll_status(server)
     assert %{radio: :ok, daemon: :running} = Server.get_state(server)
     refute_received {:port_off, _, _}
+
+    # The same count of the adapter's own evidence is a stall.
+    capture_log(fn ->
+      kmsg(@wedge)
+      :ok = Server.poll_status(server)
+      assert_receive {:port_off, _, _}, 2_000
+      await_state(&(&1.daemon == :running and &1.radio == :ok))
+    end)
   end
 
   test "the -19 burst of the server's own module unload is ignored", ctx do
-    {server, _pid} = start_running(ctx, :ap)
+    # The burst alone would reach this threshold if it were judged.
+    {server, _pid} = start_running(ctx, :ap, stall_threshold: 3)
     sys = ctx.sys
 
     # A country change reloads the module; rmmod prints the teardown burst.
@@ -409,7 +421,7 @@ defmodule UniversalProxy.HaLow.ServerStallTest do
   end
 
   test "the -19 burst of a mode change is ignored", ctx do
-    {server, _pid} = start_running(ctx, :ap)
+    {server, _pid} = start_running(ctx, :ap, stall_threshold: 3)
 
     capture_log(fn ->
       client_mode(ctx)
@@ -442,7 +454,7 @@ defmodule UniversalProxy.HaLow.ServerStallTest do
         assert %{daemon: :stopped, present?: true} =
                  await_state(&(&1.radio == {:error, :stalled}))
 
-        refute_receive {:port_off, _, _}, 50
+        refute_received {:port_off, _, _}
         refute Enum.any?(Fake.events(), &match?({:cmd, "rmmod", _}, &1))
         refute_received {:daemon_pid, _, _}
       end)
@@ -458,6 +470,63 @@ defmodule UniversalProxy.HaLow.ServerStallTest do
       stall(server)
       assert_receive {:port_off, _, _}, 2_000
     end)
+  end
+
+  test "an old reset falls out of the window and no longer counts", ctx do
+    now = :atomics.new(1, [])
+
+    {server, _pid} =
+      start_running(ctx, :ap,
+        stall_max_recoveries: 1,
+        stall_window_ms: 1_000,
+        now_fun: fn -> :atomics.get(now, 1) end
+      )
+
+    capture_log(fn ->
+      stall(server)
+      assert_receive {:port_off, _, _}, 2_000
+      assert_receive {:daemon_pid, :ap, _}, 2_000
+      await_state(&(&1.daemon == :running and &1.radio == :ok))
+      :ok = Server.poll_status(server)
+
+      :atomics.put(now, 1, 1_000)
+      stall(server)
+      assert_receive {:port_off, _, _}, 2_000
+      assert_receive {:daemon_pid, :ap, _}, 2_000
+      await_state(&(&1.daemon == :running and &1.radio == :ok))
+    end)
+  end
+
+  test "a reset that cannot be started is given up, not retried in a loop", ctx do
+    {server, _pid} = start_running(ctx, :ap, recovery_supervisor: :no_such_supervisor)
+
+    log =
+      capture_log(fn ->
+        stall(server)
+        assert %{daemon: :stopped} = await_state(&(&1.radio == {:error, :stalled}))
+      end)
+
+    assert log =~ "adapter reset failed ({:start,"
+    assert %{radio: {:error, :stalled}} = Server.get_state(server)
+    assert disable(ctx) == "0"
+    refute File.exists?(marker(ctx))
+    refute_received {:port_off, _, _}
+  end
+
+  test "a failed rmmod still power-cycles the port", ctx do
+    {server, _pid} = start_running(ctx, :ap)
+    Fake.reply_to("rmmod", "morse", {"rmmod: ERROR: Module morse is in use\n", 1})
+
+    log =
+      capture_log(fn ->
+        stall(server)
+        assert_receive {:port_off, _, _}, 2_000
+        await_state(&(&1.daemon == :running and &1.radio == :ok))
+      end)
+
+    assert log =~ "rmmod before the adapter reset failed"
+    assert disable(ctx) == "0"
+    refute File.exists?(marker(ctx))
   end
 
   test "a physical replug clears a given-up radio", ctx do

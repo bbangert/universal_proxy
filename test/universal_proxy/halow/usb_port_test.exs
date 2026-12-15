@@ -218,6 +218,20 @@ defmodule UniversalProxy.HaLow.UsbPortTest do
       assert File.read!(Path.join(ctx.sys, rel)) == "1"
     end
 
+    test "a failed switch-on keeps the marker; a vanished attribute drops it", ctx do
+      rel = "bus/usb/devices/1-1:1.0/1-1-port3/disable"
+      # A directory in its place: the write fails with :eisdir.
+      File.mkdir_p!(Path.join(ctx.sys, rel))
+      File.write!(ctx.marker, rel <> "\n0\n")
+
+      assert {:error, {:write, _, :eisdir}} = UsbPort.restore(ctx.marker, sys_root: ctx.sys)
+      assert File.exists?(ctx.marker)
+
+      File.rm_rf!(Path.join(ctx.sys, "bus"))
+      assert {:error, {:write, _, :enoent}} = UsbPort.restore(ctx.marker, sys_root: ctx.sys)
+      refute File.exists?(ctx.marker)
+    end
+
     test "a marker naming anything else is dropped unused", ctx do
       File.mkdir_p!(ctx.sys)
 

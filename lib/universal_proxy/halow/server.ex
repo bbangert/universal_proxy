@@ -2101,8 +2101,10 @@ defmodule UniversalProxy.HaLow.Server do
           | daemon: :stopped
         }
 
+      # Failed like a reset that ran: given up, never retried by the very
+      # pass that `reset_done/2` runs (a `:pending` phase would re-enter here).
       other ->
-        reset_done(state, {:error, {:start, other}})
+        reset_done(put_stall(state, phase: :recovering), {:error, {:start, other}})
     end
   end
 

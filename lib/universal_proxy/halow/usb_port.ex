@@ -114,7 +114,9 @@ defmodule UniversalProxy.HaLow.UsbPort do
   Switch back on whatever a marker left by an interrupted `power_cycle/2`
   says, then delete the marker. `:none` without a marker; a marker that
   names anything but a USB `disable`/`authorized` attribute is deleted
-  unused (`{:error, :invalid_marker}`).
+  unused (`{:error, :invalid_marker}`). A write that fails keeps the
+  marker for the next call, unless the attribute is gone (`:enoent`: the
+  hub or device left, so there is nothing left to switch on).
   """
   @spec restore(String.t(), keyword()) :: {:ok, String.t()} | :none | {:error, term()}
   def restore(marker, opts \\ []) do
@@ -131,7 +133,11 @@ defmodule UniversalProxy.HaLow.UsbPort do
             _ -> {:error, :invalid_marker}
           end
 
-        _ = File.rm(marker)
+        case result do
+          {:error, {:write, _path, posix}} when posix != :enoent -> :ok
+          _ -> _ = File.rm(marker)
+        end
+
         result
 
       {:error, _} ->
