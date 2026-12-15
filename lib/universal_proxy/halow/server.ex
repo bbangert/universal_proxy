@@ -821,8 +821,8 @@ defmodule UniversalProxy.HaLow.Server do
   end
 
   # The station must go when it is configured on anything but the netdev
-  # client mode keeps (unknown after a start: sweep every station-typed
-  # interface a previous incarnation may have left).
+  # client mode keeps (unknown after a start: sweep every station a
+  # previous incarnation may have left, except the one being kept).
   # Nothing while a failed station change waits for its retry.
   defp station_down(%{net: %{station_error: error}}, _settings) when error != nil, do: nil
 
@@ -831,6 +831,7 @@ defmodule UniversalProxy.HaLow.Server do
 
     case state.net.station do
       :unknown when keep == nil -> {:station_down, :all}
+      :unknown -> {:station_down, {:all_except, keep}}
       {ifname, _method} when ifname != keep -> {:station_down, ifname}
       _ -> nil
     end

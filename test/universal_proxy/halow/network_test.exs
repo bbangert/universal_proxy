@@ -669,6 +669,49 @@ defmodule UniversalProxy.HaLow.NetworkTest do
       assert FakeNet.calls(agent) == []
     end
 
+    test "a station is recognised by its stored config, even while typed Null" do
+      {agent, opts} =
+        fake(%{
+          ["interface", "wlan1", "type"] => VintageNet.Technology.Null,
+          ["interface", "wlan1", "config"] => %{type: StationTechnology, ipv4: %{method: :dhcp}}
+        })
+
+      assert :ok = Network.deconfigure_station("wlan1", opts)
+      assert FakeNet.calls(agent) == [{:deconfigure, "wlan1", [persist: false]}]
+
+      FakeNet.put(agent, ["interface", "wlan1", "config"], %{type: StationTechnology})
+      FakeNet.clear(agent)
+      assert :ok = Network.deconfigure_station(:all, opts)
+      assert FakeNet.calls(agent) == [{:deconfigure, "wlan1", [persist: false]}]
+    end
+
+    test "deconfigure_station({:all_except, ifname}) keeps that one" do
+      {agent, opts} = fake(%{})
+      :ok = Network.configure_station("wlan1", :dhcp, opts)
+      :ok = Network.configure_station("wlan2", :disabled, opts)
+      FakeNet.clear(agent)
+
+      assert :ok = Network.deconfigure_station({:all_except, "wlan1"}, opts)
+      assert FakeNet.calls(agent) == [{:deconfigure, "wlan2", [persist: false]}]
+    end
+
+    test "a deconfigure returns only once the station finished its down commands" do
+      agent = start_supervised!({FakeNet, model: true})
+      opts = FakeNet.opts(agent)
+      FakeNet.put(agent, ["interface", "wlan1", "present"], true)
+      :ok = Network.configure_station("wlan1", :dhcp, opts)
+      FakeNet.settle(agent)
+
+      assert :ok = Network.deconfigure_station("wlan1", opts)
+      assert FakeNet.get(agent, ["interface", "wlan1", "state"]) == :configured
+
+      # A wait that fails is the deconfigure's error.
+      :ok = Network.configure_station("wlan1", :dhcp, opts)
+      FakeNet.settle(agent)
+      opts = Keyword.put(opts, :wait_fn, fn "wlan1", _ -> {:error, :timeout} end)
+      assert {:error, :timeout} = Network.deconfigure_station("wlan1", opts)
+    end
+
     test "a method change waits for the previous configure's teardown" do
       agent = start_supervised!({FakeNet, model: true})
       opts = FakeNet.opts(agent)

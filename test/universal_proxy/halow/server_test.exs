@@ -1446,8 +1446,29 @@ defmodule UniversalProxy.HaLow.ServerTest do
       assert [{:deconfigure, "wlan1", [persist: false]} | _] = net_events()
     end
 
+    test "a restart straight into client mode sweeps stations on other netdevs", ctx do
+      FakeNet.put(ctx.net, ["interface", "wlan9", "type"], StationTechnology)
+      FakeNet.put(ctx.net, ["interface", "wlan9", "config"], @station_dhcp)
+      add_adapter(ctx.sys)
+      add_netdev(ctx.sys)
+      File.mkdir_p!(Path.join(ctx.sys, "module/morse/parameters"))
+      File.write!(Path.join(ctx.sys, "module/morse/parameters/country"), "US\n")
+      client_mode(ctx)
+      server = start_server(ctx)
+      :ok = Server.check_now(server)
+      assert_receive {:daemon_pid, :client, _}, @wait
+      await_state(&(&1.network == {:link_only, :ethernet_preferred}))
+
+      events = net_events()
+      assert {:deconfigure, "wlan9", [persist: false]} in events
+      refute Enum.any?(events, &match?({:deconfigure, "wlan1", _}, &1))
+      assert {:configure, "wlan1", @station_off, [persist: false]} in events
+      assert FakeNet.get(ctx.net, ["interface", "wlan9", "type"]) == VintageNet.Technology.Null
+    end
+
     test "a failed start-up sweep does not hold the AP", ctx do
       FakeNet.put(ctx.net, ["interface", "wlan9", "type"], StationTechnology)
+      FakeNet.put(ctx.net, ["interface", "wlan9", "config"], @station_dhcp)
       add_adapter(ctx.sys)
       ap_mode(ctx)
 

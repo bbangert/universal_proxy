@@ -352,20 +352,47 @@ defmodule UniversalProxy.HaLow.Network do
   end
 
   @doc """
-  Deconfigure the station `ifname`, or with `:all` every interface VintageNet
-  has typed as a station. No calls when there is none.
+  Deconfigure the station `ifname`; with `:all` every interface configured
+  as a station, with `{:all_except, ifname}` every one but `ifname`. No
+  calls when there is none.
+
+  A station is recognised by its stored `config`, which VintageNet updates
+  before acknowledging a configure (its `type` property can still be the
+  old one). Each deconfigure returns once the interface has finished its
+  down commands (bounded by `:settle_timeout_ms`), so nothing that follows
+  races them.
   """
-  @spec deconfigure_station(String.t() | :all, keyword()) :: :ok | {:error, term()}
-  def deconfigure_station(:all, opts) do
+  @spec deconfigure_station(String.t() | :all | {:all_except, String.t()}, keyword()) ::
+          :ok | {:error, term()}
+  def deconfigure_station(:all, opts), do: deconfigure_stations(&Function.identity/1, opts)
+
+  def deconfigure_station({:all_except, keep}, opts),
+    do: deconfigure_stations(&Enum.reject(&1, fn ifname -> ifname == keep end), opts)
+
+  def deconfigure_station(ifname, opts) when is_binary(ifname) do
+    if station?(get(["interface", ifname, "config"], opts)) do
+      Logger.info("HaLow: deconfiguring #{ifname}")
+
+      with :ok <- deconfigure(ifname, opts) do
+        wait_configured(ifname, Keyword.get(opts, :settle_timeout_ms, @settle_timeout_ms), opts)
+      end
+    else
+      :ok
+    end
+  end
+
+  defp deconfigure_stations(select, opts) do
     match = Keyword.get(opts, :match_fn, &vintage_match/1)
-    technology = Station.technology()
 
     stations =
-      for {["interface", ifname, "type"], ^technology} <-
-            safe(fn -> match.(["interface", :_, "type"]) end, []) || [],
+      for {["interface", ifname, "config"], config} <-
+            safe(fn -> match.(["interface", :_, "config"]) end, []) || [],
+          station?(config),
           do: ifname
 
-    Enum.reduce_while(stations, :ok, fn ifname, :ok ->
+    stations
+    |> select.()
+    |> Enum.reduce_while(:ok, fn ifname, :ok ->
       case deconfigure_station(ifname, opts) do
         :ok -> {:cont, :ok}
         error -> {:halt, error}
@@ -373,14 +400,8 @@ defmodule UniversalProxy.HaLow.Network do
     end)
   end
 
-  def deconfigure_station(ifname, opts) when is_binary(ifname) do
-    if get(["interface", ifname, "type"], opts) == Station.technology() do
-      Logger.info("HaLow: deconfiguring #{ifname}")
-      deconfigure(ifname, opts)
-    else
-      :ok
-    end
-  end
+  defp station?(%{type: type}), do: type == Station.technology()
+  defp station?(_config), do: false
 
   @doc "The first IPv4 address VintageNet reports for `ifname`, dotted, or nil."
   @spec ipv4_address(String.t(), keyword()) :: String.t() | nil
