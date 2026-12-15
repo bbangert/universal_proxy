@@ -42,6 +42,18 @@ defmodule UniversalProxyWeb.Components.HaLow do
 
   def halow_peripherals(_payload), do: []
 
+  @doc """
+  The adapter as a `{bus_path, active?}` device for the Overview's slot
+  summary: none unless it is attached at a known bus path; active while
+  running (AP or client).
+  """
+  @spec halow_slot_devices(map() | nil) :: [{String.t(), boolean()}]
+  def halow_slot_devices(%{supported?: true, present?: true, slot_sub: sub} = payload)
+      when is_binary(sub),
+      do: [{sub, status(payload).variant == :success}]
+
+  def halow_slot_devices(_payload), do: []
+
   defp row(payload) do
     status = status(payload)
     running? = status.variant == :success

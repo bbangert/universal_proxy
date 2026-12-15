@@ -90,6 +90,20 @@ defmodule UniversalProxyWeb.OverviewHaLowTest do
       assert html =~ "Not connected"
     end
 
+    test "the adapter counts toward the slot summary at its bus path" do
+      alias UniversalProxyWeb.Components.HaLow
+
+      assert HaLow.halow_slot_devices(present()) == [{"1-1.2", false}]
+
+      running = present(mode: :ap, daemon: :running, network: :bridged)
+      assert HaLow.status(running).variant == :success
+      assert HaLow.halow_slot_devices(running) == [{"1-1.2", true}]
+
+      assert HaLow.halow_slot_devices(HaLowStub.payload_fixture(mode: :ap)) == []
+      assert HaLow.halow_slot_devices(present(supported?: false)) == []
+      assert HaLow.halow_slot_devices(nil) == []
+    end
+
     test "an attached adapter appears on broadcast", %{conn: conn} do
       HaLowStub.install(self())
       {:ok, view, _html} = live(conn, "/")

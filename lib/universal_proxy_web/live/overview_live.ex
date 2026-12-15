@@ -12,7 +12,9 @@ defmodule UniversalProxyWeb.OverviewLive do
   import UniversalProxyWeb.Components.Icons
   import UniversalProxyWeb.Components.Audio
   import UniversalProxyWeb.Components.Storage
-  import UniversalProxyWeb.Components.HaLow, only: [halow_peripherals: 1, halow_drawer: 1]
+
+  import UniversalProxyWeb.Components.HaLow,
+    only: [halow_peripherals: 1, halow_slot_devices: 1, halow_drawer: 1]
 
   alias UniversalProxy.Audio
   alias UniversalProxy.Bluetooth
@@ -964,14 +966,12 @@ defmodule UniversalProxyWeb.OverviewLive do
   # board full of audio/BT devices read "1/5". A slot is *active* when its
   # device is actually in use (serial proxied, audio streaming, or BT in use);
   # *idle* is occupied-but-not-active.
-  defp slot_summary(ports, audio_outputs, bt_radios, hubs),
-    do: slot_summary(ports, audio_outputs, bt_radios, hubs, Hardware.physical_slots())
-
-  # Public (arity-5, slots injected) only so it can be unit-tested directly —
-  # the host test env has no declared slots, so the slot-mode path is otherwise
-  # unreachable via a live mount.
+  # Public (slots injected) only so it can be unit-tested directly — the
+  # host test env has no declared slots, so the slot-mode path is otherwise
+  # unreachable via a live mount. `extra` is more `{bus_path, active?}`
+  # devices (the HaLow adapter).
   @doc false
-  def slot_summary(ports, audio_outputs, bt_radios, hubs, slots) do
+  def slot_summary(ports, audio_outputs, bt_radios, hubs, slots, extra \\ []) do
     # {bus_path, active?} for every USB device the Overview knows about.
     # Only the physical bus path maps to a receptacle; an hci name never
     # does, so don't fall back to it (would inflate the dynamic-mode count).
@@ -988,7 +988,7 @@ defmodule UniversalProxyWeb.OverviewLive do
           r.bus == :usb,
           is_binary(r[:port]),
           do: {r[:port], r.in_use? == true}
-        )
+        ) ++ extra
 
     case slots do
       nil ->
@@ -1142,7 +1142,14 @@ defmodule UniversalProxyWeb.OverviewLive do
       )
 
     summary =
-      slot_summary(assigns.ports, audio_devices, assigns.bt_radios, assigns.usb_hubs)
+      slot_summary(
+        assigns.ports,
+        audio_devices,
+        assigns.bt_radios,
+        assigns.usb_hubs,
+        Hardware.physical_slots(),
+        halow_slot_devices(assigns.halow)
+      )
 
     assigns =
       assigns

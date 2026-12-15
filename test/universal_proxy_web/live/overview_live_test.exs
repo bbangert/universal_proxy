@@ -1571,6 +1571,14 @@ defmodule UniversalProxyWeb.OverviewLiveTest do
       assert s == %{in_use: 1, total: 4, active: 1, idle: 0}
     end
 
+    test "extra devices (the HaLow adapter) occupy their slot" do
+      s = OverviewLive.slot_summary([], %{}, [], %{}, @slots, [{"1-1.2", true}])
+      assert s == %{in_use: 1, total: 4, active: 1, idle: 0}
+
+      s = OverviewLive.slot_summary([], %{}, [], %{}, @slots, [{"1-1.2", false}])
+      assert s == %{in_use: 1, total: 4, active: 0, idle: 1}
+    end
+
     test "a BT radio without a :port (hci-only) is not counted" do
       bt = [%{bus: :usb, hci: "hci0", in_use?: true}]
       assert OverviewLive.slot_summary([], %{}, bt, %{}, @slots).in_use == 0
