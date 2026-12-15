@@ -22,8 +22,11 @@ defmodule UniversalProxy.HaLow.Network do
        static carries over), its `:hostname` (the DHCP hostname) and its
        MAC, so the lease and the address stay the same.
 
-  Between 2 and 3 the uplink is let finish going IPv4-disabled, so its
-  down commands (address flush, link down) never run on a bridge port.
+  Before 2 the uplink is let finish any configure still in progress
+  (`{:error, :uplink_busy}` if it does not within `:settle_timeout_ms`),
+  so VintageNet never cuts its up commands short. Between 2 and 3 the
+  uplink is let finish going IPv4-disabled, so its down commands (address
+  flush, link down) never run on a bridge port.
 
   If step 2 or 3 fails, the disable path below runs before the error is
   returned, so a failed enable never leaves the uplink without its
@@ -156,8 +159,20 @@ defmodule UniversalProxy.HaLow.Network do
     end
   end
 
+  # A configure while the uplink is still running its up commands (a
+  # static config at boot) makes VintageNet kill them without their
+  # cleanup, which can leave the address on the port. Let them finish.
+  # (`:reconfiguring` is left to `settled_call/4`.)
+  defp await_uplink(uplink, opts) do
+    await(uplink, &configuring?/2, opts)
+    if configuring?(uplink, opts), do: {:error, :uplink_busy}, else: :ok
+  end
+
+  defp configuring?(ifname, opts), do: get(["interface", ifname, "state"], opts) == :configuring
+
   defp configure_bridge(uplink, saved, config, opts) do
-    with :ok <- configure(uplink, uplink_disabled(saved), opts) do
+    with :ok <- await_uplink(uplink, opts),
+         :ok <- configure(uplink, uplink_disabled(saved), opts) do
       await(uplink, &busy?/2, opts)
       configure(@bridge, config, opts)
     end

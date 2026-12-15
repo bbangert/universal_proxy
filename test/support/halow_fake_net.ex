@@ -115,6 +115,10 @@ defmodule UniversalProxy.HaLow.FakeNet do
   def auto_present(agent, flag), do: Agent.update(agent, &%{&1 | auto_present: flag})
   def auto_connect(agent, flag), do: Agent.update(agent, &%{&1 | auto_connect: flag})
 
+  @doc "Model: `ifname` is part-way through its up commands (`:configuring`)."
+  def start_configuring(agent, ifname),
+    do: Agent.update(agent, &put_steps(&1, ifname, :configuring, [:configured]))
+
   @doc "Model: one unit of time — every in-flight interface steps, then queued events fire."
   def tick(agent) do
     Agent.get_and_update(agent, fn s ->

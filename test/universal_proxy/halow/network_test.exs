@@ -328,6 +328,28 @@ defmodule UniversalProxy.HaLow.NetworkTest do
       assert FakeNet.crashes(agent) == []
     end
 
+    test "enable: an uplink still running its up commands is let finish first" do
+      {agent, opts} = model(FakeNet.ethernet("eth0", @mac, @static))
+      FakeNet.start_configuring(agent, "eth0")
+
+      assert :ok = Network.enable_bridge(observe(opts, agent))
+      assert_received {:call_at, "eth0", :configured, :configured, nil}
+      assert FakeNet.crashes(agent) == []
+    end
+
+    test "enable: an uplink stuck configuring is an error, nothing touched" do
+      {agent, opts} = model(FakeNet.ethernet("eth0", @mac, @static))
+      FakeNet.put(agent, ["interface", "eth0", "state"], :configuring)
+      opts = Keyword.put(opts, :settle_timeout_ms, 500)
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:error, :uplink_busy} = Network.enable_bridge(observe(opts, agent))
+      end)
+
+      refute_received {:call_at, _, _, _, _}
+      assert FakeNet.get(agent, ["interface", "eth0", "config"]) == @static
+    end
+
     test "disable: the uplink is touched only after it left br0 and re-settled" do
       {agent, opts} = model(FakeNet.ethernet("eth0", @mac, @static))
       :ok = Network.enable_bridge(opts)
