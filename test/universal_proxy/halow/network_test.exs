@@ -249,7 +249,10 @@ defmodule UniversalProxy.HaLow.NetworkTest do
           sleep_fn: &send(test, {:slept, &1})
         )
 
-      assert :ok = Network.enable_bridge(opts)
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:error, :uplink_busy} = Network.enable_bridge(opts)
+      end)
+
       assert_received {:slept, 10}
     end
 
@@ -331,6 +334,15 @@ defmodule UniversalProxy.HaLow.NetworkTest do
     test "enable: an uplink still running its up commands is let finish first" do
       {agent, opts} = model(FakeNet.ethernet("eth0", @mac, @static))
       FakeNet.start_configuring(agent, "eth0")
+
+      assert :ok = Network.enable_bridge(observe(opts, agent))
+      assert_received {:call_at, "eth0", :configured, :configured, nil}
+      assert FakeNet.crashes(agent) == []
+    end
+
+    test "enable: an uplink still restoring is let finish its up commands too" do
+      {agent, opts} = model(FakeNet.ethernet("eth0", @mac, @static))
+      FakeNet.start_reconfiguring(agent, "eth0")
 
       assert :ok = Network.enable_bridge(observe(opts, agent))
       assert_received {:call_at, "eth0", :configured, :configured, nil}

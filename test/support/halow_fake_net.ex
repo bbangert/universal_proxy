@@ -119,6 +119,10 @@ defmodule UniversalProxy.HaLow.FakeNet do
   def start_configuring(agent, ifname),
     do: Agent.update(agent, &put_steps(&1, ifname, :configuring, [:configured]))
 
+  @doc "Model: `ifname` is running its down commands (`:reconfiguring`), its up commands next."
+  def start_reconfiguring(agent, ifname),
+    do: Agent.update(agent, &put_steps(&1, ifname, :reconfiguring, [:configuring, :configured]))
+
   @doc "Model: one unit of time — every in-flight interface steps, then queued events fire."
   def tick(agent) do
     Agent.get_and_update(agent, fn s ->

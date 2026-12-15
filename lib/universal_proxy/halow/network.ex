@@ -160,15 +160,13 @@ defmodule UniversalProxy.HaLow.Network do
   end
 
   # A configure while the uplink is still running its up commands (a
-  # static config at boot) makes VintageNet kill them without their
+  # static config at boot, or a restore that is still `:reconfiguring`
+  # and will run them next) makes VintageNet kill them without their
   # cleanup, which can leave the address on the port. Let them finish.
-  # (`:reconfiguring` is left to `settled_call/4`.)
   defp await_uplink(uplink, opts) do
-    await(uplink, &configuring?/2, opts)
-    if configuring?(uplink, opts), do: {:error, :uplink_busy}, else: :ok
+    await(uplink, &busy?/2, opts)
+    if busy?(uplink, opts), do: {:error, :uplink_busy}, else: :ok
   end
-
-  defp configuring?(ifname, opts), do: get(["interface", ifname, "state"], opts) == :configuring
 
   defp configure_bridge(uplink, saved, config, opts) do
     with :ok <- await_uplink(uplink, opts),
