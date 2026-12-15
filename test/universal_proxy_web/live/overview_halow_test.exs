@@ -119,6 +119,18 @@ defmodule UniversalProxyWeb.OverviewHaLowTest do
       refute has_element?(view, "#halow-drawer")
     end
 
+    test "is a modal dialog: keyboard-openable, Escape closes it", %{conn: conn} do
+      {:ok, view, _html} = live(conn, "/")
+
+      # The row's name is a native button, so the drawer opens from the keyboard.
+      view |> element("tr button[phx-click='select_halow']") |> render_click()
+      assert has_element?(view, "#halow-drawer[role='dialog'][aria-modal='true']")
+      assert has_element?(view, "#halow-drawer-overlay[phx-mounted][phx-remove]")
+
+      view |> element("#halow-drawer-overlay") |> render_keydown(%{"key" => "Escape"})
+      refute has_element?(view, "#halow-drawer")
+    end
+
     test "switching mode shows the matching form and what it needs", %{conn: conn} do
       {:ok, view, _html} = live(conn, "/")
       open_drawer(view)
@@ -525,6 +537,35 @@ defmodule UniversalProxyWeb.OverviewHaLowTest do
       submit(view, %{"client_passphrase" => "typed-secret-123"})
       assert_put(%{mode: :client, client: %{ssid: "Upstream", passphrase: "typed-secret-123"}})
       refute render(view) =~ "typed-secret-123"
+    end
+
+    test "typed passphrases are filtered from LiveView's debug event log", %{conn: conn} do
+      HaLowStub.install(self(), state: present(), settings: HaLowStub.settings_fixture())
+      {:ok, view, _html} = live(conn, "/")
+      open_drawer(view)
+      view |> element("button[phx-value-mode='ap']") |> render_click()
+
+      level = Logger.level()
+      Logger.configure(level: :debug)
+      on_exit(fn -> Logger.configure(level: level) end)
+
+      log =
+        ExUnit.CaptureLog.capture_log([level: :debug], fn ->
+          change(view, %{
+            "_target" => ["ap_passphrase"],
+            "ap_ssid" => "Barn",
+            "ap_passphrase" => "ap-secret-4567"
+          })
+
+          view |> element("button[phx-value-mode='client']") |> render_click()
+          submit(view, %{"client_ssid" => "Up", "client_passphrase" => "client-secret-4567"})
+        end)
+
+      assert log =~ "halow_change"
+      assert log =~ "halow_save"
+      assert log =~ "[FILTERED]"
+      refute log =~ "ap-secret-4567"
+      refute log =~ "client-secret-4567"
     end
   end
 end

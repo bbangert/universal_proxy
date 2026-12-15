@@ -2199,7 +2199,7 @@ defmodule UniversalProxyWeb.OverviewLive do
   defp peripheral_row(%{p: %{halow?: true}} = assigns) do
     ~H"""
     <tr class="cursor-pointer hover:bg-sunken last:[&_td]:border-b-0" phx-click="select_halow">
-      <.peripheral_cells p={@p} />
+      <.peripheral_cells p={@p} open="select_halow" />
     </tr>
     """
   end
@@ -2258,6 +2258,9 @@ defmodule UniversalProxyWeb.OverviewLive do
   end
 
   attr(:p, :map, required: true)
+  # The row's click event, when it opens a dialog: the name is then also a
+  # native button, so the row is reachable from the keyboard.
+  attr(:open, :string, default: nil)
 
   defp peripheral_cells(assigns) do
     assigns = assign(assigns, :depth, Map.get(assigns.p, :depth, 0))
@@ -2275,7 +2278,16 @@ defmodule UniversalProxyWeb.OverviewLive do
           <.port_glyph kind={@p.kind} size={18} />
         </div>
         <div class="min-w-0">
-          <div class="text-base font-medium text-fg-1 truncate">{@p.name}</div>
+          <button
+            :if={@open}
+            type="button"
+            phx-click={@open}
+            aria-haspopup="dialog"
+            class="block max-w-full p-0 m-0 bg-transparent border-0 text-left cursor-pointer text-base font-medium text-fg-1 truncate"
+          >
+            {@p.name}
+          </button>
+          <div :if={!@open} class="text-base font-medium text-fg-1 truncate">{@p.name}</div>
           <div class="text-sm text-fg-3 mt-px">{@p.detail}</div>
         </div>
       </div>

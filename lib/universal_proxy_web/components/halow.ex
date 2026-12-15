@@ -17,6 +17,7 @@ defmodule UniversalProxyWeb.Components.HaLow do
   import UniversalProxyWeb.Components.Icons
   import UniversalProxyWeb.Components.UI
 
+  alias Phoenix.LiveView.JS
   alias UniversalProxy.HaLow.Channels
 
   @row_label "Wi-Fi HaLow"
@@ -170,9 +171,8 @@ defmodule UniversalProxyWeb.Components.HaLow do
   defp connecting_text(ssid) when is_binary(ssid), do: "Connecting to #{ssid}…"
   defp connecting_text(_ssid), do: "Connecting…"
 
-  @doc "`SSID · Channel N · W MHz · F MHz`, skipping unknown parts; `nil` when nothing is known."
-  @spec ap_detail(map() | nil) :: String.t() | nil
-  def ap_detail(ap) when is_map(ap) do
+  # `SSID · Channel N · W MHz · F MHz`, skipping unknown parts; `nil` when nothing is known.
+  defp ap_detail(ap) when is_map(ap) do
     parts =
       [
         ap[:ssid],
@@ -185,25 +185,23 @@ defmodule UniversalProxyWeb.Components.HaLow do
     if parts == [], do: nil, else: Enum.join(parts, " · ")
   end
 
-  def ap_detail(_ap), do: nil
+  defp ap_detail(_ap), do: nil
 
-  @doc "Copy for a daemon error reason."
-  @spec daemon_error_copy(term()) :: String.t()
-  def daemon_error_copy(:crashloop),
+  # Copy for a daemon error reason.
+  defp daemon_error_copy(:crashloop),
     do: "The HaLow radio keeps crashing. It retries after a settings change or a replug."
 
-  def daemon_error_copy(:no_netdev), do: "The adapter's network interface didn't appear."
+  defp daemon_error_copy(:no_netdev), do: "The adapter's network interface didn't appear."
 
-  def daemon_error_copy({:module, {:regdom_mismatch, _cc}}),
+  defp daemon_error_copy({:module, {:regdom_mismatch, _cc}}),
     do: "The radio's regulatory domain doesn't match the configured country."
 
-  def daemon_error_copy({:module, _reason}), do: "The HaLow driver failed to load."
-  def daemon_error_copy(_reason), do: "The HaLow radio stopped unexpectedly. Retrying."
+  defp daemon_error_copy({:module, _reason}), do: "The HaLow driver failed to load."
+  defp daemon_error_copy(_reason), do: "The HaLow radio stopped unexpectedly. Retrying."
 
-  @doc "Copy for a network error reason."
-  @spec network_error_copy(term()) :: String.t()
-  def network_error_copy(:bridge_missing), do: "The network bridge didn't come up."
-  def network_error_copy(_reason), do: "Couldn't set up networking for HaLow. Retrying."
+  # Copy for a network error reason.
+  defp network_error_copy(:bridge_missing), do: "The network bridge didn't come up."
+  defp network_error_copy(_reason), do: "Couldn't set up networking for HaLow. Retrying."
 
   @doc "Label for a mode."
   @spec mode_label(term()) :: String.t()
@@ -211,12 +209,11 @@ defmodule UniversalProxyWeb.Components.HaLow do
   def mode_label(:client), do: "Client"
   def mode_label(_mode), do: "Off"
 
-  @doc "A centre frequency in MHz as `\"916.0 MHz\"`, or `nil`."
-  @spec freq_label(term()) :: String.t() | nil
-  def freq_label(mhz) when is_number(mhz),
+  # A centre frequency in MHz as `"916.0 MHz"`, or `nil`.
+  defp freq_label(mhz) when is_number(mhz),
     do: :erlang.float_to_binary(mhz / 1, decimals: 1) <> " MHz"
 
-  def freq_label(_mhz), do: nil
+  defp freq_label(_mhz), do: nil
 
   @doc "Channel select options for `width` in `country`: `{\"28 — 916.0 MHz\", 28}`."
   @spec channel_options(String.t(), integer()) :: [{String.t(), pos_integer()}]
@@ -276,12 +273,23 @@ defmodule UniversalProxyWeb.Components.HaLow do
       |> assign(:status, status(assigns.payload))
       |> assign(:error?, status(assigns.payload).variant == :danger)
 
+    # A modal dialog like `UI.modal/1`: on open (client side only) the
+    # focused element is remembered and focus moves into the drawer; Tab
+    # stays inside it; Escape closes it; on close focus goes back.
     ~H"""
-    <div class="fixed inset-0 z-[90] flex justify-end animate-fade">
+    <div
+      id="halow-drawer-overlay"
+      phx-mounted={JS.push_focus() |> JS.focus_first(to: "#halow-drawer")}
+      phx-remove={JS.pop_focus()}
+      phx-window-keydown="close_halow_drawer"
+      phx-key="escape"
+      class="fixed inset-0 z-[90] flex justify-end animate-fade"
+    >
       <div phx-click="close_halow_drawer" class="absolute inset-0 bg-overlay"></div>
-      <div
+      <.focus_wrap
         id="halow-drawer"
         role="dialog"
+        aria-modal="true"
         aria-labelledby="halow-drawer-title"
         class="relative w-[440px] max-w-full bg-raised h-full shadow-lg overflow-auto animate-slide-in flex flex-col"
       >
@@ -348,7 +356,7 @@ defmodule UniversalProxyWeb.Components.HaLow do
           pass_edit={@pass_edit}
           rev={@rev}
         />
-      </div>
+      </.focus_wrap>
     </div>
     """
   end
