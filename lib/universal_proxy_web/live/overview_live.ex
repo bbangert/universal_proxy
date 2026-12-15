@@ -13,6 +13,9 @@ defmodule UniversalProxyWeb.OverviewLive do
   import UniversalProxyWeb.Components.Audio
   import UniversalProxyWeb.Components.Storage
 
+  import UniversalProxyWeb.Components.HaLow,
+    only: [halow_peripherals: 1, halow_slot_devices: 1, halow_drawer: 1]
+
   alias UniversalProxy.Audio
   alias UniversalProxy.Bluetooth
   alias UniversalProxy.Bluetooth.AudioManager
@@ -25,6 +28,7 @@ defmodule UniversalProxyWeb.OverviewLive do
   alias UniversalProxy.UART
   alias UniversalProxy.UART.History
   alias UniversalProxyWeb.Components.PortSparkline
+  alias UniversalProxyWeb.HaLowForm
   alias UniversalProxyWeb.MockData
   alias UniversalProxyWeb.OpaqueKey
 
@@ -68,6 +72,8 @@ defmodule UniversalProxyWeb.OverviewLive do
         Phoenix.PubSub.subscribe(UniversalProxy.PubSub, storage().topic())
         # HDMI-CEC receiver status for the HDMI outputs' pills.
         Phoenix.PubSub.subscribe(UniversalProxy.PubSub, Cec.topic())
+        # Wi-Fi HaLow adapter + daemon state (`{:halow_state, payload}`).
+        halow().subscribe()
         :timer.send_interval(@refresh_interval, self(), :refresh)
         {History.packets_per_minute(), reconcile_throughputs(%{}, ports)}
       else
@@ -99,6 +105,10 @@ defmodule UniversalProxyWeb.OverviewLive do
      |> assign(:drive_format_timeout, nil)
      |> assign(:drive_format_task, nil)
      |> reset_drive_drawer()
+     |> assign(:halow, halow().state())
+     |> assign(:halow_settings, halow().settings())
+     |> assign(:peer, peer_label(socket))
+     |> reset_halow_drawer()
      |> set_ports(ports)}
   end
 
@@ -273,6 +283,142 @@ defmodule UniversalProxyWeb.OverviewLive do
 
   def handle_event("btd700_factory_reset", %{"key" => b64}, socket) do
     with_btd700(socket, b64, &BTD700.factory_reset/1)
+  end
+
+  # ── Wi-Fi HaLow drawer ────────────────────────────────────────────────
+  # The draft lives in `:halow_draft` (see `UniversalProxyWeb.HaLowForm`)
+  # and is only ever rebuilt from the settings on open, save and discard —
+  # a `{:halow_state, _}` broadcast never touches it, so in-progress edits
+  # survive status changes.
+
+  def handle_event("select_halow", _params, socket) do
+    settings = halow().settings()
+
+    {:noreply,
+     socket
+     |> reset_halow_drawer()
+     |> assign(:halow_settings, settings)
+     |> assign(:halow_open?, true)
+     |> assign(:halow_draft, settings && HaLowForm.new(settings))}
+  end
+
+  def handle_event("close_halow_drawer", _params, socket) do
+    {:noreply, reset_halow_drawer(socket)}
+  end
+
+  def handle_event("halow_set_mode", %{"mode" => mode}, socket) do
+    with %{} = draft <- socket.assigns.halow_draft,
+         {:ok, mode} <- HaLowForm.parse_mode(mode) do
+      # A mode change drops typed passphrases (see HaLowForm.put_mode/2), so
+      # a stored one goes back to its "set" state rather than an empty edit.
+      pass_edit = if mode == draft.mode, do: socket.assigns.halow_pass_edit, else: MapSet.new()
+
+      {:noreply,
+       socket
+       |> assign(:halow_draft, HaLowForm.put_mode(draft, mode))
+       |> assign(:halow_pass_edit, pass_edit)
+       |> assign(:halow_confirm?, false)
+       |> assign(:halow_errors, %{})}
+    else
+      _ -> {:noreply, socket}
+    end
+  end
+
+  def handle_event("halow_change", params, socket) do
+    case socket.assigns.halow_draft do
+      %{} = draft ->
+        touched =
+          case params["_target"] do
+            [input | _] -> put_touched(socket.assigns.halow_touched, input)
+            _ -> socket.assigns.halow_touched
+          end
+
+        {:noreply,
+         socket
+         |> assign(:halow_draft, HaLowForm.apply_params(draft, params))
+         |> assign(:halow_touched, touched)
+         |> assign(:halow_confirm?, false)
+         |> assign(:halow_errors, %{})}
+
+      nil ->
+        {:noreply, socket}
+    end
+  end
+
+  def handle_event("halow_edit_passphrase", %{"section" => section}, socket) do
+    case HaLowForm.parse_section(section) do
+      {:ok, section} ->
+        {:noreply,
+         assign(socket, :halow_pass_edit, MapSet.put(socket.assigns.halow_pass_edit, section))}
+
+      :error ->
+        {:noreply, socket}
+    end
+  end
+
+  def handle_event("halow_keep_passphrase", %{"section" => section}, socket) do
+    with %{} = draft <- socket.assigns.halow_draft,
+         {:ok, section} <- HaLowForm.parse_section(section) do
+      {:noreply,
+       socket
+       |> assign(:halow_draft, HaLowForm.clear_passphrase(draft, section))
+       |> assign(:halow_pass_edit, MapSet.delete(socket.assigns.halow_pass_edit, section))}
+    else
+      _ -> {:noreply, socket}
+    end
+  end
+
+  # Submit carries the form fields too; fold them in so a save never acts
+  # on a draft a debounce left behind. "Save and reconnect" submits the
+  # form as well (`halow_confirm`), so the confirmed save is of the fields
+  # on screen. The confirmation is held server-side: a confirm submit only
+  # saves while armed.
+  #
+  # The changes are taken against the settings the drawer read (so only
+  # fields edited here are written), but whether the save adds or removes
+  # the bridge is judged against the live mode: another tab may have
+  # changed it since. A confirmation is only good for the live mode it was
+  # given against.
+  def handle_event("halow_save", params, socket) do
+    case socket.assigns.halow_draft do
+      %{} = draft ->
+        live_mode = live_halow_mode(socket)
+
+        confirmed? =
+          socket.assigns.halow_confirm? and params["halow_confirm"] == "true" and
+            socket.assigns.halow_confirm_mode == live_mode
+
+        socket = assign(socket, :halow_draft, HaLowForm.apply_params(draft, params))
+        form = halow_form_view(socket.assigns)
+
+        cond do
+          not form.can_save? ->
+            {:noreply, assign(socket, :halow_confirm?, false)}
+
+          bridge_save?(form.changes, live_mode) and not confirmed? ->
+            {:noreply,
+             socket
+             |> assign(:halow_confirm?, true)
+             |> assign(:halow_confirm_mode, live_mode)}
+
+          true ->
+            {:noreply, save_halow(socket, form.changes, live_mode)}
+        end
+
+      nil ->
+        {:noreply, socket}
+    end
+  end
+
+  def handle_event("halow_cancel_confirm", _params, socket) do
+    {:noreply, assign(socket, :halow_confirm?, false)}
+  end
+
+  def handle_event("halow_discard", _params, socket) do
+    case socket.assigns.halow_settings do
+      %{} = settings -> {:noreply, reload_halow_draft(socket, settings)}
+      nil -> {:noreply, socket}
+    end
   end
 
   # ── USB storage drive drawer ──────────────────────────────────────────
@@ -732,6 +878,11 @@ defmodule UniversalProxyWeb.OverviewLive do
     {:noreply, assign(socket, :btd700_states, Map.put(states, key, merged))}
   end
 
+  # The HaLow state payload; never touches the drawer's draft.
+  def handle_info({:halow_state, payload}, socket) when is_map(payload) do
+    {:noreply, assign(socket, :halow, payload)}
+  end
+
   # Full storage state (drives, mount, share, capacity) on every change.
   def handle_info({:storage_state, state}, socket) do
     {:noreply, socket |> assign(:storage, state) |> reconcile_drive_state()}
@@ -829,14 +980,12 @@ defmodule UniversalProxyWeb.OverviewLive do
   # board full of audio/BT devices read "1/5". A slot is *active* when its
   # device is actually in use (serial proxied, audio streaming, or BT in use);
   # *idle* is occupied-but-not-active.
-  defp slot_summary(ports, audio_outputs, bt_radios, hubs),
-    do: slot_summary(ports, audio_outputs, bt_radios, hubs, Hardware.physical_slots())
-
-  # Public (arity-5, slots injected) only so it can be unit-tested directly —
-  # the host test env has no declared slots, so the slot-mode path is otherwise
-  # unreachable via a live mount.
+  # Public (slots injected) only so it can be unit-tested directly — the
+  # host test env has no declared slots, so the slot-mode path is otherwise
+  # unreachable via a live mount. `extra` is more `{bus_path, active?}`
+  # devices (the HaLow adapter).
   @doc false
-  def slot_summary(ports, audio_outputs, bt_radios, hubs, slots) do
+  def slot_summary(ports, audio_outputs, bt_radios, hubs, slots, extra \\ []) do
     # {bus_path, active?} for every USB device the Overview knows about.
     # Only the physical bus path maps to a receptacle; an hci name never
     # does, so don't fall back to it (would inflate the dynamic-mode count).
@@ -853,7 +1002,7 @@ defmodule UniversalProxyWeb.OverviewLive do
           r.bus == :usb,
           is_binary(r[:port]),
           do: {r[:port], r.in_use? == true}
-        )
+        ) ++ extra
 
     case slots do
       nil ->
@@ -1001,12 +1150,20 @@ defmodule UniversalProxyWeb.OverviewLive do
       hardware_rows(
         assigns.ports,
         peripherals(audio_devices, assigns.bt_radios) ++
-          drive_peripherals(assigns.storage, assigns.drive_ejected),
+          drive_peripherals(assigns.storage, assigns.drive_ejected) ++
+          halow_peripherals(assigns.halow),
         assigns.usb_hubs
       )
 
     summary =
-      slot_summary(assigns.ports, audio_devices, assigns.bt_radios, assigns.usb_hubs)
+      slot_summary(
+        assigns.ports,
+        audio_devices,
+        assigns.bt_radios,
+        assigns.usb_hubs,
+        Hardware.physical_slots(),
+        halow_slot_devices(assigns.halow)
+      )
 
     assigns =
       assigns
@@ -1017,6 +1174,8 @@ defmodule UniversalProxyWeb.OverviewLive do
         :selected_drive_ctx,
         selected_drive_context(assigns.selected_drive, assigns.storage, rows)
       )
+      |> assign(:halow_form, assigns.halow_open? && halow_form_view(assigns))
+      |> assign(:halow_slot, halow_row_slot(rows))
 
     ~H"""
     <div class="max-w-[1120px] mx-auto space-y-4">
@@ -1079,6 +1238,21 @@ defmodule UniversalProxyWeb.OverviewLive do
       chooser={@drive_chooser}
     />
 
+    <.halow_drawer
+      :if={@halow_open?}
+      payload={@halow}
+      settings={@halow_settings}
+      draft={@halow_draft}
+      slot={@halow_slot}
+      errors={(@halow_form && @halow_form.errors) || %{}}
+      can_save?={(@halow_form && @halow_form.can_save?) || false}
+      dirty?={(@halow_form && @halow_form.dirty?) || false}
+      bridge_change?={(@halow_form && @halow_form.bridge_change?) || false}
+      confirm?={@halow_confirm?}
+      pass_edit={@halow_pass_edit}
+      rev={@halow_rev}
+    />
+
     <.modal
       open={@pending_kind_change != nil}
       on_close="cancel_kind_change"
@@ -1102,6 +1276,142 @@ defmodule UniversalProxyWeb.OverviewLive do
 
   defp find_port(_ports, nil), do: nil
   defp find_port(ports, id), do: Enum.find(ports, &(&1.id == id))
+
+  # ── Wi-Fi HaLow helpers ───────────────────────────────────────────────
+
+  # The `UniversalProxy.HaLow` façade, swappable per the `:storage_facade`
+  # precedent so tests (and dev previews) can drive the drawer without the
+  # subsystem.
+  defp halow, do: Application.get_env(:universal_proxy, :halow_facade, UniversalProxy.HaLow)
+
+  # Drawer-local state, all of it discarded on close — typed passphrases
+  # included.
+  defp reset_halow_drawer(socket) do
+    socket
+    |> assign(:halow_open?, false)
+    |> assign(:halow_draft, nil)
+    |> assign(:halow_touched, MapSet.new())
+    |> assign(:halow_errors, %{})
+    |> assign(:halow_confirm?, false)
+    |> assign(:halow_confirm_mode, nil)
+    |> assign(:halow_pass_edit, MapSet.new())
+    |> assign(:halow_rev, Map.get(socket.assigns, :halow_rev, 0) + 1)
+  end
+
+  # A fresh draft from `settings`; bumping `:halow_rev` recreates the form,
+  # which empties the client-owned passphrase inputs.
+  defp reload_halow_draft(socket, settings) do
+    socket
+    |> assign(:halow_settings, settings)
+    |> assign(:halow_draft, settings && HaLowForm.new(settings))
+    |> assign(:halow_touched, MapSet.new())
+    |> assign(:halow_errors, %{})
+    |> assign(:halow_confirm?, false)
+    |> assign(:halow_pass_edit, MapSet.new())
+    |> assign(:halow_rev, socket.assigns.halow_rev + 1)
+  end
+
+  # The stored mode now, falling back to the one the drawer read.
+  defp live_halow_mode(socket) do
+    case halow().settings() do
+      %{} = fresh -> Map.get(fresh, :mode)
+      _ -> socket.assigns.halow_settings && Map.get(socket.assigns.halow_settings, :mode)
+    end
+  end
+
+  # Whether saving `changes` turns the AP on or off, given the live mode.
+  defp bridge_save?(%{mode: mode}, live_mode), do: mode == :ap != (live_mode == :ap)
+  defp bridge_save?(_changes, _live_mode), do: false
+
+  defp put_touched(touched, input) do
+    case HaLowForm.field_for_input(input) do
+      nil -> touched
+      field -> MapSet.put(touched, field)
+    end
+  end
+
+  # What the drawer needs from the draft: the partial update, the errors
+  # to show (validation hints merged under the last save's errors), and
+  # whether Save is live.
+  defp halow_form_view(%{halow_draft: draft, halow_settings: settings} = assigns)
+       when is_map(draft) and is_map(settings) do
+    changes = HaLowForm.changes(draft, settings)
+    invalid = HaLowForm.validate(draft, settings)
+    show_missing? = draft.mode != Map.get(settings, :mode)
+
+    %{
+      changes: changes,
+      dirty?: changes != %{},
+      can_save?: changes != %{} and invalid == %{},
+      bridge_change?: HaLowForm.bridge_change?(draft, settings),
+      errors:
+        invalid
+        |> HaLowForm.visible_errors(assigns.halow_touched, show_missing?)
+        |> Map.merge(assigns.halow_errors)
+    }
+  end
+
+  defp halow_form_view(_assigns), do: nil
+
+  defp save_halow(socket, changes, live_mode) do
+    case halow().put_settings(changes) do
+      :ok ->
+        log_halow_mode_change(socket, changes, live_mode)
+
+        socket
+        |> reload_halow_draft(halow().settings())
+        |> put_flash(:info, "Wi-Fi HaLow settings saved.")
+
+      {:error, reason} ->
+        {field, copy} = HaLowForm.save_error(reason)
+
+        socket
+        |> assign(:halow_confirm?, false)
+        |> assign(:halow_errors, %{field => copy})
+
+      _other ->
+        {field, copy} = HaLowForm.save_error(:unexpected)
+
+        socket
+        |> assign(:halow_confirm?, false)
+        |> assign(:halow_errors, %{field => copy})
+    end
+  end
+
+  # A HaLow mode change can take the device off its uplink (AP bridges
+  # eth0 into br0), so it leaves an audit line naming who asked. Only the
+  # mode is logged — never the changes map, which can carry a passphrase.
+  # `previous` is the live mode just before the save, not the one the
+  # drawer read: another tab may have changed it since.
+  defp log_halow_mode_change(socket, %{mode: mode}, previous) do
+    if mode != previous do
+      Logger.warning(
+        "HaLow mode changed from #{inspect(previous)} to #{inspect(mode)} " <>
+          "via the web UI (client #{socket.assigns.peer})"
+      )
+    end
+
+    :ok
+  end
+
+  defp log_halow_mode_change(_socket, _changes, _previous), do: :ok
+
+  # The websocket peer's address for audit lines; "unknown" on the dead
+  # render or when the transport gives no peer data.
+  defp peer_label(socket) do
+    case connected?(socket) && get_connect_info(socket, :peer_data) do
+      %{address: address} when is_tuple(address) -> address |> :inet.ntoa() |> to_string()
+      _ -> "unknown"
+    end
+  end
+
+  # The slot label reconcile gave the HaLow row (a "USB N" when promoted).
+  defp halow_row_slot(rows) do
+    Enum.find_value(rows, "Wi-Fi HaLow", fn
+      {:peripheral, %{halow?: true, slot: slot}} -> slot
+      _row -> nil
+    end)
+  end
 
   # ── USB storage helpers ───────────────────────────────────────────────
 
@@ -1923,6 +2233,15 @@ defmodule UniversalProxyWeb.OverviewLive do
   # USB storage rows open the drive drawer (select_drive), keyed by device
   # path rather than a settings key — a drive with no derivable bus path has
   # no key but must still be inspectable.
+  # The Wi-Fi HaLow row opens the HaLow drawer (there is only one adapter).
+  defp peripheral_row(%{p: %{halow?: true}} = assigns) do
+    ~H"""
+    <tr class="cursor-pointer hover:bg-sunken last:[&_td]:border-b-0" phx-click="select_halow">
+      <.peripheral_cells p={@p} open="select_halow" />
+    </tr>
+    """
+  end
+
   defp peripheral_row(%{p: %{storage?: true}} = assigns) do
     ~H"""
     <tr
@@ -1977,6 +2296,9 @@ defmodule UniversalProxyWeb.OverviewLive do
   end
 
   attr(:p, :map, required: true)
+  # The row's click event, when it opens a dialog: the name is then also a
+  # native button, so the row is reachable from the keyboard.
+  attr(:open, :string, default: nil)
 
   defp peripheral_cells(assigns) do
     assigns = assign(assigns, :depth, Map.get(assigns.p, :depth, 0))
@@ -1994,7 +2316,16 @@ defmodule UniversalProxyWeb.OverviewLive do
           <.port_glyph kind={@p.kind} size={18} />
         </div>
         <div class="min-w-0">
-          <div class="text-base font-medium text-fg-1 truncate">{@p.name}</div>
+          <button
+            :if={@open}
+            type="button"
+            phx-click={@open}
+            aria-haspopup="dialog"
+            class="block max-w-full p-0 m-0 bg-transparent border-0 text-left cursor-pointer text-base font-medium text-fg-1 truncate"
+          >
+            {@p.name}
+          </button>
+          <div :if={!@open} class="text-base font-medium text-fg-1 truncate">{@p.name}</div>
           <div class="text-sm text-fg-3 mt-px">{@p.detail}</div>
         </div>
       </div>

@@ -67,6 +67,10 @@ config :nerves, source_date_epoch: "1771115147"
 ## Common Config
 ################################################################
 
+# Keep secrets out of request and LiveView event logs. Phoenix matches by
+# substring, so "passphrase" also covers the HaLow ap_/client_passphrase.
+config :phoenix, :filter_parameters, ["password", "passphrase"]
+
 # Configures Elixir's Logger
 config :logger, :console,
   format: "$time $metadata[$level] $message\n",

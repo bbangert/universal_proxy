@@ -549,6 +549,21 @@ defmodule UniversalProxyWeb.Components.Icons do
     """
   end
 
+  defp kind_glyph(:halow) do
+    assigns = %{}
+
+    ~H"""
+    <path
+      d="M3 10a13 13 0 0 1 18 0M6.5 13.5a8 8 0 0 1 11 0M10 17a3 3 0 0 1 4 0"
+      stroke="currentColor"
+      stroke-width="1.6"
+      fill="none"
+      stroke-linecap="round"
+    />
+    <circle cx="12" cy="20" r="1.2" fill="currentColor" />
+    """
+  end
+
   defp kind_glyph(_) do
     assigns = %{}
 
