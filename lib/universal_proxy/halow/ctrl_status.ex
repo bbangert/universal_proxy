@@ -90,7 +90,8 @@ defmodule UniversalProxy.HaLow.CtrlStatus do
 
   @doc """
   `hostapd_cli all_sta`: `{:ok, stations}` sorted by MAC (`[]` for empty
-  output), or `:error` for a CLI failure.
+  output), or `:error` for a CLI failure or non-empty output that names
+  no station.
 
   Each station starts with a line holding only its MAC address; the
   `key=value` lines up to the next MAC line belong to it. Lines before
@@ -114,7 +115,9 @@ defmodule UniversalProxy.HaLow.CtrlStatus do
         |> Enum.map(&station/1)
         |> Enum.sort_by(& &1.mac)
 
-      {:ok, stations}
+      # No station is `[]` only for empty output; anything else that names
+      # no station is not a reply this parser understands.
+      if stations == [] and lines(text) != [], do: :error, else: {:ok, stations}
     end
   end
 

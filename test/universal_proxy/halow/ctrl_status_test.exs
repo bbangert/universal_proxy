@@ -97,8 +97,10 @@ defmodule UniversalProxy.HaLow.CtrlStatusTest do
     end
 
     test "garbage and partial output never raise" do
-      assert CtrlStatus.parse_all_sta("hello\nworld=1\n") == {:ok, []}
-      assert CtrlStatus.parse_all_sta(<<0xFF, 0xFE>>) == {:ok, []}
+      # Output that names no station is unknown, not "no stations".
+      assert CtrlStatus.parse_all_sta("hello\nworld=1\n") == :error
+      assert CtrlStatus.parse_all_sta(<<0xFF, 0xFE>>) == :error
+      assert CtrlStatus.parse_all_sta("\n  \n") == {:ok, []}
 
       # Cut off mid-station: what arrived is kept, malformed numbers are nil.
       text = "00:3C:B7:A0:D4:68\nflags=[AUTH]\nsignal=-2x\nrx_bytes=-5\nconnected_t"
