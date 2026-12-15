@@ -5,13 +5,21 @@ defmodule UniversalProxy.HaLow.ServerTest do
 
   import ExUnit.CaptureLog
 
-  alias UniversalProxy.HaLow.{Server, Settings}
+  alias UniversalProxy.HaLow.{BridgeTechnology, FakeNet, Server, Settings}
+  alias UniversalProxy.WifiPolicy
 
   @moduletag :tmp_dir
   @pass "correct horse battery"
   # Job chains (task → result → pass → next task) under a loaded run.
   @wait 2_000
   @slot "1-1.3"
+  @eth_mac "b8:27:eb:01:02:03"
+  @disabled_eth %{type: VintageNetEthernet, ipv4: %{method: :disabled}}
+  @br0 %{
+    type: BridgeTechnology,
+    ipv4: %{method: :dhcp},
+    halow_bridge: %{interfaces: ["eth0"], mac_address: @eth_mac}
+  }
 
   defmodule Fake do
     @moduledoc false
@@ -168,8 +176,26 @@ defmodule UniversalProxy.HaLow.ServerTest do
     task_sup = start_supervised!({Task.Supervisor, []}, id: :tsup)
     :ok = Phoenix.PubSub.subscribe(pubsub, Server.topic())
 
+    # VintageNet: eth0 up with carrier; configure/deconfigure calls land in
+    # Fake's shared event log so their order against the daemon is visible.
+    net =
+      start_supervised!(
+        {FakeNet,
+         props: FakeNet.ethernet("eth0", @eth_mac),
+         notify: fn
+           {:subscribe, _} -> :ok
+           call -> Fake.log({:net, call})
+         end},
+        id: :net
+      )
+
     {:ok,
-     sys: sys, settings: settings, pubsub: pubsub, daemon_sup: daemon_sup, task_sup: task_sup}
+     sys: sys,
+     settings: settings,
+     pubsub: pubsub,
+     daemon_sup: daemon_sup,
+     task_sup: task_sup,
+     net: net}
   end
 
   defp start_server(ctx, opts \\ []) do
@@ -195,6 +221,8 @@ defmodule UniversalProxy.HaLow.ServerTest do
       daemon_fun: daemon_fun,
       daemon_supervisor: ctx.daemon_sup,
       task_supervisor: ctx.task_sup,
+      network_opts: FakeNet.opts(ctx.net),
+      policy_mode_fun: fn -> :wired end,
       start_timer: false,
       subscribe_uevents?: false,
       netdev_retries: 3,
@@ -273,7 +301,7 @@ defmodule UniversalProxy.HaLow.ServerTest do
     assert_receive {:daemon_spec, :ap, config, dopts}, @wait
     assert config.interface == "wlan1"
     assert config.country == "US"
-    refute Map.has_key?(config, :bridge)
+    assert config.bridge == "br0"
     refute Map.has_key?(config, :topology)
     assert dopts[:ifname] == "wlan1"
     assert @pass in dopts[:redact]
@@ -288,7 +316,7 @@ defmodule UniversalProxy.HaLow.ServerTest do
              module: {:loaded, "US"},
              failsafe?: false,
              mode: :ap,
-             network: :none,
+             network: :bridged,
              client: nil,
              ap: %{
                ssid: "mesh",
@@ -365,11 +393,19 @@ defmodule UniversalProxy.HaLow.ServerTest do
     assert_receive {:daemon_pid, :client, _}, @wait
     await_state(&(&1.mode == :client and &1.daemon == :running))
 
+    # hostapd stops before the bridge goes; the uplink gets its saved config back.
     assert Fake.events() == [
-             {:cmd, "iw", ["phy", "phy0", "reg", "get"]},
              {:daemon_stopped, :ap},
+             {:net, {:deconfigure, "br0", [persist: false]}},
+             {:net,
+              {:configure, "eth0", FakeNet.get(ctx.net, ["interface", "eth0", "config"]),
+               [persist: false]}},
+             {:cmd, "iw", ["phy", "phy0", "reg", "get"]},
              {:daemon_started, :client}
            ]
+
+    assert FakeNet.get(ctx.net, ["interface", "eth0", "config"]) ==
+             %{type: VintageNetEthernet, ipv4: %{method: :dhcp}}
   end
 
   test "a settings change restarts the daemon; an unrelated pass does not", ctx do
@@ -575,7 +611,7 @@ defmodule UniversalProxy.HaLow.ServerTest do
 
     assert log =~ ~s(regulatory domain is "00", not US; reloading morse)
 
-    assert Fake.events() == [
+    assert Enum.reject(Fake.events(), &match?({:net, _}, &1)) == [
              {:cmd, "dmesg", []},
              {:cmd, "iw", ["phy", "phy0", "reg", "get"]},
              {:cmd, "rmmod", ["morse"]},
@@ -689,6 +725,213 @@ defmodule UniversalProxy.HaLow.ServerTest do
       end)
 
     assert log =~ "cannot read"
+  end
+
+  describe "bridged AP network shape" do
+    defp net_events, do: for({:net, call} <- Fake.events(), do: call)
+
+    # The network job's calls land after the payload that announced it.
+    defp await_events(count, tries \\ 50) do
+      events = Fake.events()
+
+      cond do
+        length(events) >= count -> events
+        tries == 0 -> flunk("events: #{inspect(events)}")
+        true -> Process.sleep(10) && await_events(count, tries - 1)
+      end
+    end
+
+    defp present(ctx, server) do
+      FakeNet.put(ctx.net, ["interface", "br0", "present"], true)
+      send(server, {VintageNet, ["interface", "br0", "present"], nil, true, %{}})
+    end
+
+    test ":wired: uplink disabled, br0 configured, hostapd only once br0 is present", ctx do
+      FakeNet.auto_present(ctx.net, false)
+      add_adapter(ctx.sys)
+      ap_mode(ctx)
+      server = start_server(ctx)
+      :ok = Server.check_now(server)
+
+      await_state(&(&1.network == :waiting_bridge and &1.daemon == :starting))
+      refute_received {:daemon_spec, _, _, _}
+
+      assert net_events() == [
+               {:configure, "eth0", @disabled_eth, [persist: false]},
+               {:configure, "br0", @br0, [persist: false]}
+             ]
+
+      present(ctx, server)
+      assert_receive {:daemon_spec, :ap, config, _}, @wait
+      assert config.bridge == "br0"
+
+      rendered =
+        config
+        |> Map.put(:ctrl_interface, "/run/halow/hostapd")
+        |> UniversalProxy.HaLow.Config.hostapd()
+        |> IO.iodata_to_binary()
+
+      assert rendered =~ ~r/^bridge=br0$/m
+      assert rendered =~ ~r/^interface=wlan1$/m
+
+      assert %{network: :bridged} = await_state(&(&1.daemon == :running))
+      refute Map.has_key?(Agent.get(ctx.net, & &1.props), {:persisted, "br0"})
+      refute Map.has_key?(Agent.get(ctx.net, & &1.props), {:persisted, "eth0"})
+    end
+
+    test "policy not :wired: blocked, no network calls, no daemon", ctx do
+      for mode <- [:wireless, :deciding] do
+        add_adapter(ctx.sys)
+        ap_mode(ctx)
+        server = start_server(ctx, policy_mode_fun: fn -> mode end)
+        :ok = Server.check_now(server)
+
+        await_state(&(&1.network == {:blocked, :needs_ethernet} and &1.daemon == :stopped))
+        :ok = Server.check_now(server)
+        assert Server.get_state(server).network == {:blocked, :needs_ethernet}
+        assert net_events() == []
+        refute_received {:daemon_spec, _, _, _}
+        stop_supervised!(:server)
+      end
+    end
+
+    test "a WifiPolicy broadcast :wireless -> :wired bridges and starts hostapd", ctx do
+      add_adapter(ctx.sys)
+      ap_mode(ctx)
+      server = start_server(ctx, policy_mode_fun: fn -> :wireless end)
+      :ok = Server.check_now(server)
+      await_state(&(&1.network == {:blocked, :needs_ethernet}))
+
+      Phoenix.PubSub.broadcast(ctx.pubsub, WifiPolicy.topic(), {:wifi_policy_mode, :wired})
+
+      assert_receive {:daemon_spec, :ap, %{bridge: "br0"}, _}, @wait
+      await_state(&(&1.network == :bridged and &1.daemon == :running))
+      assert [{:configure, "eth0", _, _}, {:configure, "br0", _, _}] = net_events()
+    end
+
+    test "dongle absent: the bridge is still applied, no daemon", ctx do
+      ap_mode(ctx)
+      server = start_server(ctx)
+      :ok = Server.check_now(server)
+
+      assert %{present?: false, daemon: :stopped} = await_state(&(&1.network == :bridged))
+      assert [{:configure, "eth0", _, _}, {:configure, "br0", _, _}] = net_events()
+      refute_received {:daemon_spec, _, _, _}
+    end
+
+    test "unplug and replug never touch the network config", ctx do
+      {server, pid} = running_ap(ctx)
+      Fake.put(:log, [])
+      remove_adapter(ctx.sys)
+
+      capture_log(fn ->
+        Process.exit(pid, :kill)
+        assert %{network: :bridged} = await_state(&(not &1.present?))
+      end)
+
+      add_adapter(ctx.sys)
+      add_netdev(ctx.sys)
+      :ok = Server.check_now(server)
+      assert_receive {:daemon_pid, :ap, _}, @wait
+      await_state(&(&1.present? and &1.daemon == :running))
+      assert net_events() == []
+    end
+
+    test "mode :off: hostapd stopped, then br0 removed and the uplink restored", ctx do
+      {_server, _pid} = running_ap(ctx)
+      Fake.put(:log, [])
+      :ok = Settings.put(ctx.settings, %{mode: :off})
+
+      await_state(&(&1.mode == :off and &1.network == :none))
+
+      assert await_events(3) == [
+               {:daemon_stopped, :ap},
+               {:net, {:deconfigure, "br0", [persist: false]}},
+               {:net,
+                {:configure, "eth0", %{type: VintageNetEthernet, ipv4: %{method: :dhcp}},
+                 [persist: false]}}
+             ]
+    end
+
+    test "topology :routed is blocked: no bridge, no daemon", ctx do
+      add_adapter(ctx.sys)
+
+      :ok =
+        Settings.put(ctx.settings, %{
+          mode: :ap,
+          ap: %{ssid: "mesh", passphrase: @pass, topology: :routed}
+        })
+
+      server = start_server(ctx)
+      :ok = Server.check_now(server)
+
+      assert %{daemon: :stopped} =
+               await_state(&(&1.network == {:blocked, :unsupported_topology}))
+
+      refute_received {:daemon_spec, _, _, _}
+      assert net_events() == []
+    end
+
+    test "bridged -> routed tears the bridge down after hostapd", ctx do
+      {_server, _pid} = running_ap(ctx)
+      Fake.put(:log, [])
+      :ok = Settings.put(ctx.settings, %{ap: %{topology: :routed}})
+
+      await_state(&(&1.network == {:blocked, :unsupported_topology}))
+
+      assert [{:daemon_stopped, :ap}, {:net, {:deconfigure, "br0", _}}, {:net, _}] =
+               await_events(3)
+    end
+
+    test "a Server restart re-converges without configuring again", ctx do
+      {_server, _pid} = running_ap(ctx)
+      stop_supervised!(:server)
+      Fake.put(:log, [])
+
+      # Policy unreachable during the restart: the existing bridge is held.
+      server = start_server(ctx, policy_mode_fun: fn -> :deciding end)
+      :ok = Server.check_now(server)
+      assert_receive {:daemon_pid, :ap, _}, @wait
+      await_state(&(&1.network == :bridged and &1.daemon == :running))
+      assert net_events() == []
+    end
+
+    test "br0 never appears: bounded wait, then an error; it appearing recovers", ctx do
+      FakeNet.auto_present(ctx.net, false)
+      add_adapter(ctx.sys)
+      ap_mode(ctx)
+      server = start_server(ctx, bridge_wait_ms: 30)
+
+      capture_log(fn ->
+        :ok = Server.check_now(server)
+
+        assert %{daemon: :stopped} =
+                 await_state(&(&1.network == {:error, :bridge_missing}))
+      end)
+
+      refute_received {:daemon_spec, _, _, _}
+
+      present(ctx, server)
+      assert_receive {:daemon_spec, :ap, _, _}, @wait
+      await_state(&(&1.network == :bridged and &1.daemon == :running))
+    end
+
+    test "a failed network change is an error with no daemon", ctx do
+      add_adapter(ctx.sys)
+      ap_mode(ctx)
+
+      opts =
+        Keyword.put(FakeNet.opts(ctx.net), :configure_fn, fn _, _, _ -> {:error, :boom} end)
+
+      server = start_server(ctx, network_opts: opts)
+
+      capture_log(fn ->
+        :ok = Server.check_now(server)
+        assert %{daemon: :stopped} = await_state(&(&1.network == {:error, :boom}))
+      end)
+
+      refute_received {:daemon_spec, _, _, _}
+    end
   end
 
   describe "retries, guards and job results" do

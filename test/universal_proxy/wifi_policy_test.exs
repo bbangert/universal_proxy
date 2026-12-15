@@ -116,6 +116,7 @@ defmodule UniversalProxy.WifiPolicyTest do
         start_supervised!({WifiPolicy,
          name: nil,
          subscribe?: false,
+         pubsub: Keyword.get(opts, :pubsub, :wifi_policy_test_no_pubsub),
          settle_ms: Keyword.get(opts, :settle_ms, 0),
          boot_grace_ms: Keyword.get(opts, :boot_grace_ms, 60_000),
          match_fn: fn ["interface", :_, "type"] ->
@@ -281,6 +282,47 @@ defmodule UniversalProxy.WifiPolicyTest do
       set_ifaces(ctx, [@eth, @wifi])
       assert_receive {:deconfigure, "wlan0", persist: false}, 500
       assert %{mode: :wired} = WifiPolicy.status(ctx.policy)
+    end
+  end
+
+  describe "mode broadcast and mode/1" do
+    setup do
+      pubsub = :"wifi_policy_test_pubsub_#{System.unique_integer([:positive])}"
+      start_supervised!({Phoenix.PubSub, name: pubsub})
+      :ok = Phoenix.PubSub.subscribe(pubsub, WifiPolicy.topic())
+      %{pubsub: pubsub}
+    end
+
+    test "every transition is broadcast once", %{pubsub: pubsub} do
+      ctx = start_policy([@eth_down, @wifi], pubsub: pubsub, boot_grace_ms: 50)
+      assert WifiPolicy.mode(ctx.policy) == :deciding
+      Agent.update(ctx.table, fn _ -> [@eth_down, @wifi_null] end)
+
+      assert_receive {:wifi_policy_mode, :wireless}, 1_000
+      assert WifiPolicy.mode(ctx.policy) == :wireless
+
+      set_ifaces(ctx, [@eth, @wifi])
+      assert_receive {:wifi_policy_mode, :wired}, 1_000
+      assert WifiPolicy.mode(ctx.policy) == :wired
+
+      # Locked: further evaluations change nothing and broadcast nothing.
+      set_ifaces(ctx, [@eth_down, @wifi_null])
+      refute_receive {:wifi_policy_mode, _}, 100
+    end
+
+    test "locking :wired at boot is broadcast", %{pubsub: pubsub} do
+      _ctx = start_policy([@eth, @wifi], pubsub: pubsub)
+      assert_receive {:wifi_policy_mode, :wired}
+    end
+
+    test "a missing PubSub does not stop the transition" do
+      ctx = start_policy([@eth, @wifi])
+      assert_receive {:deconfigure, "wlan0", persist: false}
+      assert WifiPolicy.mode(ctx.policy) == :wired
+    end
+
+    test "mode/1 is :deciding when the policy is not running" do
+      assert WifiPolicy.mode(:no_such_wifi_policy) == :deciding
     end
   end
 end
