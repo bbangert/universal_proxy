@@ -296,7 +296,7 @@ defmodule UniversalProxy.HaLow.ServerTest do
                op_class: 71,
                width_mhz: 8,
                freq_mhz: 916.0,
-               stations: []
+               stations: nil
              }
            } = state
 
@@ -426,6 +426,37 @@ defmodule UniversalProxy.HaLow.ServerTest do
     assert log =~ "giving up"
 
     ap_mode(ctx, "fixed")
+    assert_receive {:daemon_pid, :ap, _}, @wait
+    await_state(&(&1.daemon == :running))
+  end
+
+  test "a crashloop is recovered by a same-port replug inside the debounce", ctx do
+    {server, pid} = running_ap(ctx)
+    adapter_node = ["devices", "platform", "usb1", "1-1", @slot]
+
+    capture_log(fn ->
+      Process.exit(pid, :kill)
+      assert_receive {:daemon_pid, :ap, pid2}, @wait
+      Process.exit(pid2, :kill)
+      assert_receive {:daemon_pid, :ap, pid3}, @wait
+      Process.exit(pid3, :kill)
+      await_state(&(&1.daemon == {:error, :crashloop}))
+    end)
+
+    # A netdev going away (module loads cause those) is not a replug.
+    send(server, %PropertyTable.Event{
+      property: ["devices", "virtual", "net", "wlan1"],
+      value: nil
+    })
+
+    send(server, :check_hotplug)
+    refute_receive {:daemon_pid, _, _}, 100
+
+    # The adapter's own node removed and re-added before the debounced pass:
+    # the scan sees the same slot, but it is a replug.
+    send(server, %PropertyTable.Event{property: adapter_node, value: nil})
+    send(server, %PropertyTable.Event{property: adapter_node, value: %{}})
+    send(server, :check_hotplug)
     assert_receive {:daemon_pid, :ap, _}, @wait
     await_state(&(&1.daemon == :running))
   end

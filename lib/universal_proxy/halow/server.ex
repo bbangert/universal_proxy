@@ -196,6 +196,8 @@ defmodule UniversalProxy.HaLow.Server do
             gen: 0,
             job: nil,
             hotplug_pending: false,
+            # The adapter's USB node was reported removed since the last scan.
+            adapter_removed?: false,
             scan: %{adapter: nil, netdev: nil, module_loaded?: false, country: nil},
             view: nil,
             module_error: nil,
@@ -375,10 +377,21 @@ defmodule UniversalProxy.HaLow.Server do
   # Kernel uevent (NervesUEvent's PropertyTable, keyed by the sysfs devpath).
   # Anything under a USB root hub (`.../usb1/1-1/1-1.3/...`) or a `net`
   # device can change the adapter or its netdev; everything else is ignored.
-  def handle_info(%PropertyTable.Event{property: path}, state) when is_list(path) do
-    if Enum.any?(path, &hotplug_segment?/1),
-      do: {:noreply, schedule_hotplug(state)},
-      else: {:noreply, state}
+  # The adapter's own USB node going away is remembered, so an unplug and
+  # replug into the same port inside the debounce still counts as a replug
+  # (a netdev removal, which module loads cause, does not).
+  def handle_info(%PropertyTable.Event{property: path, value: value}, state)
+      when is_list(path) do
+    cond do
+      not Enum.any?(path, &hotplug_segment?/1) ->
+        {:noreply, state}
+
+      value == nil and List.last(path) == state.scan.adapter ->
+        {:noreply, schedule_hotplug(%{state | adapter_removed?: true})}
+
+      true ->
+        {:noreply, schedule_hotplug(state)}
+    end
   end
 
   # No generation bump: an in-flight job's result stays valid (the job
@@ -470,7 +483,7 @@ defmodule UniversalProxy.HaLow.Server do
   # settings change.
   defp absorb_scan(state, scan) do
     state =
-      if scan.adapter != nil and scan.adapter != state.scan.adapter do
+      if scan.adapter != nil and (scan.adapter != state.scan.adapter or state.adapter_removed?) do
         state
         |> cancel_backoff()
         |> cancel_retry()
@@ -494,7 +507,7 @@ defmodule UniversalProxy.HaLow.Server do
 
     state = if scan.netdev != state.scan.netdev, do: %{state | regdom_ok?: false}, else: state
 
-    %{state | scan: scan}
+    %{state | scan: scan, adapter_removed?: false}
   end
 
   defp idle(state) do
@@ -1107,7 +1120,8 @@ defmodule UniversalProxy.HaLow.Server do
       op_class: Channels.op_class(country, ap.width_mhz),
       width_mhz: ap.width_mhz,
       freq_mhz: Channels.center_freq_mhz(country, ap.channel),
-      stations: []
+      # Not reported yet (nil, unlike [] for "none connected").
+      stations: nil
     }
   end
 
