@@ -284,6 +284,27 @@ defmodule UniversalProxyWeb.OverviewHaLowTest do
       assert_put(%{mode: :ap, ap: %{ssid: "Barn 2", passphrase: "longenough"}})
     end
 
+    test "turning an AP off warns that its clients must reconnect elsewhere", %{conn: conn} do
+      HaLowStub.install(self(),
+        state: present(mode: :ap, daemon: :running, network: :bridged),
+        settings:
+          HaLowStub.settings_fixture(mode: :ap, ap: %{ssid: "Barn", passphrase_set?: true})
+      )
+
+      {:ok, view, _html} = live(conn, "/")
+      open_drawer(view)
+      view |> element("button[phx-value-mode='off']") |> render_click()
+      assert render(view) =~ "Saving turns off the access point."
+
+      html = submit(view)
+      assert html =~ "must reconnect through another network"
+      refute html =~ "The connection will drop"
+      refute_receive {:halow_call, :put_settings, _}, 50
+
+      confirm(view, %{})
+      assert_put(%{mode: :off})
+    end
+
     test "cancelling the bridge warning saves nothing", %{conn: conn} do
       {:ok, view, _html} = live(conn, "/")
       open_drawer(view)

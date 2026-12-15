@@ -513,15 +513,22 @@ defmodule UniversalProxyWeb.Components.HaLow do
           class="flex items-start gap-2.5 px-3.5 py-3 rounded-md bg-warning-soft text-sm text-warning"
         >
           <.icon name={:alert} size={16} stroke={2.0} />
-          <span>
+          <span :if={@draft.mode == :ap}>
             This moves the device's network connection onto a bridge. The connection will drop
             for a few seconds.
+          </span>
+          <span :if={@draft.mode != :ap}>
+            This turns off the access point and moves the device's network connection off the
+            bridge. Anything connected through the access point, including this page if it is,
+            must reconnect through another network.
           </span>
         </div>
 
         <div class="flex items-center gap-2">
           <div :if={@bridge_change? and not @confirm? and @dirty?} class="flex-1 text-sm text-fg-3">
-            Saving briefly interrupts the device's network connection.
+            {if @draft.mode == :ap,
+              do: "Saving briefly interrupts the device's network connection.",
+              else: "Saving turns off the access point."}
           </div>
           <div :if={not (@bridge_change? and not @confirm? and @dirty?)} class="flex-1"></div>
           <.button :if={@confirm?} variant={:ghost} size={:sm} phx-click="halow_cancel_confirm">
