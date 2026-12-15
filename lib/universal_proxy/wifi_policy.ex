@@ -87,9 +87,9 @@ defmodule UniversalProxy.WifiPolicy do
   answer (the `catch :exit` idiom: a wedged policy reads like an undecided
   one).
   """
-  @spec mode(GenServer.server()) :: :deciding | :wired | :wireless
-  def mode(server \\ __MODULE__) do
-    GenServer.call(server, :mode)
+  @spec mode(GenServer.server(), timeout()) :: :deciding | :wired | :wireless
+  def mode(server \\ __MODULE__, timeout \\ 5_000) do
+    GenServer.call(server, :mode, timeout)
   catch
     :exit, _ -> :deciding
   end
@@ -186,7 +186,7 @@ defmodule UniversalProxy.WifiPolicy do
       pubsub: Keyword.get(opts, :pubsub, @pubsub),
       match_fn: Keyword.get(opts, :match_fn, &vintage_match/1),
       get_fn: Keyword.get(opts, :get_fn, &vintage_get/1),
-      load_persisted_fn: Keyword.get(opts, :load_persisted_fn, &vintage_load_persisted/1),
+      load_persisted_fn: Keyword.get(opts, :load_persisted_fn, &load_persisted/1),
       configure_fn: Keyword.get(opts, :configure_fn, &vintage_configure/3),
       deconfigure_fn: Keyword.get(opts, :deconfigure_fn, &vintage_deconfigure/2)
     }
@@ -335,9 +335,14 @@ defmodule UniversalProxy.WifiPolicy do
     if Code.ensure_loaded?(VintageNet), do: apply(VintageNet, :get, [path]), else: nil
   end
 
-  # The persisted (on-disk) config, or nil. A corrupt/undecryptable file must
-  # degrade to "nothing to restore", never crash a top-level child.
-  defp vintage_load_persisted(ifname) do
+  @doc """
+  The persisted (on-disk) VintageNet config of `ifname`, or nil. A
+  corrupt or undecryptable file degrades to "nothing saved" (never a
+  crash), as does VintageNet not running. `UniversalProxy.HaLow.Network`
+  shares it.
+  """
+  @spec load_persisted(String.t()) :: map() | nil
+  def load_persisted(ifname) do
     if Code.ensure_loaded?(VintageNet.Persistence) do
       case apply(VintageNet.Persistence, :call, [:load, [ifname]]) do
         {:ok, config} -> config
