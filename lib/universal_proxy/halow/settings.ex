@@ -162,8 +162,9 @@ defmodule UniversalProxy.HaLow.Settings do
   The settings **with** passphrases, for `UniversalProxy.HaLow.Server` to
   render daemon configs. Never log, inspect or broadcast the result.
   """
-  @spec get_unredacted(GenServer.server()) :: t()
-  def get_unredacted(server \\ __MODULE__), do: GenServer.call(server, :get_unredacted)
+  @spec get_unredacted(GenServer.server(), timeout()) :: t()
+  def get_unredacted(server \\ __MODULE__, timeout \\ 5_000),
+    do: GenServer.call(server, :get_unredacted, timeout)
 
   @doc "Validate, persist and broadcast a partial update; see the moduledoc."
   @spec put(GenServer.server(), map()) :: :ok | error()

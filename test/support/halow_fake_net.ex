@@ -3,7 +3,8 @@ defmodule UniversalProxy.HaLow.FakeNet do
   # A VintageNet stand-in for `UniversalProxy.HaLow.Network`'s seams: an
   # Agent of properties plus an ordered call log. `configure`/`deconfigure`
   # update the `config`/`type` properties the way VintageNet does, and a
-  # bridge configure makes the bridge `present` unless `auto_present: false`.
+  # bridge configure makes the bridge `present` unless `auto_present: false`
+  # and `connection: :internet` unless `auto_connect: false`.
   #
   # Persisted configs live under `{:persisted, ifname}`; nothing the fakes
   # do writes there, so a test can assert nothing was persisted.
@@ -15,6 +16,7 @@ defmodule UniversalProxy.HaLow.FakeNet do
       props: Keyword.get(opts, :props, %{}),
       calls: [],
       auto_present: Keyword.get(opts, :auto_present, true),
+      auto_connect: Keyword.get(opts, :auto_connect, true),
       notify: Keyword.get(opts, :notify)
     }
 
@@ -59,6 +61,7 @@ defmodule UniversalProxy.HaLow.FakeNet do
   def get(agent, path), do: Agent.get(agent, &Map.get(&1.props, path))
   def put(agent, path, value), do: Agent.update(agent, &put_in(&1, [:props, path], value))
   def auto_present(agent, flag), do: Agent.update(agent, &%{&1 | auto_present: flag})
+  def auto_connect(agent, flag), do: Agent.update(agent, &%{&1 | auto_connect: flag})
 
   defp configure(agent, ifname, config, opts, kind \\ :configure) do
     call =
@@ -75,10 +78,17 @@ defmodule UniversalProxy.HaLow.FakeNet do
       props =
         cond do
           config.type == UniversalProxy.HaLow.BridgeTechnology and s.auto_present ->
-            Map.put(props, ["interface", ifname, "present"], true)
+            props
+            |> Map.put(["interface", ifname, "present"], true)
+            |> Map.put(
+              ["interface", ifname, "connection"],
+              if(s.auto_connect, do: :internet, else: :disconnected)
+            )
 
           ifname == "br0" and config.type == VintageNet.Technology.Null ->
-            Map.put(props, ["interface", ifname, "present"], nil)
+            props
+            |> Map.put(["interface", ifname, "present"], nil)
+            |> Map.put(["interface", ifname, "connection"], nil)
 
           true ->
             props
