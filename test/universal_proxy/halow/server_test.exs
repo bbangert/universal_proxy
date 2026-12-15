@@ -434,7 +434,8 @@ defmodule UniversalProxy.HaLow.ServerTest do
     :ok = Server.check_now(server)
 
     assert_receive {:cmd, "modprobe", _}, @wait
-    await_state(&(&1.daemon == :starting))
+    # The wait for the netdev reads as stopped, not starting.
+    await_state(&(&1.module == {:loaded, "US"} and &1.daemon == :stopped))
     assert %{module: {:loaded, "US"}} = await_state(&(&1.daemon == {:error, :no_netdev}))
     refute_received {:daemon_spec, _, _, _}
   end

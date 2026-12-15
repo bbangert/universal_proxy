@@ -20,9 +20,9 @@ defmodule UniversalProxy.HaLow.Server do
        the adapter leaves — it is only ever reloaded for a country change.
        A module whose `country` parameter is unreadable counts as
        matching.
-    4. Netdev (`morse_usb` driver): absent → wait, re-checking every
-       `:netdev_retry_ms` up to `:netdev_retries` times, then
-       `{:error, :no_netdev}` (cleared by a hotplug event or a settings
+    4. Netdev (`morse_usb` driver): absent → wait (daemon `:stopped`),
+       re-checking every `:netdev_retry_ms` up to `:netdev_retries` times,
+       then `{:error, :no_netdev}` (cleared by a hotplug event or a settings
        change). A module just (re)loaded with the country that still
        reports another is `{:error, {:module, {:country_mismatch, cc}}}`
        rather than another reload.
@@ -541,10 +541,10 @@ defmodule UniversalProxy.HaLow.Server do
       state.netdev_timer == nil ->
         token = make_ref()
         timer = Process.send_after(self(), {:netdev_retry, token}, state.netdev_retry_ms)
-        %{state | netdev_timer: {timer, token}, daemon: :starting}
+        %{state | netdev_timer: {timer, token}, daemon: :stopped}
 
       true ->
-        %{state | daemon: :starting}
+        %{state | daemon: :stopped}
     end
   end
 
