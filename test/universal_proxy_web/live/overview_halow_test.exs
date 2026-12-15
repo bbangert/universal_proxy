@@ -40,6 +40,15 @@ defmodule UniversalProxyWeb.OverviewHaLowTest do
   defp submit(view, params \\ %{}),
     do: view |> element("#halow-drawer form") |> render_submit(params)
 
+  # "Save and reconnect" submits the form; the browser sends the DOM's
+  # fields plus the typed passphrase.
+  defp confirm(view, params) do
+    view
+    |> form("#halow-drawer form")
+    |> put_submitter("#halow-confirm-save")
+    |> render_submit(params)
+  end
+
   defp assert_put(expected) do
     assert_receive {:halow_call, :put_settings, [params]}
     assert params == expected
@@ -230,7 +239,7 @@ defmodule UniversalProxyWeb.OverviewHaLowTest do
       assert html =~ "This moves the device&#39;s network connection onto a bridge."
       refute_receive {:halow_call, :put_settings, _}, 50
 
-      view |> element("button[phx-click='halow_confirm_save']") |> render_click()
+      confirm(view, %{"ap_passphrase" => "correct horse"})
 
       assert_put(%{mode: :ap, ap: %{ssid: "Barn", passphrase: "correct horse"}})
 
@@ -240,6 +249,25 @@ defmodule UniversalProxyWeb.OverviewHaLowTest do
       refute has_element?(view, "#halow-bridge-confirm")
       # Now stored: shown as set, never as a value.
       assert html =~ "Passphrase set"
+    end
+
+    test "the confirmed save is of the fields on screen", %{conn: conn} do
+      {:ok, view, _html} = live(conn, "/")
+      open_drawer(view)
+      view |> element("button[phx-value-mode='ap']") |> render_click()
+
+      change(view, %{
+        "_target" => ["ap_ssid"],
+        "ap_ssid" => "Barn",
+        "ap_passphrase" => "longenough"
+      })
+
+      submit(view, %{"ap_passphrase" => "longenough"})
+      assert has_element?(view, "#halow-bridge-confirm")
+
+      # Edited while the warning shows, the debounced change not yet sent.
+      confirm(view, %{"ap_ssid" => "Barn 2", "ap_passphrase" => "longenough"})
+      assert_put(%{mode: :ap, ap: %{ssid: "Barn 2", passphrase: "longenough"}})
     end
 
     test "cancelling the bridge warning saves nothing", %{conn: conn} do
@@ -259,9 +287,10 @@ defmodule UniversalProxyWeb.OverviewHaLowTest do
       refute has_element?(view, "#halow-bridge-confirm")
       refute_receive {:halow_call, :put_settings, _}, 50
 
-      # A crafted confirm without arming does nothing either.
-      render_click(view, "halow_confirm_save", %{})
+      # A crafted confirm without arming only arms the warning.
+      submit(view, %{"ap_passphrase" => "longenough", "halow_confirm" => "true"})
       refute_receive {:halow_call, :put_settings, _}, 50
+      assert has_element?(view, "#halow-bridge-confirm")
     end
 
     test "a client change saves without the bridge warning and only its section", %{conn: conn} do
@@ -312,7 +341,7 @@ defmodule UniversalProxyWeb.OverviewHaLowTest do
       })
 
       submit(view, %{"ap_passphrase" => "longenough"})
-      view |> element("button[phx-click='halow_confirm_save']") |> render_click()
+      confirm(view, %{"ap_passphrase" => "longenough"})
 
       assert_receive {:halow_call, :put_settings, _}
 
@@ -369,7 +398,7 @@ defmodule UniversalProxyWeb.OverviewHaLowTest do
 
       log =
         ExUnit.CaptureLog.capture_log(fn ->
-          view |> element("button[phx-click='halow_confirm_save']") |> render_click()
+          confirm(view, %{"ap_passphrase" => "logged-secret-77"})
         end)
 
       assert_receive {:halow_call, :put_settings, _}
@@ -512,7 +541,7 @@ defmodule UniversalProxyWeb.OverviewHaLowTest do
         "ap_channel" => "999"
       })
 
-      view |> element("button[phx-click='halow_confirm_save']") |> render_click()
+      confirm(view, %{"ap_passphrase" => "longenough"})
       assert_put(%{mode: :ap, ap: %{ssid: "Barn", passphrase: "longenough"}})
     end
 

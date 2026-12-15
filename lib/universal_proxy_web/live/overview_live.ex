@@ -367,32 +367,31 @@ defmodule UniversalProxyWeb.OverviewLive do
   end
 
   # Submit carries the form fields too; fold them in so a save never acts
-  # on a draft a debounce left behind.
+  # on a draft a debounce left behind. "Save and reconnect" submits the
+  # form as well (`halow_confirm`), so the confirmed save is of the fields
+  # on screen. The confirmation is held server-side: a confirm submit only
+  # saves while armed.
   def handle_event("halow_save", params, socket) do
     case socket.assigns.halow_draft do
       %{} = draft ->
+        confirmed? = socket.assigns.halow_confirm? and params["halow_confirm"] == "true"
         socket = assign(socket, :halow_draft, HaLowForm.apply_params(draft, params))
         form = halow_form_view(socket.assigns)
 
         cond do
-          not form.can_save? -> {:noreply, socket}
-          form.bridge_change? -> {:noreply, assign(socket, :halow_confirm?, true)}
-          true -> {:noreply, save_halow(socket, form.changes)}
+          not form.can_save? ->
+            {:noreply, assign(socket, :halow_confirm?, false)}
+
+          form.bridge_change? and not confirmed? ->
+            {:noreply, assign(socket, :halow_confirm?, true)}
+
+          true ->
+            {:noreply, save_halow(socket, form.changes)}
         end
 
       nil ->
         {:noreply, socket}
     end
-  end
-
-  # The bridge confirmation is held server-side: only an armed confirm
-  # saves, and the save re-checks the draft.
-  def handle_event("halow_confirm_save", _params, socket) do
-    form = socket.assigns.halow_draft && halow_form_view(socket.assigns)
-
-    if (socket.assigns.halow_confirm? and form) && form.can_save?,
-      do: {:noreply, save_halow(socket, form.changes)},
-      else: {:noreply, assign(socket, :halow_confirm?, false)}
   end
 
   def handle_event("halow_cancel_confirm", _params, socket) do

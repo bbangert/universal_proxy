@@ -515,7 +515,15 @@ defmodule UniversalProxyWeb.Components.HaLow do
           <.button :if={@confirm?} variant={:ghost} size={:sm} phx-click="halow_cancel_confirm">
             Cancel
           </.button>
-          <.button :if={@confirm?} variant={:primary} size={:sm} phx-click="halow_confirm_save">
+          <.button
+            :if={@confirm?}
+            id="halow-confirm-save"
+            variant={:primary}
+            size={:sm}
+            type="submit"
+            name="halow_confirm"
+            value="true"
+          >
             Save and reconnect
           </.button>
           <.button :if={@dirty? and not @confirm?} variant={:ghost} size={:sm} phx-click="halow_discard">
