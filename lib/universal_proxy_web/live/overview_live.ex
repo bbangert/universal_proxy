@@ -105,6 +105,7 @@ defmodule UniversalProxyWeb.OverviewLive do
      |> reset_drive_drawer()
      |> assign(:halow, halow().state())
      |> assign(:halow_settings, halow().settings())
+     |> assign(:peer, peer_label(socket))
      |> reset_halow_drawer()
      |> set_ports(ports)}
   end
@@ -1317,6 +1318,8 @@ defmodule UniversalProxyWeb.OverviewLive do
   defp save_halow(socket, changes) do
     case halow().put_settings(changes) do
       :ok ->
+        log_halow_mode_change(socket, changes)
+
         socket
         |> reload_halow_draft(halow().settings())
         |> put_flash(:info, "Wi-Fi HaLow settings saved.")
@@ -1334,6 +1337,33 @@ defmodule UniversalProxyWeb.OverviewLive do
         socket
         |> assign(:halow_confirm?, false)
         |> assign(:halow_errors, %{field => copy})
+    end
+  end
+
+  # A HaLow mode change can take the device off its uplink (AP bridges
+  # eth0 into br0), so it leaves an audit line naming who asked. Only the
+  # mode is logged — never the changes map, which can carry a passphrase.
+  defp log_halow_mode_change(socket, %{mode: mode}) do
+    previous = get_in(socket.assigns, [:halow_settings, :mode])
+
+    if mode != previous do
+      Logger.warning(
+        "HaLow mode changed from #{inspect(previous)} to #{inspect(mode)} " <>
+          "via the web UI (client #{socket.assigns.peer})"
+      )
+    end
+
+    :ok
+  end
+
+  defp log_halow_mode_change(_socket, _changes), do: :ok
+
+  # The websocket peer's address for audit lines; "unknown" on the dead
+  # render or when the transport gives no peer data.
+  defp peer_label(socket) do
+    case connected?(socket) && get_connect_info(socket, :peer_data) do
+      %{address: address} when is_tuple(address) -> address |> :inet.ntoa() |> to_string()
+      _ -> "unknown"
     end
   end
 

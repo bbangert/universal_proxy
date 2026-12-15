@@ -13,7 +13,9 @@ defmodule UniversalProxyWeb.Endpoint do
 
   socket("/live", Phoenix.LiveView.Socket,
     websocket: [
-      connect_info: [session: @session_options],
+      # `:peer_data` lets LiveViews name the client in audit log lines
+      # (e.g. a HaLow mode change).
+      connect_info: [:peer_data, session: @session_options],
       # The device is reached via whatever name the user typed
       # (universal_proxy.local, nerves-xxxx.local, a bare IP), so no fixed
       # host list works. `:conn` accepts only an Origin whose scheme, host

@@ -331,6 +331,7 @@ defmodule UniversalProxyWeb.HaLowForm do
   @spec field_copy(field_key(), atom()) :: String.t()
   def field_copy({_section, :ssid}, :missing), do: "Enter a network name."
   def field_copy({_section, :ssid}, :bad_length), do: "Network name must be 1–32 bytes."
+  def field_copy({_section, :ssid}, :invalid_utf8), do: "Network name must be valid text."
   def field_copy({_section, :ssid}, _reason), do: "Enter a valid network name."
   def field_copy({_section, :passphrase}, :missing), do: "Enter a passphrase."
 
@@ -343,8 +344,7 @@ defmodule UniversalProxyWeb.HaLowForm do
   def field_copy({_section, :passphrase}, :edge_space),
     do: "Passphrase can't start or end with a space."
 
-  def field_copy({_section, :passphrase}, :reserved_sequence),
-    do: "Passphrase can't contain |mac=, |vlanid= or |id=."
+  def field_copy({_section, :passphrase}, :pipe), do: "Passphrase can't contain |."
 
   def field_copy({_section, :passphrase}, _reason), do: "Enter a valid passphrase."
   def field_copy({:ap, :width_mhz}, _reason), do: "Pick a supported channel width."

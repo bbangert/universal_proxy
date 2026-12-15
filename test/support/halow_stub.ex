@@ -72,6 +72,7 @@ defmodule UniversalProxy.HaLowStub do
         failsafe?: false,
         mode: :off,
         daemon: :stopped,
+        regdom_flapping?: false,
         network: :none,
         ap: nil,
         client: nil,

@@ -2,6 +2,9 @@ defmodule UniversalProxyWeb.OverviewHaLowTest do
   @moduledoc "The Wi-Fi HaLow row and drawer on the Overview tab."
   use ExUnit.Case, async: false
 
+  # Saves that change the mode log an audit warning.
+  @moduletag :capture_log
+
   import Phoenix.LiveViewTest
   import Phoenix.ConnTest
 
@@ -159,6 +162,15 @@ defmodule UniversalProxyWeb.OverviewHaLowTest do
       assert html =~ "printable ASCII characters only"
 
       html =
+        change(view, %{
+          "_target" => ["ap_passphrase"],
+          "ap_ssid" => "Barn",
+          "ap_passphrase" => "abc|defghij"
+        })
+
+      assert html =~ "Passphrase can&#39;t contain |."
+
+      html =
         change(view, %{"_target" => ["ap_ssid"], "ap_ssid" => "", "ap_passphrase" => "longenough"})
 
       assert html =~ "Enter a network name."
@@ -262,6 +274,7 @@ defmodule UniversalProxyWeb.OverviewHaLowTest do
             {{:error, {{:client, :passphrase}, :bad_length}},
              "Passphrase must be 8–63 characters."},
             {{:error, {{:client, :ssid}, :bad_length}}, "Network name must be 1–32 bytes."},
+            {{:error, {{:client, :ssid}, :invalid_utf8}}, "Network name must be valid text."},
             {{:error, :not_persisted}, "couldn&#39;t be written to storage"},
             {{:error, {:bogus, make_ref()}}, "The settings couldn&#39;t be saved."}
           ] do
@@ -327,6 +340,128 @@ defmodule UniversalProxyWeb.OverviewHaLowTest do
       view |> element("button[phx-click='halow_discard']") |> render_click()
       assert has_element?(view, "button[phx-value-mode='off'][aria-pressed='true']")
       assert has_element?(view, "#halow-save[disabled]")
+    end
+
+    test "an AP save logs the mode change with the client, never the passphrase", %{conn: conn} do
+      {:ok, view, _html} = live(conn, "/")
+      open_drawer(view)
+      view |> element("button[phx-value-mode='ap']") |> render_click()
+
+      change(view, %{
+        "_target" => ["ap_passphrase"],
+        "ap_ssid" => "Barn",
+        "ap_passphrase" => "logged-secret-77"
+      })
+
+      submit(view, %{"ap_passphrase" => "logged-secret-77"})
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          view |> element("button[phx-click='halow_confirm_save']") |> render_click()
+        end)
+
+      assert_receive {:halow_call, :put_settings, _}
+      assert log =~ "HaLow mode changed from :off to :ap via the web UI (client "
+      refute log =~ "logged-secret-77"
+    end
+
+    test "a save that keeps the mode logs nothing", %{conn: conn} do
+      HaLowStub.install(self(),
+        state: present(mode: :client),
+        settings:
+          HaLowStub.settings_fixture(mode: :client, client: %{ssid: "Up", passphrase_set?: true})
+      )
+
+      {:ok, view, _html} = live(conn, "/")
+      open_drawer(view)
+      change(view, %{"_target" => ["client_ssid"], "client_ssid" => "Up 2"})
+
+      log = ExUnit.CaptureLog.capture_log(fn -> submit(view) end)
+
+      assert_put(%{client: %{ssid: "Up 2"}})
+      refute log =~ "HaLow mode changed"
+    end
+
+    test "keep current drops a typed replacement passphrase", %{conn: conn} do
+      {:ok, view, _html} = live(conn, "/")
+      open_drawer(view)
+      view |> element("button[phx-value-mode='client']") |> render_click()
+
+      view
+      |> element("button[phx-click='halow_edit_passphrase'][phx-value-section='client']")
+      |> render_click()
+
+      assert has_element?(view, "input[name='client_passphrase']")
+
+      change(view, %{
+        "_target" => ["client_passphrase"],
+        "client_ssid" => "Upstream",
+        "client_passphrase" => "replacement-pass"
+      })
+
+      view
+      |> element("button[phx-click='halow_keep_passphrase'][phx-value-section='client']")
+      |> render_click()
+
+      refute has_element?(view, "input[name='client_passphrase']")
+      assert render(view) =~ "Passphrase set"
+
+      # Only the mode changed: the typed replacement is gone from the save.
+      submit(view)
+      assert_put(%{mode: :client})
+
+      # A crafted section is ignored.
+      render_click(view, "halow_keep_passphrase", %{"section" => "bogus"})
+      render_click(view, "halow_edit_passphrase", %{"section" => "bogus"})
+      assert render(view) =~ "Passphrase set"
+    end
+
+    test "tampered mode values are ignored", %{conn: conn} do
+      {:ok, view, _html} = live(conn, "/")
+      open_drawer(view)
+
+      for mode <- ["bridge", "AP", "", "off; rm -rf"] do
+        render_click(view, "halow_set_mode", %{"mode" => mode})
+        assert has_element?(view, "button[phx-value-mode='off'][aria-pressed='true']")
+      end
+
+      assert has_element?(view, "#halow-save[disabled]")
+      refute_receive {:halow_call, :put_settings, _}, 50
+    end
+
+    test "tampered country, width and channel values are ignored", %{conn: conn} do
+      {:ok, view, _html} = live(conn, "/")
+      open_drawer(view)
+      view |> element("button[phx-value-mode='ap']") |> render_click()
+
+      change(view, %{
+        "_target" => ["country"],
+        "ap_ssid" => "Barn",
+        "country" => "ZZ",
+        "ap_width" => "3",
+        "ap_channel" => "999"
+      })
+
+      assert has_element?(view, "#halow-country option[value='US'][selected]")
+      assert has_element?(view, "#halow-ap-width option[value='8'][selected]")
+      assert has_element?(view, "#halow-ap-channel option[value='28'][selected]")
+
+      # A channel the current width doesn't offer, and non-integers.
+      change(view, %{"_target" => ["ap_channel"], "ap_channel" => "1"})
+      change(view, %{"_target" => ["ap_width"], "ap_width" => "eight"})
+      assert has_element?(view, "#halow-ap-width option[value='8'][selected]")
+      assert has_element?(view, "#halow-ap-channel option[value='28'][selected]")
+
+      # Tampered values on submit never reach the store.
+      submit(view, %{
+        "ap_passphrase" => "longenough",
+        "country" => "ZZ",
+        "ap_width" => "3",
+        "ap_channel" => "999"
+      })
+
+      view |> element("button[phx-click='halow_confirm_save']") |> render_click()
+      assert_put(%{mode: :ap, ap: %{ssid: "Barn", passphrase: "longenough"}})
     end
 
     test "errors show their log lines collapsed", %{conn: conn} do
