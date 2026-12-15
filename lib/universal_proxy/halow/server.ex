@@ -280,6 +280,9 @@ defmodule UniversalProxy.HaLow.Server do
             # The unredacted settings (passphrases included): never logged,
             # excluded from Inspect and redacted in format_status/1.
             config: nil,
+            # A settings change whose read failed: `config` is the last good
+            # settings and is re-read on every pass until a read succeeds.
+            config_stale?: false,
             module_error: nil,
             retry_timer: nil,
             # Successful module (re)loads since the country last read right:
@@ -501,9 +504,18 @@ defmodule UniversalProxy.HaLow.Server do
     {:noreply, converge(state)}
   end
 
+  # A job in flight skips passes, so the bridge may have come up without
+  # one noticing: the phase's condition is read again before failing.
   def handle_info({:bridge_timeout, token}, %{net: %{bridge_timer: {_t, token, phase}}} = state) do
-    reason = if phase == :present, do: :bridge_missing, else: :bridge_no_address
-    next = bridge_failed(put_net(state, bridge_timer: nil), reason)
+    state = put_net(state, bridge_timer: nil)
+
+    next =
+      case bridge_phase_done(state, phase) do
+        :healthy -> put_net(state, bridge_healthy?: true)
+        :present -> state
+        false -> bridge_failed(state, bridge_reason(phase))
+      end
+
     {:noreply, converge(next, payload(state))}
   end
 
@@ -607,7 +619,8 @@ defmodule UniversalProxy.HaLow.Server do
   defp do_converge(state) do
     state = absorb_scan(state, scan(state))
 
-    state = if state.config, do: state, else: load_settings(state)
+    state =
+      if state.config != nil and not state.config_stale?, do: state, else: load_settings(state)
 
     case state.config do
       %{} = settings ->
@@ -785,6 +798,20 @@ defmodule UniversalProxy.HaLow.Server do
   defp bridge_status(state, blocked) do
     %{cancel_bridge_timer(state) | network: blocked || :none}
   end
+
+  defp bridge_phase_done(state, phase) do
+    opts = state.network_opts
+
+    cond do
+      not Network.bridge_present?(opts) -> false
+      state.net.bridge_healthy? or Network.bridge_connected?(opts) -> :healthy
+      phase == :present -> :present
+      true -> false
+    end
+  end
+
+  defp bridge_reason(:present), do: :bridge_missing
+  defp bridge_reason(:address), do: :bridge_no_address
 
   defp arm_bridge_timer(%{net: %{bridge_timer: {_, _, phase}}} = state, phase), do: state
 
@@ -1253,13 +1280,8 @@ defmodule UniversalProxy.HaLow.Server do
     put_regdom(state, ok?: true)
   end
 
-  defp apply_result(state, {:net, target}, {:net, :ok}) do
-    state = put_net(state, applied: target, error: nil)
-
-    if target == :bridge,
-      do: state |> cancel_bridge_timer() |> put_net(bridge_healthy?: false),
-      else: state
-  end
+  defp apply_result(state, {:net, target}, {:net, :ok}),
+    do: state |> put_net(error: nil) |> net_applied(target)
 
   # A failed enable is rolled back, not retried (`Network.enable_bridge/1`
   # already restored the uplink; the disable path makes sure of it).
@@ -1286,9 +1308,19 @@ defmodule UniversalProxy.HaLow.Server do
 
   # A superseded network change still happened (or may have half-happened):
   # record it so the next pass starts from what is really applied.
-  defp apply_stale(state, {:net, target}, {:net, :ok}), do: put_net(state, applied: target)
+  defp apply_stale(state, {:net, target}, {:net, :ok}), do: net_applied(state, target)
   defp apply_stale(state, {:net, _target}, {:net, _error}), do: put_net(state, applied: :unknown)
   defp apply_stale(state, _kind, _result), do: state
+
+  # A freshly enabled bridge has yet to prove itself healthy.
+  defp net_applied(state, :bridge),
+    do:
+      state
+      |> put_net(applied: :bridge)
+      |> cancel_bridge_timer()
+      |> put_net(bridge_healthy?: false)
+
+  defp net_applied(state, target), do: put_net(state, applied: target)
 
   defp set_net_error(state, reason) do
     state = cancel_net_retry(state)
@@ -1452,14 +1484,16 @@ defmodule UniversalProxy.HaLow.Server do
     end
   end
 
-  # Keeps the previous settings when the store does not answer in time;
-  # without any yet, the pass is skipped and the next one asks again.
+  # Keeps the previous settings when the store does not answer in time,
+  # marked stale so the next pass asks again; without any yet, the pass is
+  # skipped.
   defp load_settings(state) do
-    %{state | config: Settings.get_unredacted(state.settings, state.limits.call_timeout_ms)}
+    config = Settings.get_unredacted(state.settings, state.limits.call_timeout_ms)
+    %{state | config: config, config_stale?: false}
   catch
     :exit, _ ->
       Logger.warning("HaLow: settings unavailable; keeping the last ones")
-      state
+      %{state | config_stale?: true}
   end
 
   # The non-secret slice of the settings the payload reports.

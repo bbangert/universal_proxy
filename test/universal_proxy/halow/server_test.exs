@@ -1093,6 +1093,93 @@ defmodule UniversalProxy.HaLow.ServerTest do
       assert FakeNet.get(ctx.net, ["interface", "eth0", "config"]).ipv4 == %{method: :dhcp}
     end
 
+    test "a bridge that came up while a module job ran is not rolled back", ctx do
+      FakeNet.auto_present(ctx.net, false)
+      Fake.put(:block, "modprobe")
+      add_adapter(ctx.sys)
+      ap_mode(ctx)
+      server = start_server(ctx, bridge_wait_ms: 30)
+      :ok = Server.check_now(server)
+      assert_receive {:blocked, task}, @wait
+
+      # The bridge appears, but the pass it triggers is skipped (job in
+      # flight) and the wait deadline passes before the job ends.
+      present(ctx, server)
+      Process.sleep(60)
+      assert %{network: :waiting_bridge} = Server.get_state(server)
+
+      send(task, {:release, {"", 0}})
+      File.mkdir_p!(Path.join(ctx.sys, "module/morse/parameters"))
+      File.write!(Path.join(ctx.sys, "module/morse/parameters/country"), "US\n")
+      add_netdev(ctx.sys)
+      assert_receive {:daemon_spec, :ap, _, _}, @wait
+      assert %{network: :bridged} = Server.get_state(server)
+    end
+
+    test "a superseded bridge enable has to prove itself healthy again", ctx do
+      test = self()
+      {:ok, gate} = Agent.start_link(fn -> false end)
+      base = FakeNet.opts(ctx.net)[:configure_fn]
+
+      opts =
+        Keyword.put(FakeNet.opts(ctx.net), :configure_fn, fn
+          "br0", config, o ->
+            if Agent.get(gate, & &1) do
+              send(test, {:br0_blocked, self()})
+              receive do: (:release -> :ok)
+            end
+
+            base.("br0", config, o)
+
+          ifname, config, o ->
+            base.(ifname, config, o)
+        end)
+
+      add_adapter(ctx.sys)
+      ap_mode(ctx)
+      server = start_server(ctx, network_opts: opts, bridge_address_ms: 30)
+      :ok = Server.check_now(server)
+      await_state(&(&1.network == :bridged and &1.daemon == :running))
+
+      :ok = Settings.put(ctx.settings, %{mode: :off})
+      await_state(&(&1.network == :none and &1.daemon == :stopped))
+
+      # The next bridge comes up but never gets an address, and its enable
+      # is superseded by another settings change while in flight.
+      FakeNet.auto_connect(ctx.net, false)
+      Agent.update(gate, fn _ -> true end)
+      ap_mode(ctx, "first")
+      assert_receive {:br0_blocked, job}, @wait
+      Agent.update(gate, fn _ -> false end)
+      ap_mode(ctx, "second")
+      _ = Server.get_state(server)
+      send(job, :release)
+
+      capture_log(fn ->
+        await_state(&(&1.network == {:error, :bridge_no_address}))
+      end)
+    end
+
+    test "settings that could not be read after a change are read again", ctx do
+      {server, _pid} = running_ap(ctx)
+      :ok = :sys.suspend(server)
+      :ok = Settings.put(ctx.settings, %{mode: :off})
+      :ok = :sys.suspend(ctx.settings)
+
+      try do
+        capture_log(fn ->
+          :sys.resume(server)
+          # The change notification's read times out: still the AP.
+          assert %{mode: :ap, daemon: :running} = Server.get_state(server)
+        end)
+      after
+        :sys.resume(ctx.settings)
+      end
+
+      :ok = Server.check_now(server)
+      assert %{mode: :off, daemon: :stopped} = Server.get_state(server)
+    end
+
     test "a busy settings store does not hold a pass or get_state", ctx do
       {server, _pid} = running_ap(ctx)
       :ok = :sys.suspend(ctx.settings)
