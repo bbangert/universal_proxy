@@ -5,7 +5,7 @@ defmodule UniversalProxy.HaLow.ServerTest do
 
   import ExUnit.CaptureLog
 
-  alias UniversalProxy.HaLow.{BridgeTechnology, FakeNet, Server, Settings}
+  alias UniversalProxy.HaLow.{BridgeTechnology, FakeNet, Server, Settings, StationTechnology}
   alias UniversalProxy.WifiPolicy
 
   @moduletag :tmp_dir
@@ -15,6 +15,8 @@ defmodule UniversalProxy.HaLow.ServerTest do
   @slot "1-1.3"
   @eth_mac "b8:27:eb:01:02:03"
   @disabled_eth %{type: VintageNetEthernet, ipv4: %{method: :disabled}}
+  @station_off %{type: StationTechnology, ipv4: %{method: :disabled}}
+  @station_dhcp %{type: StationTechnology, ipv4: %{method: :dhcp}}
   @br0 %{
     type: BridgeTechnology,
     ipv4: %{method: :dhcp},
@@ -393,15 +395,17 @@ defmodule UniversalProxy.HaLow.ServerTest do
     assert_receive {:daemon_pid, :client, _}, @wait
     await_state(&(&1.mode == :client and &1.daemon == :running))
 
-    # hostapd stops before the bridge goes; the uplink gets its saved config back.
-    assert Fake.events() == [
+    # hostapd stops before the bridge goes; the uplink gets its saved config
+    # back; the station is addressed once wpa_supplicant runs.
+    assert await_events(6) == [
              {:daemon_stopped, :ap},
              {:net, {:deconfigure, "br0", [persist: false]}},
              {:net,
               {:configure, "eth0", FakeNet.get(ctx.net, ["interface", "eth0", "config"]),
                [persist: false]}},
              {:cmd, "iw", ["phy", "phy0", "reg", "get"]},
-             {:daemon_started, :client}
+             {:daemon_started, :client},
+             {:net, {:configure, "wlan1", @station_off, [persist: false]}}
            ]
 
     assert FakeNet.get(ctx.net, ["interface", "eth0", "config"]) ==
@@ -729,16 +733,6 @@ defmodule UniversalProxy.HaLow.ServerTest do
 
   describe "bridged AP network shape" do
     defp net_events, do: for({:net, call} <- Fake.events(), do: call)
-
-    defp await_net_events(count, tries \\ 100) do
-      events = net_events()
-
-      cond do
-        length(events) >= count -> events
-        tries == 0 -> flunk("net events: #{inspect(events)}")
-        true -> Process.sleep(20) && await_net_events(count, tries - 1)
-      end
-    end
 
     # The network job's calls land after the payload that announced it.
     defp await_events(count, tries \\ 50) do
@@ -1220,6 +1214,64 @@ defmodule UniversalProxy.HaLow.ServerTest do
       assert Agent.get(policy, &elem(&1, 1)) == reads
     end
 
+    test "a failed bridge removal is retried after :retry_interval", ctx do
+      {:ok, fail?} = Agent.start_link(fn -> true end)
+      base = FakeNet.opts(ctx.net)[:deconfigure_fn]
+
+      opts =
+        Keyword.put(FakeNet.opts(ctx.net), :deconfigure_fn, fn ifname, o ->
+          if ifname == "br0" and Agent.get(fail?, & &1),
+            do: {:error, :busy},
+            else: base.(ifname, o)
+        end)
+
+      add_adapter(ctx.sys)
+      ap_mode(ctx)
+      server = start_server(ctx, network_opts: opts, retry_interval: 50)
+      :ok = Server.check_now(server)
+      await_state(&(&1.daemon == :running))
+
+      capture_log(fn ->
+        :ok = Settings.put(ctx.settings, %{mode: :off})
+        await_state(&(&1.network == {:error, :busy}))
+        Agent.update(fail?, fn _ -> false end)
+        await_state(&(&1.network == :none))
+      end)
+
+      await_uplink_restored(ctx.net)
+    end
+
+    test "a superseded bridge enable is still recorded, then undone", ctx do
+      test = self()
+      base = FakeNet.opts(ctx.net)[:configure_fn]
+
+      opts =
+        Keyword.put(FakeNet.opts(ctx.net), :configure_fn, fn
+          "br0", config, o ->
+            send(test, {:held, self()})
+
+            receive do
+              :go -> base.("br0", config, o)
+            end
+
+          ifname, config, o ->
+            base.(ifname, config, o)
+        end)
+
+      ap_mode(ctx)
+      server = start_server(ctx, network_opts: opts)
+      :ok = Server.check_now(server)
+      assert_receive {:held, task}, @wait
+
+      :ok = Settings.put(ctx.settings, %{mode: :off})
+      _ = Server.get_state(server)
+      send(task, :go)
+
+      await_state(&(&1.mode == :off and &1.network == :none))
+      assert {:deconfigure, "br0", [persist: false]} in await_net_events(4)
+      assert FakeNet.get(ctx.net, ["interface", "eth0", "config"]).ipv4 == %{method: :dhcp}
+    end
+
     test "a failed network change is an error with no daemon", ctx do
       add_adapter(ctx.sys)
       ap_mode(ctx)
@@ -1235,6 +1287,301 @@ defmodule UniversalProxy.HaLow.ServerTest do
       end)
 
       refute_received {:daemon_spec, _, _, _}
+    end
+  end
+
+  describe "client addressing" do
+    defp running_client(ctx, opts \\ []) do
+      add_adapter(ctx.sys)
+      client_mode(ctx)
+      server = start_server(ctx, opts)
+      :ok = Server.check_now(server)
+      assert_receive {:daemon_pid, :client, pid}, @wait
+      {server, pid}
+    end
+
+    defp addresses(ctx, server, ip) do
+      addrs = [%{family: :inet, scope: :universe, address: ip, prefix_length: 24}]
+      FakeNet.put(ctx.net, ["interface", "wlan1", "addresses"], addrs)
+      send(server, {VintageNet, ["interface", "wlan1", "addresses"], nil, addrs, %{}})
+    end
+
+    test ":wired: supplicant first, then the station with IPv4 disabled", ctx do
+      {_server, _pid} = running_client(ctx)
+
+      assert %{client: %{ip: nil}} =
+               await_state(&(&1.network == {:link_only, :ethernet_preferred}))
+
+      assert [
+               {:daemon_started, :client},
+               {:net, {:configure, "wlan1", @station_off, [persist: false]}}
+             ] = Enum.filter(Fake.events(), &match?({k, _} when k in [:net, :daemon_started], &1))
+
+      refute Map.has_key?(Agent.get(ctx.net, & &1.props), {:persisted, "wlan1"})
+    end
+
+    test ":wireless: DHCP, and client.ip follows VintageNet's addresses", ctx do
+      {server, _pid} = running_client(ctx, policy_mode_fun: fn -> :wireless end)
+      await_state(&(&1.network == :dhcp and &1.daemon == :running))
+      assert [{:configure, "wlan1", @station_dhcp, [persist: false]}] = net_events()
+
+      addresses(ctx, server, {192, 168, 2, 77})
+      assert %{client: %{ip: "192.168.2.77"}} = await_state(&(&1.client.ip != nil))
+      assert Server.get_state(server).client.ip == "192.168.2.77"
+
+      # A pass re-reads it; another interface's addresses are ignored.
+      send(server, {VintageNet, ["interface", "eth0", "addresses"], nil, [], %{}})
+      :ok = Server.check_now(server)
+      assert Server.get_state(server).client.ip == "192.168.2.77"
+    end
+
+    test ":deciding: link only until the policy locks :wireless", ctx do
+      {_server, _pid} = running_client(ctx, policy_mode_fun: fn -> :deciding end)
+      await_state(&(&1.network == {:link_only, :policy_deciding}))
+
+      Phoenix.PubSub.broadcast(ctx.pubsub, WifiPolicy.topic(), {:wifi_policy_mode, :wireless})
+      await_state(&(&1.network == :dhcp))
+
+      assert [
+               {:configure, "wlan1", @station_off, _},
+               {:configure, "wlan1", @station_dhcp, _}
+             ] = net_events()
+    end
+
+    test "a policy change :wireless -> :wired re-addresses without restarting", ctx do
+      {server, pid} = running_client(ctx, policy_mode_fun: fn -> :wireless end)
+      await_state(&(&1.network == :dhcp))
+      addresses(ctx, server, {192, 168, 2, 77})
+      await_state(&(&1.client.ip != nil))
+
+      Phoenix.PubSub.broadcast(ctx.pubsub, WifiPolicy.topic(), {:wifi_policy_mode, :wired})
+
+      assert %{client: %{ip: nil}} =
+               await_state(&(&1.network == {:link_only, :ethernet_preferred}))
+
+      assert [_, {:configure, "wlan1", @station_off, [persist: false]}] = net_events()
+      assert Process.alive?(pid)
+      refute_received {:daemon_pid, _, _}
+    end
+
+    test "leaving client mode deconfigures the station before the supplicant stops", ctx do
+      {_server, _pid} = running_client(ctx)
+      await_state(&match?({:link_only, _}, &1.network))
+      Fake.put(:log, [])
+
+      :ok = Settings.put(ctx.settings, %{mode: :off})
+      await_state(&(&1.mode == :off and &1.daemon == :stopped))
+
+      assert await_events(2) == [
+               {:net, {:deconfigure, "wlan1", [persist: false]}},
+               {:daemon_stopped, :client}
+             ]
+    end
+
+    test "a module reload deconfigures the station first", ctx do
+      {server, _pid} = running_client(ctx)
+      await_state(&match?({:link_only, _}, &1.network))
+      Fake.put(:log, [])
+
+      File.write!(Path.join(ctx.sys, "module/morse/parameters/country"), "JP\n")
+      :ok = Server.check_now(server)
+      assert_receive {:daemon_pid, :client, _}, @wait
+
+      assert await_events(8) == [
+               {:net, {:deconfigure, "wlan1", [persist: false]}},
+               {:daemon_stopped, :client},
+               {:cmd, "rmmod", ["morse"]},
+               {:cmd, "modprobe", ["morse", "country=US"]},
+               {:cmd, "dmesg", []},
+               {:cmd, "iw", ["phy", "phy0", "reg", "get"]},
+               {:daemon_started, :client},
+               {:net, {:configure, "wlan1", @station_off, [persist: false]}}
+             ]
+    end
+
+    test "a regulatory-domain reload deconfigures the station first", ctx do
+      {server, _pid} = running_client(ctx)
+      await_state(&match?({:link_only, _}, &1.network))
+      Fake.put(:log, [])
+      Fake.put(:regdom, "00")
+
+      capture_log(fn ->
+        send(server, :poll)
+        assert_receive {:daemon_pid, :client, _}, @wait
+      end)
+
+      assert [
+               {:cmd, "iw", ["phy", "phy0", "reg", "get"]},
+               {:net, {:deconfigure, "wlan1", [persist: false]}},
+               {:daemon_stopped, :client},
+               {:cmd, "rmmod", ["morse"]},
+               {:cmd, "modprobe", ["morse", "country=US"]} | _
+             ] = await_events(8)
+    end
+
+    test "a regulatory poll keeps reporting the station's status", ctx do
+      {server, _pid} = running_client(ctx, policy_mode_fun: fn -> :wireless end)
+      await_state(&(&1.network == :dhcp and &1.daemon == :running))
+      Fake.put(:block, "iw")
+
+      send(server, :poll)
+      assert_receive {:blocked, task}, @wait
+      assert Server.get_state(server).network == :dhcp
+
+      send(task, {:release, {"phy#0\ncountry US: DFS-invalid\n\n", 0}})
+      :ok = Server.check_now(server)
+      assert Server.get_state(server).network == :dhcp
+      assert [{:configure, "wlan1", @station_dhcp, _}] = net_events()
+    end
+
+    test "adapter removal deconfigures the station", ctx do
+      {_server, pid} = running_client(ctx)
+      await_state(&match?({:link_only, _}, &1.network))
+      Fake.put(:log, [])
+      remove_adapter(ctx.sys)
+
+      capture_log(fn ->
+        Process.exit(pid, :kill)
+        await_state(&(not &1.present?))
+      end)
+
+      assert {:deconfigure, "wlan1", [persist: false]} in await_net_events(1)
+      assert FakeNet.get(ctx.net, ["interface", "wlan1", "type"]) == VintageNet.Technology.Null
+    end
+
+    test "a station left by an earlier run is swept at start", ctx do
+      FakeNet.put(ctx.net, ["interface", "wlan1", "type"], StationTechnology)
+      FakeNet.put(ctx.net, ["interface", "wlan1", "config"], @station_dhcp)
+      add_adapter(ctx.sys)
+      ap_mode(ctx)
+      server = start_server(ctx)
+      :ok = Server.check_now(server)
+      await_state(&(&1.daemon == :running))
+
+      assert [{:deconfigure, "wlan1", [persist: false]} | _] = net_events()
+    end
+
+    test "a restart straight into client mode sweeps stations on other netdevs", ctx do
+      FakeNet.put(ctx.net, ["interface", "wlan9", "type"], StationTechnology)
+      FakeNet.put(ctx.net, ["interface", "wlan9", "config"], @station_dhcp)
+      add_adapter(ctx.sys)
+      add_netdev(ctx.sys)
+      File.mkdir_p!(Path.join(ctx.sys, "module/morse/parameters"))
+      File.write!(Path.join(ctx.sys, "module/morse/parameters/country"), "US\n")
+      client_mode(ctx)
+      server = start_server(ctx)
+      :ok = Server.check_now(server)
+      assert_receive {:daemon_pid, :client, _}, @wait
+      await_state(&(&1.network == {:link_only, :ethernet_preferred}))
+
+      events = net_events()
+      assert {:deconfigure, "wlan9", [persist: false]} in events
+      refute Enum.any?(events, &match?({:deconfigure, "wlan1", _}, &1))
+      assert {:configure, "wlan1", @station_off, [persist: false]} in events
+      assert FakeNet.get(ctx.net, ["interface", "wlan9", "type"]) == VintageNet.Technology.Null
+    end
+
+    test "a settings change during the start-up sweep still cleans up the kept station",
+         ctx do
+      FakeNet.put(ctx.net, ["interface", "wlan1", "type"], StationTechnology)
+      FakeNet.put(ctx.net, ["interface", "wlan1", "config"], @station_dhcp)
+      add_adapter(ctx.sys)
+      add_netdev(ctx.sys)
+      File.mkdir_p!(Path.join(ctx.sys, "module/morse/parameters"))
+      File.write!(Path.join(ctx.sys, "module/morse/parameters/country"), "US\n")
+      client_mode(ctx)
+
+      test = self()
+      {:ok, gate} = Agent.start_link(fn -> true end)
+      base = FakeNet.opts(ctx.net)[:match_fn]
+
+      opts =
+        Keyword.put(FakeNet.opts(ctx.net), :match_fn, fn
+          ["interface", :_, "config"] = pattern ->
+            if Agent.get_and_update(gate, &{&1, false}) do
+              send(test, {:sweep_blocked, self()})
+              receive do: (:release -> :ok)
+            end
+
+            base.(pattern)
+
+          pattern ->
+            base.(pattern)
+        end)
+
+      server = start_server(ctx, network_opts: opts)
+      :ok = Server.check_now(server)
+      assert_receive {:sweep_blocked, job}, @wait
+
+      :ok = Settings.put(ctx.settings, %{mode: :off})
+      _ = Server.get_state(server)
+      send(job, :release)
+
+      assert {:deconfigure, "wlan1", [persist: false]} in await_net_events(1)
+      assert FakeNet.get(ctx.net, ["interface", "wlan1", "type"]) == VintageNet.Technology.Null
+    end
+
+    test "a failed start-up sweep does not hold the AP", ctx do
+      FakeNet.put(ctx.net, ["interface", "wlan9", "type"], StationTechnology)
+      FakeNet.put(ctx.net, ["interface", "wlan9", "config"], @station_dhcp)
+      add_adapter(ctx.sys)
+      ap_mode(ctx)
+
+      opts =
+        Keyword.put(FakeNet.opts(ctx.net), :deconfigure_fn, fn _, _ -> {:error, :busy} end)
+
+      server = start_server(ctx, network_opts: opts)
+
+      capture_log(fn ->
+        :ok = Server.check_now(server)
+        assert_receive {:daemon_pid, :ap, _}, @wait
+        assert %{network: :bridged} = await_state(&(&1.daemon == :running))
+      end)
+    end
+
+    test "a failed station_up keeps the supplicant and retries the addressing", ctx do
+      {:ok, fail?} = Agent.start_link(fn -> true end)
+      base = FakeNet.opts(ctx.net)[:configure_fn]
+
+      opts =
+        Keyword.put(FakeNet.opts(ctx.net), :configure_fn, fn
+          "wlan1", config, o ->
+            if Agent.get(fail?, & &1), do: {:error, :boom}, else: base.("wlan1", config, o)
+
+          ifname, config, o ->
+            base.(ifname, config, o)
+        end)
+
+      capture_log(fn ->
+        {server, pid} = running_client(ctx, network_opts: opts, retry_interval: 50)
+
+        assert %{daemon: :running} = await_state(&(&1.network == {:error, :boom}))
+        assert Process.alive?(pid)
+        refute {:daemon_stopped, :client} in Fake.events()
+
+        Agent.update(fail?, fn _ -> false end)
+        await_state(&(&1.network == {:link_only, :ethernet_preferred}))
+        assert Process.alive?(pid)
+        assert %{daemon: :running} = Server.get_state(server)
+      end)
+    end
+
+    test "nothing is swept or configured when there is no station", ctx do
+      server = start_server(ctx)
+      :ok = Server.check_now(server)
+      _ = Server.get_state(server)
+      :ok = Server.check_now(server)
+      assert net_events() == []
+    end
+  end
+
+  defp await_net_events(count, tries \\ 50) do
+    events = net_events()
+
+    cond do
+      length(events) >= count -> events
+      tries == 0 -> flunk("net events: #{inspect(events)}")
+      true -> Process.sleep(10) && await_net_events(count, tries - 1)
     end
   end
 
@@ -1451,7 +1798,15 @@ defmodule UniversalProxy.HaLow.ServerTest do
     test "an idle pass makes no daemon-supervisor calls after the first sweep", ctx do
       server = start_server(ctx, daemon_supervisor: :halow_no_such_supervisor)
 
-      first = capture_log(fn -> :ok = Server.check_now(server) end)
+      # The first passes may run a station sweep job before the daemon step.
+      first =
+        capture_log(fn ->
+          for _ <- 1..5 do
+            :ok = Server.check_now(server)
+            Process.sleep(10)
+          end
+        end)
+
       assert first =~ "which exited"
 
       again = capture_log(fn -> :ok = Server.check_now(server) end)

@@ -231,6 +231,15 @@ defmodule UniversalProxy.SystemTest do
       assert Sys.network_type(interfaces: ["eth0", "wlan0"], vintage_get: get) == :ethernet
     end
 
+    test "a HaLow client netdev named wlanN counts as wifi" do
+      get = fn
+        ["interface", "wlan1", "connection"] -> :lan
+        _ -> :disconnected
+      end
+
+      assert Sys.network_type(interfaces: ["eth0", "wlan0", "wlan1"], vintage_get: get) == :wifi
+    end
+
     test "the HaLow bridge counts as ethernet" do
       get = fn
         ["interface", "br0", "connection"] -> :internet

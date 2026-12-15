@@ -620,4 +620,143 @@ defmodule UniversalProxy.HaLow.NetworkTest do
       assert :ok = Network.disable_bridge(opts)
     end)
   end
+
+  describe "station" do
+    alias UniversalProxy.HaLow.StationTechnology
+
+    test "configure_station/3: typed as a station, IPv4 only, not persisted" do
+      {agent, opts} = fake(%{})
+      assert :ok = Network.configure_station("wlan1", :dhcp, opts)
+      assert :ok = Network.configure_station("wlan1", :disabled, opts)
+
+      assert FakeNet.calls(agent) == [
+               {:configure, "wlan1", %{type: StationTechnology, ipv4: %{method: :dhcp}},
+                [persist: false]},
+               {:configure, "wlan1", %{type: StationTechnology, ipv4: %{method: :disabled}},
+                [persist: false]}
+             ]
+
+      assert persisted_keys(agent) == []
+    end
+
+    test "deconfigure_station/2: only a station-typed interface" do
+      {agent, opts} = fake(FakeNet.ethernet("eth0", @mac))
+      assert :ok = Network.deconfigure_station("eth0", opts)
+      assert :ok = Network.deconfigure_station("wlan1", opts)
+      assert FakeNet.calls(agent) == []
+
+      :ok = Network.configure_station("wlan1", :dhcp, opts)
+      FakeNet.clear(agent)
+      assert :ok = Network.deconfigure_station("wlan1", opts)
+      assert FakeNet.calls(agent) == [{:deconfigure, "wlan1", [persist: false]}]
+    end
+
+    test "deconfigure_station(:all) sweeps every station-typed interface" do
+      {agent, opts} = fake(FakeNet.ethernet("eth0", @mac))
+      :ok = Network.configure_station("wlan1", :dhcp, opts)
+      :ok = Network.configure_station("wlan2", :disabled, opts)
+      FakeNet.clear(agent)
+
+      assert :ok = Network.deconfigure_station(:all, opts)
+
+      assert Enum.sort(FakeNet.calls(agent)) == [
+               {:deconfigure, "wlan1", [persist: false]},
+               {:deconfigure, "wlan2", [persist: false]}
+             ]
+
+      FakeNet.clear(agent)
+      assert :ok = Network.deconfigure_station(:all, opts)
+      assert FakeNet.calls(agent) == []
+    end
+
+    test "a station is recognised by its stored config, even while typed Null" do
+      {agent, opts} =
+        fake(%{
+          ["interface", "wlan1", "type"] => VintageNet.Technology.Null,
+          ["interface", "wlan1", "config"] => %{type: StationTechnology, ipv4: %{method: :dhcp}}
+        })
+
+      assert :ok = Network.deconfigure_station("wlan1", opts)
+      assert FakeNet.calls(agent) == [{:deconfigure, "wlan1", [persist: false]}]
+
+      FakeNet.put(agent, ["interface", "wlan1", "config"], %{type: StationTechnology})
+      FakeNet.clear(agent)
+      assert :ok = Network.deconfigure_station(:all, opts)
+      assert FakeNet.calls(agent) == [{:deconfigure, "wlan1", [persist: false]}]
+    end
+
+    test "deconfigure_station({:all_except, ifname}) keeps that one" do
+      {agent, opts} = fake(%{})
+      :ok = Network.configure_station("wlan1", :dhcp, opts)
+      :ok = Network.configure_station("wlan2", :disabled, opts)
+      FakeNet.clear(agent)
+
+      assert :ok = Network.deconfigure_station({:all_except, "wlan1"}, opts)
+      assert FakeNet.calls(agent) == [{:deconfigure, "wlan2", [persist: false]}]
+    end
+
+    test "a deconfigure returns only once the station finished its down commands" do
+      agent = start_supervised!({FakeNet, model: true})
+      opts = FakeNet.opts(agent)
+      FakeNet.put(agent, ["interface", "wlan1", "present"], true)
+      :ok = Network.configure_station("wlan1", :dhcp, opts)
+      FakeNet.settle(agent)
+
+      assert :ok = Network.deconfigure_station("wlan1", opts)
+      assert FakeNet.get(agent, ["interface", "wlan1", "state"]) == :configured
+
+      # A wait that fails is the deconfigure's error.
+      :ok = Network.configure_station("wlan1", :dhcp, opts)
+      FakeNet.settle(agent)
+      opts = Keyword.put(opts, :wait_fn, fn "wlan1", _ -> {:error, :timeout} end)
+      assert {:error, :timeout} = Network.deconfigure_station("wlan1", opts)
+    end
+
+    test "a method change waits for the previous configure's teardown" do
+      agent = start_supervised!({FakeNet, model: true})
+      opts = FakeNet.opts(agent)
+      FakeNet.put(agent, ["interface", "wlan1", "present"], true)
+
+      assert :ok = Network.configure_station("wlan1", :dhcp, opts)
+      assert FakeNet.get(agent, ["interface", "wlan1", "state"]) == :reconfiguring
+      assert :ok = Network.configure_station("wlan1", :disabled, opts)
+      assert :ok = Network.deconfigure_station("wlan1", opts)
+
+      assert FakeNet.crashes(agent) == []
+    end
+
+    test "a deconfigure after the netdev vanished waits for the station to act on it" do
+      agent = start_supervised!({FakeNet, model: true})
+      opts = FakeNet.opts(agent)
+      FakeNet.put(agent, ["interface", "wlan1", "present"], true)
+      :ok = Network.configure_station("wlan1", :dhcp, opts)
+      FakeNet.settle(agent)
+      assert FakeNet.get(agent, ["interface", "wlan1", "state"]) == :configured
+
+      # Unplugged: the property is gone before the state machine reacts.
+      FakeNet.remove_netdev(agent, "wlan1")
+      test = self()
+      deconfigure = opts[:deconfigure_fn]
+
+      opts =
+        Keyword.put(opts, :deconfigure_fn, fn i, o ->
+          send(test, {:call_at, FakeNet.get(agent, ["interface", i, "state"])})
+          deconfigure.(i, o)
+        end)
+
+      assert :ok = Network.deconfigure_station("wlan1", opts)
+      assert_received {:call_at, :retrying}
+      assert FakeNet.crashes(agent) == []
+    end
+
+    test "ipv4_address/2 and subscribe_addresses/1" do
+      {agent, opts} =
+        fake(%{["interface", "wlan1", "addresses"] => [%{family: :inet, address: {10, 1, 2, 3}}]})
+
+      assert Network.ipv4_address("wlan1", opts) == "10.1.2.3"
+      assert Network.ipv4_address("wlan9", opts) == nil
+      assert :ok = Network.subscribe_addresses(opts)
+      assert FakeNet.calls(agent) == [{:subscribe, ["interface", :_, "addresses"]}]
+    end
+  end
 end

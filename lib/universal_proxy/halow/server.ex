@@ -89,12 +89,28 @@ defmodule UniversalProxy.HaLow.Server do
     * Anything else → no bridge (`HaLow.Network.disable_bridge/1`, a
       no-op when there is none; it runs once after start to undo a bridge
       a previous incarnation left behind).
+    * Client: once `wpa_supplicant_s1g` runs, the netdev is configured as
+      a `HaLow.StationTechnology` interface (`HaLow.Station`): DHCP
+      (`network: :dhcp`, `client.ip` from VintageNet's addresses) when
+      the policy is `:wireless`, IPv4 disabled otherwise
+      (`{:link_only, :ethernet_preferred}`, or `:policy_deciding` before
+      the policy has locked). It is deconfigured before the supplicant
+      stops — leaving client mode, the adapter or netdev going, a module
+      (re)load — and every station-typed interface is swept once after
+      start.
 
-  A failed network job other than a bridge enable is `{:error, reason}`
-  with no daemon, retried after `:retry_interval` or on a settings or
-  policy change. The `network`
-  payload is `:none | :bridged | :waiting_bridge | {:blocked, reason} |
-  {:error, reason}`.
+  A failed bridge removal is `{:error, reason}` with no daemon, retried
+  after `:retry_interval` or on a settings or policy change. A failed
+  station change is kept apart from that and blocks nothing else: a
+  failed sweep or deconfigure lets the AP/bridge convergence carry on,
+  and a failed `station_up` leaves `wpa_supplicant_s1g` running
+  (link only) with `network: {:error, reason}`. Either is retried after
+  `:retry_interval`, or on a settings or policy change.
+
+  The `network` payload is `:none | :bridged | :waiting_bridge | :dhcp |
+  {:link_only, :ethernet_preferred | :policy_deciding} |
+  {:blocked, :needs_ethernet | :unsupported_topology} | {:error, reason}`
+  (`reason` includes `:bridge_missing` and `:bridge_no_address`).
 
   `modprobe`/`rmmod`/`dmesg` and the VintageNet changes run in a
   `Task.Supervisor.async_nolink/2` task under `HaLow.TaskSupervisor`
@@ -176,6 +192,7 @@ defmodule UniversalProxy.HaLow.Server do
     Regdom,
     Runner,
     Settings,
+    Station,
     Supplicant
   }
 
@@ -211,6 +228,8 @@ defmodule UniversalProxy.HaLow.Server do
           | :bridged
           | :waiting_bridge
           | {:blocked, :needs_ethernet | :unsupported_topology}
+          | :dhcp
+          | {:link_only, :ethernet_preferred | :policy_deciding}
           | {:error, term()}
 
   @type payload :: %{
@@ -238,7 +257,7 @@ defmodule UniversalProxy.HaLow.Server do
             runner: nil,
             kmod_opts: [],
             dmesg: "dmesg",
-            regdom: %{opts: [], ok?: false, reloads: 0, flap: nil},
+            regdom: %{opts: [], ok?: false, reloads: 0, reload?: false, flap: nil},
             daemon_fun: nil,
             daemon_opts: [],
             daemon_supervisor: UniversalProxy.HaLow.DaemonSupervisor,
@@ -294,12 +313,18 @@ defmodule UniversalProxy.HaLow.Server do
             failsafe: :unchecked,
             network: :none,
             # Network-shape bookkeeping: the cached WifiPolicy mode, what is
-            # applied, a failed change and its retry timer, the bridge wait.
+            # applied (bridge; client station `{ifname, method}` and its
+            # address), a failed change and its retry timer, the bridge wait.
             net: %{
               policy: nil,
               applied: :unknown,
+              station: :unknown,
+              client_ip: nil,
               error: nil,
               retry_timer: nil,
+              # A failed station change and its retry timer.
+              station_error: nil,
+              station_timer: nil,
               bridge_timer: nil,
               # A bridge that failed or was rolled back (the reason): not
               # retried until a settings or policy change.
@@ -386,6 +411,7 @@ defmodule UniversalProxy.HaLow.Server do
         opts: Keyword.get(opts, :regdom_opts, []),
         ok?: false,
         reloads: 0,
+        reload?: false,
         # Drift-reload flapping: limits, recent drift reloads and the last.
         flap: %{
           max: Keyword.get(opts, :regdom_flap_max, @regdom_flap_max),
@@ -438,6 +464,7 @@ defmodule UniversalProxy.HaLow.Server do
     subscribe_settings(state)
     remove_configs(state)
     Network.subscribe_bridge(state.network_opts)
+    Network.subscribe_addresses(state.network_opts)
 
     if state.auto? do
       interval =
@@ -479,7 +506,8 @@ defmodule UniversalProxy.HaLow.Server do
       |> cancel_net_retry()
       |> cancel_bridge_timer()
       |> put_net(error: nil, bridge_failed: nil)
-      |> put_regdom(reloads: 0)
+      |> clear_station_error()
+      |> put_regdom(reloads: 0, reload?: false)
       |> Map.merge(%{crashloop?: false, fast_failures: 0, module_loads: 0})
 
     {:noreply, converge(next, payload(state))}
@@ -504,6 +532,18 @@ defmodule UniversalProxy.HaLow.Server do
     {:noreply, converge(state)}
   end
 
+  def handle_info({VintageNet, ["interface", ifname, "addresses"], _old, addrs, _meta}, state) do
+    case state.net.station do
+      {^ifname, :dhcp} ->
+        next = put_net(state, client_ip: Station.ipv4(addrs))
+        maybe_broadcast(next, payload(state))
+        {:noreply, next}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
   # A job in flight skips passes, so the bridge may have come up without
   # one noticing: the phase's condition is read again before failing.
   def handle_info({:bridge_timeout, token}, %{net: %{bridge_timer: {_t, token, phase}}} = state) do
@@ -524,6 +564,10 @@ defmodule UniversalProxy.HaLow.Server do
     safe(fn -> Task.Supervisor.terminate_child(state.task_supervisor, job.pid) end, :terminate)
     Process.demonitor(ref, [:flush])
     {:noreply, finish_job(state, {job_tag(job.kind), {:error, :timeout}})}
+  end
+
+  def handle_info({:station_retry, token}, %{net: %{station_timer: {_t, token}}} = state) do
+    {:noreply, converge(clear_station_error(state), payload(state))}
   end
 
   def handle_info({:net_retry, token}, %{net: %{retry_timer: {_t, token}}} = state) do
@@ -725,6 +769,7 @@ defmodule UniversalProxy.HaLow.Server do
 
     state
     |> cancel_net_retry()
+    |> clear_station_error()
     |> put_net(policy: mode, error: nil, bridge_failed: nil)
     |> schedule_policy_refresh()
   end
@@ -751,12 +796,18 @@ defmodule UniversalProxy.HaLow.Server do
           plan
       end
 
+    station_down = station_down(state, settings)
+
     cond do
       state.net.error != nil ->
         {:halt,
          state
          |> stop_daemon()
          |> Map.merge(%{network: {:error, state.net.error}, daemon: :stopped})}
+
+      # Before anything stops wpa_supplicant or unloads the module.
+      station_down != nil ->
+        {:halt, start_job(state, {:net, station_down})}
 
       target != :hold and target != state.net.applied ->
         state = stop_daemon(state)
@@ -768,6 +819,77 @@ defmodule UniversalProxy.HaLow.Server do
         {:cont, bridge_status(state, blocked)}
     end
   end
+
+  # The station must go when it is configured on anything but the netdev
+  # client mode keeps (unknown after a start: sweep every station a
+  # previous incarnation may have left, except the one being kept).
+  # Nothing while a failed station change waits for its retry.
+  defp station_down(%{net: %{station_error: error}}, _settings) when error != nil, do: nil
+
+  defp station_down(state, settings) do
+    keep = station_ifname(state, settings)
+
+    case state.net.station do
+      :unknown when keep == nil -> {:station_down, :all}
+      :unknown -> {:station_down, {:all_except, keep}}
+      {ifname, _method} when ifname != keep -> {:station_down, ifname}
+      _ -> nil
+    end
+  end
+
+  # The netdev a client-mode station stays configured on: none once the
+  # mode changes, the adapter or netdev goes, or the module is about to be
+  # (re)loaded.
+  defp station_ifname(%{scan: scan} = state, %{mode: :client} = settings) do
+    with %{ifname: ifname} <- scan.netdev,
+         true <- scan.adapter != nil and scan.module_loaded? and state.module_error == nil,
+         false <- state.regdom.reload?,
+         false <- country_mismatch?(scan.country, settings.country) do
+      ifname
+    else
+      _ -> nil
+    end
+  end
+
+  defp station_ifname(_state, _settings), do: nil
+
+  # Client addressing, once wpa_supplicant runs: DHCP when WifiPolicy is
+  # :wireless, IPv4 disabled otherwise (Ethernet-preferred).
+  defp converge_station(%{daemon_pid: nil} = state, _ifname), do: state
+
+  # Addressing failed: the supplicant keeps the link; retried later.
+  defp converge_station(%{net: %{station_error: error}} = state, _ifname) when error != nil,
+    do: %{state | network: {:error, error}}
+
+  defp converge_station(state, ifname) do
+    method = Station.method_for(state.net.policy)
+
+    if state.net.station == {ifname, method} do
+      ip = if method == :dhcp, do: Network.ipv4_address(ifname, state.network_opts)
+      %{put_net(state, client_ip: ip) | network: Station.network_status(method, state.net.policy)}
+    else
+      start_job(state, {:net, {:station_up, ifname, method}})
+    end
+  end
+
+  # The status of a station already applied on `ifname`, without
+  # touching it (nothing when none is).
+  defp station_status(%{daemon_pid: pid} = state, %{mode: :client}, ifname) when pid != nil do
+    method = Station.method_for(state.net.policy)
+
+    cond do
+      state.net.station_error != nil ->
+        %{state | network: {:error, state.net.station_error}}
+
+      state.net.station == {ifname, method} ->
+        %{state | network: Station.network_status(method, state.net.policy)}
+
+      true ->
+        state
+    end
+  end
+
+  defp station_status(state, _settings, _ifname), do: state
 
   # What is applied, for the `:deciding` hold: after a restart nothing is
   # known yet, so a bridge VintageNet still has counts as ours to keep.
@@ -845,6 +967,12 @@ defmodule UniversalProxy.HaLow.Server do
       not scan.module_loaded? ->
         state |> stop_daemon() |> start_job({:load, settings.country})
 
+      state.regdom.reload? ->
+        state
+        |> put_regdom(reload?: false)
+        |> stop_daemon()
+        |> start_job({:reload, settings.country})
+
       country_mismatch?(scan.country, settings.country) and state.module_loads > 0 ->
         # Loaded with this country since it last read right, and it still
         # reads differently: reloading again would loop.
@@ -892,11 +1020,15 @@ defmodule UniversalProxy.HaLow.Server do
       state.failsafe == :unchecked ->
         start_job(state, :dmesg)
 
+      # A running client keeps its station through the check: report it.
       not state.regdom.ok? and daemon_startable?(state, settings) ->
-        start_job(state, {:regdom, Map.get(netdev, :phy), settings.country})
+        state
+        |> start_job({:regdom, Map.get(netdev, :phy), settings.country})
+        |> station_status(settings, ifname)
 
       true ->
-        converge_daemon(state, settings, ifname)
+        state = converge_daemon(state, settings, ifname)
+        if settings.mode == :client, do: converge_station(state, ifname), else: state
     end
   end
 
@@ -1143,21 +1275,7 @@ defmodule UniversalProxy.HaLow.Server do
   # -- Jobs --
 
   defp start_job(state, kind) do
-    kmod_opts = kmod_opts(state)
-    runner = Runner.resolve(kmod_opts)
-    dmesg = state.dmesg
-    regdom_opts = Keyword.merge([runner: runner], state.regdom.opts)
-    net_opts = state.network_opts
-
-    fun =
-      case kind do
-        {:load, country} -> fn -> {:module, Kmod.load(country, kmod_opts)} end
-        {:reload, country} -> fn -> {:module, Kmod.reload(country, kmod_opts)} end
-        :dmesg -> fn -> {:dmesg, run_dmesg(runner, dmesg)} end
-        {:regdom, phy, country} -> fn -> {:regdom, Regdom.check(phy, country, regdom_opts)} end
-        {:net, :bridge} -> fn -> {:net, Network.enable_bridge(net_opts)} end
-        {:net, :none} -> fn -> {:net, Network.disable_bridge(net_opts)} end
-      end
+    fun = job_fun(kind, state)
 
     # A network change, or a re-check under a running daemon, leaves the
     # daemon status as it is.
@@ -1175,6 +1293,31 @@ defmodule UniversalProxy.HaLow.Server do
           else: set_module_error(state, :task_supervisor_unavailable)
     end
   end
+
+  defp job_fun(kind, state) do
+    kmod_opts = kmod_opts(state)
+    runner = Runner.resolve(kmod_opts)
+    dmesg = state.dmesg
+    regdom_opts = Keyword.merge([runner: runner], state.regdom.opts)
+    net_opts = state.network_opts
+
+    case kind do
+      {:load, country} -> fn -> {:module, Kmod.load(country, kmod_opts)} end
+      {:reload, country} -> fn -> {:module, Kmod.reload(country, kmod_opts)} end
+      :dmesg -> fn -> {:dmesg, run_dmesg(runner, dmesg)} end
+      {:regdom, phy, country} -> fn -> {:regdom, Regdom.check(phy, country, regdom_opts)} end
+      {:net, op} -> net_job_fun(op, net_opts)
+    end
+  end
+
+  defp net_job_fun(:bridge, net_opts), do: fn -> {:net, Network.enable_bridge(net_opts)} end
+  defp net_job_fun(:none, net_opts), do: fn -> {:net, Network.disable_bridge(net_opts)} end
+
+  defp net_job_fun({:station_up, ifname, method}, net_opts),
+    do: fn -> {:net, Network.configure_station(ifname, method, net_opts)} end
+
+  defp net_job_fun({:station_down, which}, net_opts),
+    do: fn -> {:net, Network.deconfigure_station(which, net_opts)} end
 
   defp kmod_opts(state) do
     base = [sys_root: Keyword.get(state.probe_opts, :sys_root, "/sys")]
@@ -1268,10 +1411,9 @@ defmodule UniversalProxy.HaLow.Server do
 
         state = record_drift(state, phy)
 
-        state
-        |> put_regdom(reloads: state.regdom.reloads + 1)
-        |> stop_daemon()
-        |> start_job({:reload, country})
+        # The reload itself waits for the next pass, which first takes any
+        # station off the netdev the reload is about to remove.
+        put_regdom(state, reloads: state.regdom.reloads + 1, reload?: true)
     end
   end
 
@@ -1280,19 +1422,28 @@ defmodule UniversalProxy.HaLow.Server do
     put_regdom(state, ok?: true)
   end
 
-  defp apply_result(state, {:net, target}, {:net, :ok}),
-    do: state |> put_net(error: nil) |> net_applied(target)
+  defp apply_result(state, {:net, op}, {:net, :ok}), do: net_done(state, op)
 
   # A failed enable is rolled back, not retried (`Network.enable_bridge/1`
   # already restored the uplink; the disable path makes sure of it).
   defp apply_result(state, {:net, :bridge}, {:net, {:error, reason}}) do
-    Logger.error("HaLow: network bridge failed: #{inspect(reason)}")
-    bridge_failed(put_net(state, applied: :unknown), reason)
+    Logger.error("HaLow: network :bridge failed: #{inspect(reason)}")
+    bridge_failed(net_unknown(state, :bridge), reason)
   end
 
-  defp apply_result(state, {:net, target}, {:net, {:error, reason}}) do
-    Logger.error("HaLow: network #{target} failed: #{inspect(reason)}")
-    set_net_error(put_net(state, applied: :unknown), reason)
+  defp apply_result(state, {:net, {:station_down, _} = op}, {:net, {:error, reason}}) do
+    Logger.error("HaLow: network #{inspect(op)} failed: #{inspect(reason)}")
+    set_station_error(net_unknown(state, op), reason)
+  end
+
+  defp apply_result(state, {:net, {:station_up, _, _} = op}, {:net, {:error, reason}}) do
+    Logger.error("HaLow: network #{inspect(op)} failed: #{inspect(reason)}")
+    set_station_error(net_unknown(state, op), reason)
+  end
+
+  defp apply_result(state, {:net, op}, {:net, {:error, reason}}) do
+    Logger.error("HaLow: network #{inspect(op)} failed: #{inspect(reason)}")
+    set_net_error(net_unknown(state, op), reason)
   end
 
   # Superseded by a settings change; what the module did still happened.
@@ -1308,19 +1459,51 @@ defmodule UniversalProxy.HaLow.Server do
 
   # A superseded network change still happened (or may have half-happened):
   # record it so the next pass starts from what is really applied.
-  defp apply_stale(state, {:net, target}, {:net, :ok}), do: net_applied(state, target)
-  defp apply_stale(state, {:net, _target}, {:net, _error}), do: put_net(state, applied: :unknown)
+  defp apply_stale(state, {:net, op}, {:net, :ok}), do: net_done(state, op)
+  defp apply_stale(state, {:net, op}, {:net, _error}), do: net_unknown(state, op)
   defp apply_stale(state, _kind, _result), do: state
 
-  # A freshly enabled bridge has yet to prove itself healthy.
-  defp net_applied(state, :bridge),
-    do:
-      state
-      |> put_net(applied: :bridge)
-      |> cancel_bridge_timer()
-      |> put_net(bridge_healthy?: false)
+  defp net_done(state, :bridge) do
+    state
+    |> put_net(applied: :bridge, error: nil, bridge_healthy?: false)
+    |> cancel_bridge_timer()
+  end
 
-  defp net_applied(state, target), do: put_net(state, applied: target)
+  defp net_done(state, :none), do: put_net(state, applied: :none, error: nil)
+
+  defp net_done(state, {:station_up, ifname, method}),
+    do: put_net(state, station: {ifname, method}, error: nil)
+
+  # The sweep that kept one station still owns it (method unknown), so a
+  # later pass deconfigures it if client mode is gone by then.
+  defp net_done(state, {:station_down, {:all_except, keep}}),
+    do: put_net(state, station: {keep, :unknown}, client_ip: nil, error: nil)
+
+  defp net_done(state, {:station_down, _which}),
+    do: put_net(state, station: nil, client_ip: nil, error: nil)
+
+  defp net_unknown(state, target) when target in [:bridge, :none],
+    do: put_net(state, applied: :unknown)
+
+  defp net_unknown(state, _station_op), do: put_net(state, station: :unknown, client_ip: nil)
+
+  defp set_station_error(state, reason) do
+    state = clear_station_error(state)
+    token = make_ref()
+
+    timer =
+      if is_integer(state.retry_interval) and state.retry_interval > 0,
+        do: Process.send_after(self(), {:station_retry, token}, state.retry_interval)
+
+    put_net(state, station_error: reason, station_timer: timer && {timer, token})
+  end
+
+  defp clear_station_error(%{net: %{station_timer: {timer, _}}} = state) do
+    Process.cancel_timer(timer)
+    put_net(state, station_error: nil, station_timer: nil)
+  end
+
+  defp clear_station_error(state), do: put_net(state, station_error: nil, station_timer: nil)
 
   defp set_net_error(state, reason) do
     state = cancel_net_retry(state)
@@ -1529,7 +1712,7 @@ defmodule UniversalProxy.HaLow.Server do
       regdom_flapping?: state.regdom.flap.flapping?,
       network: state.network,
       ap: ap_payload(view),
-      client: client_payload(view),
+      client: client_payload(view, state.net.client_ip),
       last_log: state.log.last
     }
   end
@@ -1548,11 +1731,11 @@ defmodule UniversalProxy.HaLow.Server do
 
   defp ap_payload(_view), do: nil
 
-  defp client_payload(%{mode: :client, client: client}) do
-    %{ssid: client.ssid, state: nil, bssid: nil, rssi: nil, ip: nil}
+  defp client_payload(%{mode: :client, client: client}, ip) do
+    %{ssid: client.ssid, state: nil, bssid: nil, rssi: nil, ip: ip}
   end
 
-  defp client_payload(_view), do: nil
+  defp client_payload(_view, _ip), do: nil
 
   defp maybe_broadcast(state, before) do
     after_payload = payload(state)
