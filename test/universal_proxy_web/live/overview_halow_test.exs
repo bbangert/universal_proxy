@@ -525,6 +525,40 @@ defmodule UniversalProxyWeb.OverviewHaLowTest do
       refute log =~ "HaLow mode changed"
     end
 
+    test "the audit line names the live mode another tab left, not the drawer's",
+         %{conn: conn} do
+      {:ok, view, _html} = live(conn, "/")
+      open_drawer(view)
+      view |> element("button[phx-value-mode='client']") |> render_click()
+      change(view, %{"_target" => ["client_ssid"], "client_ssid" => "Upstream 2"})
+
+      :ok = HaLowStub.put_settings(%{mode: :ap, ap: %{ssid: "Barn", passphrase: "longenough"}})
+      assert_receive {:halow_call, :put_settings, _}
+
+      submit(view)
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn -> confirm(view, %{}) end)
+
+      assert_receive {:halow_call, :put_settings, [%{mode: :client}]}
+      assert log =~ "HaLow mode changed from :ap to :client"
+    end
+
+    test "no audit line when another tab already set the requested mode", %{conn: conn} do
+      {:ok, view, _html} = live(conn, "/")
+      open_drawer(view)
+      view |> element("button[phx-value-mode='client']") |> render_click()
+      change(view, %{"_target" => ["client_ssid"], "client_ssid" => "Upstream 2"})
+
+      :ok = HaLowStub.put_settings(%{mode: :client})
+      assert_receive {:halow_call, :put_settings, _}
+
+      log = ExUnit.CaptureLog.capture_log(fn -> submit(view) end)
+
+      assert_receive {:halow_call, :put_settings, [%{mode: :client}]}
+      refute log =~ "HaLow mode changed"
+    end
+
     test "switching modes away and back drops typed passphrases", %{conn: conn} do
       {:ok, view, _html} = live(conn, "/")
       open_drawer(view)

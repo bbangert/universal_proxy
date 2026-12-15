@@ -402,7 +402,7 @@ defmodule UniversalProxyWeb.OverviewLive do
              |> assign(:halow_confirm_mode, live_mode)}
 
           true ->
-            {:noreply, save_halow(socket, form.changes)}
+            {:noreply, save_halow(socket, form.changes, live_mode)}
         end
 
       nil ->
@@ -1353,10 +1353,10 @@ defmodule UniversalProxyWeb.OverviewLive do
 
   defp halow_form_view(_assigns), do: nil
 
-  defp save_halow(socket, changes) do
+  defp save_halow(socket, changes, live_mode) do
     case halow().put_settings(changes) do
       :ok ->
-        log_halow_mode_change(socket, changes)
+        log_halow_mode_change(socket, changes, live_mode)
 
         socket
         |> reload_halow_draft(halow().settings())
@@ -1381,9 +1381,9 @@ defmodule UniversalProxyWeb.OverviewLive do
   # A HaLow mode change can take the device off its uplink (AP bridges
   # eth0 into br0), so it leaves an audit line naming who asked. Only the
   # mode is logged — never the changes map, which can carry a passphrase.
-  defp log_halow_mode_change(socket, %{mode: mode}) do
-    previous = get_in(socket.assigns, [:halow_settings, :mode])
-
+  # `previous` is the live mode just before the save, not the one the
+  # drawer read: another tab may have changed it since.
+  defp log_halow_mode_change(socket, %{mode: mode}, previous) do
     if mode != previous do
       Logger.warning(
         "HaLow mode changed from #{inspect(previous)} to #{inspect(mode)} " <>
@@ -1394,7 +1394,7 @@ defmodule UniversalProxyWeb.OverviewLive do
     :ok
   end
 
-  defp log_halow_mode_change(_socket, _changes), do: :ok
+  defp log_halow_mode_change(_socket, _changes, _previous), do: :ok
 
   # The websocket peer's address for audit lines; "unknown" on the dead
   # render or when the transport gives no peer data.
