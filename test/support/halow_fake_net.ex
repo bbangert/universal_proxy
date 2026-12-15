@@ -36,7 +36,7 @@ defmodule UniversalProxy.HaLow.FakeNet do
 
   use Agent
 
-  @presence_bound [VintageNetEthernet]
+  @presence_bound [VintageNetEthernet, UniversalProxy.HaLow.StationTechnology]
   @bridge_tech UniversalProxy.HaLow.BridgeTechnology
   @null VintageNet.Technology.Null
 

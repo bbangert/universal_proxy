@@ -1238,7 +1238,7 @@ defmodule UniversalProxy.HaLow.ServerTest do
         await_state(&(&1.network == :none))
       end)
 
-      assert FakeNet.get(ctx.net, ["interface", "eth0", "config"]).ipv4 == %{method: :dhcp}
+      await_uplink_restored(ctx.net)
     end
 
     test "a superseded bridge enable is still recorded, then undone", ctx do

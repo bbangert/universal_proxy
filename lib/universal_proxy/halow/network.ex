@@ -93,6 +93,11 @@ defmodule UniversalProxy.HaLow.Network do
   false`: the netdev's name and existence depend on a USB adapter and a
   module this server loads.
 
+  A station interface requires its netdev, so it is presence-bound like
+  the uplink (see "Settling"): when the adapter goes, its state machine
+  re-runs its config by itself, and a deconfigure waits until it has
+  (`:retrying`) instead of racing it.
+
   ## Seams
 
   Every function takes `opts` with injectable VintageNet functions:
@@ -122,7 +127,7 @@ defmodule UniversalProxy.HaLow.Network do
 
   # Technologies whose interface requires its own netdev (VintageNet
   # `required_ifnames: [ifname]`), so it reconfigures when that goes.
-  @presence_bound [VintageNetEthernet, VintageNetWiFi]
+  @presence_bound [VintageNetEthernet, VintageNetWiFi, UniversalProxy.HaLow.StationTechnology]
 
   @doc "The bridge interface name."
   @spec bridge_ifname() :: String.t()

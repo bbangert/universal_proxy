@@ -669,6 +669,43 @@ defmodule UniversalProxy.HaLow.NetworkTest do
       assert FakeNet.calls(agent) == []
     end
 
+    test "a method change waits for the previous configure's teardown" do
+      agent = start_supervised!({FakeNet, model: true})
+      opts = FakeNet.opts(agent)
+      FakeNet.put(agent, ["interface", "wlan1", "present"], true)
+
+      assert :ok = Network.configure_station("wlan1", :dhcp, opts)
+      assert FakeNet.get(agent, ["interface", "wlan1", "state"]) == :reconfiguring
+      assert :ok = Network.configure_station("wlan1", :disabled, opts)
+      assert :ok = Network.deconfigure_station("wlan1", opts)
+
+      assert FakeNet.crashes(agent) == []
+    end
+
+    test "a deconfigure after the netdev vanished waits for the station to act on it" do
+      agent = start_supervised!({FakeNet, model: true})
+      opts = FakeNet.opts(agent)
+      FakeNet.put(agent, ["interface", "wlan1", "present"], true)
+      :ok = Network.configure_station("wlan1", :dhcp, opts)
+      FakeNet.settle(agent)
+      assert FakeNet.get(agent, ["interface", "wlan1", "state"]) == :configured
+
+      # Unplugged: the property is gone before the state machine reacts.
+      FakeNet.remove_netdev(agent, "wlan1")
+      test = self()
+      deconfigure = opts[:deconfigure_fn]
+
+      opts =
+        Keyword.put(opts, :deconfigure_fn, fn i, o ->
+          send(test, {:call_at, FakeNet.get(agent, ["interface", i, "state"])})
+          deconfigure.(i, o)
+        end)
+
+      assert :ok = Network.deconfigure_station("wlan1", opts)
+      assert_received {:call_at, :retrying}
+      assert FakeNet.crashes(agent) == []
+    end
+
     test "ipv4_address/2 and subscribe_addresses/1" do
       {agent, opts} =
         fake(%{["interface", "wlan1", "addresses"] => [%{family: :inet, address: {10, 1, 2, 3}}]})
