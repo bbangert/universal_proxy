@@ -196,8 +196,8 @@ defmodule UniversalProxy.HaLow.Server do
             gen: 0,
             job: nil,
             hotplug_pending: false,
-            # The adapter's USB node was reported removed since the last scan.
-            adapter_removed?: false,
+            # `removed?`: the adapter's USB node was reported gone since this
+            # scan; a fresh scan never carries it.
             scan: %{adapter: nil, netdev: nil, module_loaded?: false, country: nil},
             view: nil,
             module_error: nil,
@@ -387,7 +387,7 @@ defmodule UniversalProxy.HaLow.Server do
         {:noreply, state}
 
       value == nil and List.last(path) == state.scan.adapter ->
-        {:noreply, schedule_hotplug(%{state | adapter_removed?: true})}
+        {:noreply, schedule_hotplug(%{state | scan: Map.put(state.scan, :removed?, true)})}
 
       true ->
         {:noreply, schedule_hotplug(state)}
@@ -483,7 +483,8 @@ defmodule UniversalProxy.HaLow.Server do
   # settings change.
   defp absorb_scan(state, scan) do
     state =
-      if scan.adapter != nil and (scan.adapter != state.scan.adapter or state.adapter_removed?) do
+      if scan.adapter != nil and
+           (scan.adapter != state.scan.adapter or Map.get(state.scan, :removed?, false)) do
         state
         |> cancel_backoff()
         |> cancel_retry()
@@ -507,7 +508,7 @@ defmodule UniversalProxy.HaLow.Server do
 
     state = if scan.netdev != state.scan.netdev, do: %{state | regdom_ok?: false}, else: state
 
-    %{state | scan: scan, adapter_removed?: false}
+    %{state | scan: scan}
   end
 
   defp idle(state) do
