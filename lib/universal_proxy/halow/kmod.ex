@@ -45,11 +45,13 @@ defmodule UniversalProxy.HaLow.Kmod do
 
   @doc """
   `unload/1` (skipped when `Probe.module_loaded?/1` says it is not loaded)
-  then `load/2`.
+  then `load/2`. The country and `:params` are validated before anything
+  is unloaded, so a rejected request leaves a loaded module in place.
   """
   @spec reload(String.t(), keyword()) :: :ok | error()
   def reload(country, opts \\ []) do
     with :ok <- check_country(country),
+         {:ok, _extra} <- extra_params(Keyword.get(opts, :params, [])),
          :ok <- maybe_unload(opts) do
       load(country, opts)
     end

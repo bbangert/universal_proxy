@@ -74,6 +74,16 @@ defmodule UniversalProxy.HaLow.KmodTest do
   end
 
   @tag :tmp_dir
+  test "reload/2 rejects invalid params before unloading", %{tmp_dir: sys} do
+    File.mkdir_p!(Path.join(sys, "module/morse"))
+    opts = setup_fake() ++ [sys_root: sys]
+
+    assert {:error, {:invalid_param, :bcf}} = Kmod.reload("US", [params: [bcf: "../x"]] ++ opts)
+    assert {:error, {:invalid_param, :evil}} = Kmod.reload("US", [params: [evil: "1"]] ++ opts)
+    refute_received {:cmd, _, _, _}
+  end
+
+  @tag :tmp_dir
   test "reload/2 stops when unload fails", %{tmp_dir: sys} do
     File.mkdir_p!(Path.join(sys, "module/morse"))
     assert {:error, {1, "busy"}} = Kmod.reload("US", setup_fake({"busy", 1}) ++ [sys_root: sys])
