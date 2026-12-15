@@ -36,6 +36,18 @@ defmodule UniversalProxy.Application do
         # has a persisted config, and restores from disk when Ethernet
         # drops. No-op on host (VintageNet absent).
         UniversalProxy.WifiPolicy,
+        # Wi-Fi HaLow settings (DETS, 0600: holds the AP/client passphrases).
+        # Top level, outside HaLow.Supervisor, so a crash in that subtree
+        # never closes the DETS file (the Storage.Settings rationale). Started
+        # on every target, host included, so the settings API works wherever
+        # the UI runs; it does nothing on its own.
+        UniversalProxy.HaLow.Settings,
+        # Wi-Fi HaLow subsystem (:one_for_all DaemonSupervisor + Server):
+        # loads the `morse` module and runs hostapd_s1g / wpa_supplicant_s1g
+        # for a Morse Micro USB adapter. Returns `:ignore` unless
+        # `UniversalProxy.HaLow` has `enabled: true` (rpi3/rpi4 firmware), so
+        # host/test never run modprobe.
+        UniversalProxy.HaLow.Supervisor,
         # Start the UART subsystem (DynamicSupervisor + registry server)
         UniversalProxy.UART.Supervisor,
         # Audio (Sendspin) subsystem — enumerates ALSA outputs, persists
