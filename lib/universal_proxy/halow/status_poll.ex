@@ -14,22 +14,49 @@ defmodule UniversalProxy.HaLow.StatusPoll do
   `UniversalProxy.HaLow.Supplicant.ctrl_dir/1`); without `-p` the CLIs
   cannot find the socket.
 
-  Options: `:runner`, `:daemon_opts` (`:run_dir`, `:bin_dirs`, ...) and
-  `:cli_timeout_ms` (default #{3_000}).
+  With `:dmesg` (the binary) the kernel log is read too, as
+  `kernel_log: {:ok, text} | :error` — for `UniversalProxy.HaLow.Stall`.
+  It reads the ring buffer only and never talks to the chip.
+
+  Options: `:runner`, `:daemon_opts` (`:run_dir`, `:bin_dirs`, ...),
+  `:cli_timeout_ms` (default #{3_000}), `:dmesg`.
   """
 
   alias UniversalProxy.HaLow.{CtrlStatus, Daemon, Hostapd, Runner, Supplicant}
 
   @cli_timeout_ms 3_000
+  @dmesg_timeout_ms 5_000
 
-  @typedoc "`nil` fields: the read failed (no socket, timeout, garbage)."
-  @type result ::
-          %{mode: :ap, stations: [CtrlStatus.station()] | nil}
-          | %{mode: :client, link: CtrlStatus.link() | nil}
+  @typedoc """
+  `nil` fields: the read failed (no socket, timeout, garbage).
+  `:kernel_log` only with the `:dmesg` option.
+  """
+  @type result :: %{
+          required(:mode) => :ap | :client,
+          optional(:stations) => [CtrlStatus.station()] | nil,
+          optional(:link) => CtrlStatus.link() | nil,
+          optional(:kernel_log) => {:ok, String.t()} | :error
+        }
 
   @doc "Read the status of the `mode` daemon on `ifname`."
   @spec read(:ap | :client, String.t(), keyword()) :: result()
-  def read(:ap, ifname, opts) do
+  def read(mode, ifname, opts) do
+    result = read_daemon(mode, ifname, opts)
+
+    case Keyword.get(opts, :dmesg) do
+      nil -> result
+      dmesg -> Map.put(result, :kernel_log, kernel_log(dmesg, opts))
+    end
+  end
+
+  defp kernel_log(dmesg, opts) do
+    case Runner.resolve(opts).cmd(dmesg, [], timeout: @dmesg_timeout_ms) do
+      {out, 0} -> {:ok, out}
+      {_out, _status} -> :error
+    end
+  end
+
+  defp read_daemon(:ap, ifname, opts) do
     stations =
       case cli(:ap, ifname, "all_sta", opts) do
         {:ok, out} ->
@@ -45,7 +72,7 @@ defmodule UniversalProxy.HaLow.StatusPoll do
     %{mode: :ap, stations: stations}
   end
 
-  def read(:client, ifname, opts) do
+  defp read_daemon(:client, ifname, opts) do
     link =
       with {:ok, out} <- cli(:client, ifname, "status", opts),
            {:ok, link} <- CtrlStatus.parse_wpa_status(out) do

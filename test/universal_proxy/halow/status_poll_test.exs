@@ -76,6 +76,20 @@ defmodule UniversalProxy.HaLow.StatusPollTest do
     assert [{"wpa_cli_s1g", [_, _, _, _, "status"], _}] = Runner.calls()
   end
 
+  test "with :dmesg the kernel log is read too; without, never" do
+    assert %{kernel_log: {:ok, "[ 1.0] x\n"}} =
+             read(:ap, %{"all_sta" => {"", 0}, nil => {"[ 1.0] x\n", 0}}, dmesg: "dmesg")
+
+    assert {"dmesg", [], 5000} in Runner.calls()
+    stop_supervised!(Runner)
+
+    assert %{kernel_log: :error} = read(:client, %{nil => {"", :timeout}}, dmesg: "dmesg")
+    stop_supervised!(Runner)
+
+    refute Map.has_key?(read(:ap, %{}), :kernel_log)
+    refute Enum.any?(Runner.calls(), &match?({"dmesg", _, _}, &1))
+  end
+
   test "client: a failed status is nil; a failed signal_poll keeps the link" do
     assert %{link: nil} = read(:client, %{"status" => {"", :timeout}})
     stop_supervised!(Runner)
