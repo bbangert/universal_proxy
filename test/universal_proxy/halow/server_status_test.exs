@@ -183,4 +183,22 @@ defmodule UniversalProxy.HaLow.ServerStatusTest do
     assert_receive {:cmd, "hostapd_cli_s1g", _}, 2_000
     await_state(&(&1.ap != nil and &1.ap.stations == [@station]))
   end
+
+  test "a read still hung at the next tick forgets the last read", ctx do
+    add_adapter(ctx.sys)
+    ap_mode(ctx)
+    Fake.reply_to("hostapd_cli_s1g", "all_sta", {@all_sta, 0})
+
+    start_server(ctx,
+      start_timer: true,
+      poll_interval: 60_000,
+      fallback_poll_interval: 60_000,
+      status_first_ms: 10,
+      status_interval_ms: 100
+    )
+
+    await_state(&(&1.ap != nil and &1.ap.stations == [@station]))
+    Fake.reply_to("hostapd_cli_s1g", "all_sta", fn -> Process.sleep(:infinity) end)
+    await_state(&(&1.ap != nil and &1.ap.stations == nil))
+  end
 end

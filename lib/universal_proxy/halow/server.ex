@@ -714,6 +714,9 @@ defmodule UniversalProxy.HaLow.Server do
   end
 
   def handle_info({:status_poll, token}, %{status: %{timer: {_t, token}}} = state) do
+    # A read still running a whole interval later has failed: what an
+    # earlier one reported is no longer known.
+    state = if state.status.task, do: status_failed(state), else: state
     {:noreply, state |> start_status_read() |> arm_status(state.status.interval_ms)}
   end
 
