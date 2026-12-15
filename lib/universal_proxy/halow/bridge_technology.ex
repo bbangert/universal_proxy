@@ -67,7 +67,9 @@ if Code.ensure_loaded?(VintageNet.Technology) do
     @moduledoc false
     # Re-adds a bridge port whose netdev came back (the
     # vintage_net_bridge Server approach). The initial add is in the up
-    # commands.
+    # commands, which VintageNet runs before starting this watcher, so a
+    # port that reappears in between is caught by a reconcile once
+    # subscribed; ports already in the bridge are left alone.
 
     use GenServer
 
@@ -80,24 +82,38 @@ if Code.ensure_loaded?(VintageNet.Technology) do
     @impl true
     def init(%{bridge: bridge, ports: ports}) do
       Enum.each(ports, &VintageNet.subscribe(["interface", &1, "present"]))
-      {:ok, %{bridge: bridge}}
+      {:ok, %{bridge: bridge, ports: ports}, {:continue, :reconcile}}
     end
 
     @impl true
-    def handle_info({VintageNet, ["interface", port, "present"], _old, true, _meta}, state) do
-      {_kind, cmd, args} = BridgeCommands.addif(state.bridge, port)
-
-      case Runner.Default.cmd(cmd, args, timeout: 5_000) do
-        {_, 0} ->
-          Logger.info("HaLow: re-added #{port} to #{state.bridge}")
-
-        {out, status} ->
-          Logger.warning("HaLow: brctl addif #{port} failed (#{inspect(status)}): #{out}")
-      end
+    def handle_continue(:reconcile, state) do
+      Enum.each(state.ports, fn port ->
+        if VintageNet.get(["interface", port, "present"]) == true, do: add_port(state, port)
+      end)
 
       {:noreply, state}
     end
 
+    @impl true
+    def handle_info({VintageNet, ["interface", port, "present"], _old, true, _meta}, state) do
+      add_port(state, port)
+      {:noreply, state}
+    end
+
     def handle_info(_msg, state), do: {:noreply, state}
+
+    defp add_port(state, port) do
+      if not BridgeCommands.member?(state.bridge, port) do
+        {_kind, cmd, args} = BridgeCommands.addif(state.bridge, port)
+
+        case Runner.Default.cmd(cmd, args, timeout: 5_000) do
+          {_, 0} ->
+            Logger.info("HaLow: re-added #{port} to #{state.bridge}")
+
+          {out, status} ->
+            Logger.warning("HaLow: brctl addif #{port} failed (#{inspect(status)}): #{out}")
+        end
+      end
+    end
   end
 end

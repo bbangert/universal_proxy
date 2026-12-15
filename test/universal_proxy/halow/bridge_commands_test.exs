@@ -81,4 +81,18 @@ defmodule UniversalProxy.HaLow.BridgeCommandsTest do
       assert_raise ArgumentError, fn -> BridgeCommands.normalize!(bad) end
     end
   end
+
+  @tag :tmp_dir
+  test "member?/3 follows the port's master link", %{tmp_dir: dir} do
+    File.mkdir_p!(Path.join(dir, "br0"))
+    File.mkdir_p!(Path.join(dir, "eth0"))
+    File.mkdir_p!(Path.join(dir, "eth1"))
+    File.ln_s!("../br0", Path.join([dir, "eth0", "master"]))
+    File.ln_s!("../other", Path.join([dir, "eth1", "master"]))
+
+    assert BridgeCommands.member?("br0", "eth0", dir)
+    refute BridgeCommands.member?("br0", "eth1", dir)
+    refute BridgeCommands.member?("br0", "br0", dir)
+    refute BridgeCommands.member?("br0", "missing", dir)
+  end
 end

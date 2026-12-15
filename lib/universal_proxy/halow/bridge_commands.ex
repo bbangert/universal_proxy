@@ -77,6 +77,18 @@ defmodule UniversalProxy.HaLow.BridgeCommands do
   end
 
   @doc """
+  Whether `port` is already a port of `bridge`: its `master` link under
+  `sys_net` (`/sys/class/net`) points at the bridge.
+  """
+  @spec member?(String.t(), String.t(), String.t()) :: boolean()
+  def member?(bridge, port, sys_net \\ "/sys/class/net") do
+    case File.read_link(Path.join([sys_net, port, "master"])) do
+      {:ok, target} -> Path.basename(target) == bridge
+      {:error, _} -> false
+    end
+  end
+
+  @doc """
   Validates the `:halow_bridge` section of a bridge config:
   `%{interfaces: [uplink], mac_address: mac}` with exactly one uplink.
   Returns it with the MAC lower-cased; raises `ArgumentError` otherwise
