@@ -132,6 +132,43 @@ defmodule UniversalProxy.HaLow.SettingsTest do
       assert redacted.ap.passphrase_set?
       refute inspect(redacted) =~ @pass
     end
+
+    test "an update that changes nothing is :ok, not written, not broadcast", %{
+      tmp_dir: tmp_dir
+    } do
+      test = self()
+
+      server =
+        start_supervised!(
+          {Settings,
+           name: nil,
+           table: :"halow_noop_#{System.unique_integer([:positive])}",
+           dets_path: Path.join(tmp_dir, "noop.dets"),
+           persist_fun: fn table, record ->
+             send(test, :persisted)
+             with :ok <- :dets.insert(table, record), do: :dets.sync(table)
+           end},
+          id: :noop
+        )
+
+      :ok = Settings.put(server, %{client: %{ssid: "c", passphrase: @pass}})
+      assert_receive :persisted
+      assert_receive {:halow_settings_changed, _}
+
+      assert :ok = Settings.put(server, %{client: %{ssid: "c"}, mode: :off})
+      assert :ok = Settings.put(server, %{})
+      refute_received :persisted
+      refute_received {:halow_settings_changed, _}
+    end
+
+    test "an SSID must be valid UTF-8", %{server: server} do
+      for section <- [:ap, :client] do
+        assert {:error, {{^section, :ssid}, :invalid_utf8}} =
+                 Settings.put(server, %{section => %{ssid: <<0xFF, 0xFE, ?a>>}})
+      end
+
+      assert :ok = Settings.put(server, %{client: %{ssid: "café"}})
+    end
   end
 
   test "get/1 redacts passphrases", %{server: server} do

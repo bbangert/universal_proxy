@@ -51,7 +51,11 @@ defmodule UniversalProxy.HaLow.Settings do
   or `{:ap | :client, key}`) or `{:error, :not_persisted}` when the DETS
   write failed (the stored record is then unchanged). On success the
   redacted settings are broadcast as `{:halow_settings_changed, redacted}`
-  on `"halow:settings"`.
+  on `"halow:settings"` — unless the update changed nothing, which is `:ok`
+  without a write or a broadcast.
+
+  SSIDs must also be valid UTF-8 (`{:error, {{section, :ssid},
+  :invalid_utf8}}`): they are displayed and JSON-encoded.
 
   ## File
 
@@ -227,17 +231,24 @@ defmodule UniversalProxy.HaLow.Settings do
 
     with {:ok, merged} <- merge(current, params),
          :ok <- validate(merged, params) do
-      case state.persist_fun.(state.table, {@key, merged}) do
-        :ok ->
-          broadcast(state, redact(merged))
-          {:reply, :ok, state}
-
-        {:error, reason} ->
-          Logger.error("HaLow settings save failed: #{inspect(reason)}")
-          {:reply, {:error, :not_persisted}, state}
-      end
+      persist_changed(state, current, merged)
     else
       {:error, _} = error -> {:reply, error, state}
+    end
+  end
+
+  # An update that changes nothing is neither written nor announced.
+  defp persist_changed(state, current, current), do: {:reply, :ok, state}
+
+  defp persist_changed(state, _current, merged) do
+    case state.persist_fun.(state.table, {@key, merged}) do
+      :ok ->
+        broadcast(state, redact(merged))
+        {:reply, :ok, state}
+
+      {:error, reason} ->
+        Logger.error("HaLow settings save failed: #{inspect(reason)}")
+        {:reply, {:error, :not_persisted}, state}
     end
   end
 
@@ -319,6 +330,15 @@ defmodule UniversalProxy.HaLow.Settings do
       {:ok, nil} -> :ok
       {:ok, value} -> checker.(value) |> tag(section)
     end
+  end
+
+  # Config takes any 1-32 bytes (it renders SSIDs as hex), but the SSID is
+  # also shown and JSON-encoded, so the store takes text only.
+  defp probe_ssid(value) when is_binary(value) do
+    if String.valid?(value),
+      do:
+        Config.validate_client(%{ssid: value, passphrase: @probe_pass, country: @default_country}),
+      else: {:error, {:ssid, :invalid_utf8}}
   end
 
   defp probe_ssid(value) do
