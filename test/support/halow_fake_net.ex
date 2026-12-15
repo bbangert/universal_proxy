@@ -170,13 +170,14 @@ defmodule UniversalProxy.HaLow.FakeNet do
     call =
       if kind == :configure, do: {:configure, ifname, config, opts}, else: {kind, ifname, opts}
 
-    record(agent, call)
-
     if Agent.get(agent, & &1.model?) do
+      record(agent, call)
       model_configure(agent, ifname, config)
     else
+      # Stored before it is recorded, so a test that saw the call reads
+      # its properties.
       Agent.update(agent, &store(&1, ifname, config))
-      :ok
+      record(agent, call)
     end
   end
 
