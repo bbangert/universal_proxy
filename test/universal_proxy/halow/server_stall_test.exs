@@ -26,9 +26,11 @@ defmodule UniversalProxy.HaLow.ServerStallTest do
   setup ctx do
     world = setup_world(ctx)
     File.mkdir_p!(Path.dirname(Path.join(world.sys, @disable)))
-    File.write!(Path.join(world.sys, @disable), "0\n")
+    File.write!(Path.join(world.sys, @disable), "0")
     Fake.put(:ts, 100)
-    world
+    # The port reset runs outside the server's subtree, as in production.
+    recovery_sup = start_supervised!({Task.Supervisor, []}, id: :recovery_sup)
+    Map.put(world, :recovery_sup, recovery_sup)
   end
 
   # Append kernel-log lines, each a second after the last.
@@ -42,29 +44,65 @@ defmodule UniversalProxy.HaLow.ServerStallTest do
     :ok
   end
 
-  # The port powering off takes the adapter off the bus.
+  defp disable(ctx), do: File.read!(Path.join(ctx.sys, @disable))
+  defp marker(ctx), do: Path.join(run_dir(ctx), "usb_port_reset")
+
+  # The hub port, played through UsbPort's sleeps: switched off ("1") the
+  # adapter leaves the bus (`:hold` keeps the reset there until released);
+  # switched on ("0") it re-enumerates, unless `:enable` is `:dead`, or
+  # `:ignore_first` (the kernel takes the first switch-on without the
+  # device coming back, as seen on a Pi 4).
   defp usb_opts(ctx) do
     test = self()
+    [poll_ms: 100, reappear_ms: 500, retry_ms: 500, sleep_fun: &port_tick(ctx, test, &1)]
+  end
 
-    [
-      sleep_fun: fn ms ->
+  defp port_tick(ctx, test, ms) do
+    case disable(ctx) do
+      "1" ->
         remove_adapter(ctx.sys)
-        send(test, {:port_off, File.read!(Path.join(ctx.sys, @disable)), ms})
-      end
-    ]
+        send(test, {:port_off, ms, self()})
+
+        if Fake.get(:hold) do
+          send(test, {:held, self()})
+
+          receive do
+            :release -> :ok
+          end
+        end
+
+      "0" ->
+        port_on(ctx)
+
+      _ignored ->
+        :ok
+    end
+  end
+
+  defp port_on(ctx) do
+    case Fake.get(:enable) do
+      :dead ->
+        :ok
+
+      :ignore_first ->
+        File.write!(Path.join(ctx.sys, @disable), "ignored")
+        Fake.put(:enable, nil)
+
+      _ ->
+        add_adapter(ctx.sys)
+    end
   end
 
   defp start_running(ctx, mode, opts \\ []) do
-    {server, pid} = running(ctx, mode, Keyword.put_new(opts, :usb_port_opts, usb_opts(ctx)))
+    opts =
+      opts
+      |> Keyword.put_new(:usb_port_opts, usb_opts(ctx))
+      |> Keyword.put_new(:recovery_supervisor, ctx.recovery_sup)
+
+    {server, pid} = running(ctx, mode, opts)
     # The first read after a start is the baseline.
     :ok = Server.poll_status(server)
     {server, pid}
-  end
-
-  # The adapter re-enumerates; the hotplug pass picks it up.
-  defp replug(ctx, server) do
-    add_adapter(ctx.sys)
-    :ok = Server.check_now(server)
   end
 
   # A wedge: URB timeouts, then every command failing, across two reads.
@@ -85,6 +123,23 @@ defmodule UniversalProxy.HaLow.ServerStallTest do
     on_exit(fn -> Logger.delete_module_level(Server) end)
   end
 
+  defp held_reset(ctx, mode, opts \\ []) do
+    Fake.put(:hold, true)
+    {server, _pid} = start_running(ctx, mode, opts)
+
+    {cycle, _log} =
+      with_log(fn ->
+        stall(server)
+        assert_receive {:held, cycle}, 2_000
+        await_state(&(&1.radio == :recovering))
+        cycle
+      end)
+
+    assert disable(ctx) == "1"
+    assert File.exists?(marker(ctx))
+    {server, cycle}
+  end
+
   test "AP: a wedge resets the port and the AP comes back on its bridge", ctx do
     {server, _pid} = start_running(ctx, :ap)
     Fake.put(:log, [])
@@ -93,24 +148,27 @@ defmodule UniversalProxy.HaLow.ServerStallTest do
     log =
       capture_log(fn ->
         stall(server)
-        assert %{radio: :recovering} = await_state(&(&1.radio == :recovering))
-        assert_receive {:port_off, "1", 3000}, 2_000
-        await_state(&(not &1.present?))
-        assert File.read!(Path.join(ctx.sys, @disable)) == "0"
-
-        replug(ctx, server)
+        assert_receive {:port_off, 3000, _}, 2_000
         assert_receive {:daemon_pid, :ap, _}, 2_000
 
         assert %{radio: :ok, network: :bridged} =
                  await_state(&(&1.daemon == :running and &1.radio == :ok))
       end)
 
+    assert disable(ctx) == "0"
+    refute File.exists?(marker(ctx))
     assert log =~ "adapter stopped responding"
     assert log =~ "morse_skbq_tx fail: -19"
     assert log =~ "adapter recovered after a reset"
     refute log =~ pass()
 
-    # Two status reads (with their dmesg), then the reset and a plain start.
+    # Entering recovery reads as stopped, not as a daemon starting (only the
+    # ordinary start after the reset does).
+    assert %{daemon: :stopped} =
+             Process.get(:payloads) |> Enum.reverse() |> Enum.find(&(&1.radio == :recovering))
+
+    # Two status reads (with their dmesg), then the reset and a plain start;
+    # the bridge is never touched.
     assert [
              {:cmd, "dmesg", []},
              {:cmd, "dmesg", []},
@@ -130,8 +188,6 @@ defmodule UniversalProxy.HaLow.ServerStallTest do
     capture_log(fn ->
       stall(server)
       assert_receive {:port_off, _, _}, 2_000
-      await_state(&(not &1.present?))
-      replug(ctx, server)
       assert_receive {:daemon_pid, :client, _}, 2_000
       await_state(&(&1.daemon == :running and &1.radio == :ok))
     end)
@@ -142,6 +198,155 @@ defmodule UniversalProxy.HaLow.ServerStallTest do
     rmmod = Enum.find_index(events, &(&1 == {:cmd, "rmmod", ["morse"]}))
     assert deconfigure < stopped and stopped < rmmod
     assert Enum.any?(Enum.drop(events, rmmod), &match?({:net, {:configure, "wlan1", _, _}}, &1))
+  end
+
+  test "a switch-on the device ignores is written again (the Pi 4 failure)", ctx do
+    Fake.put(:enable, :ignore_first)
+    {server, _pid} = start_running(ctx, :ap)
+
+    log =
+      capture_log(fn ->
+        stall(server)
+        assert_receive {:daemon_pid, :ap, _}, 2_000
+        await_state(&(&1.daemon == :running and &1.radio == :ok))
+      end)
+
+    assert log =~ "not back after the port came on; switching it on again"
+    assert disable(ctx) == "0"
+  end
+
+  test "a device that never comes back: port left on, radio given up, no deadline wait", ctx do
+    Fake.put(:enable, :dead)
+    {server, _pid} = start_running(ctx, :ap)
+
+    log =
+      capture_log(fn ->
+        stall(server)
+        assert %{daemon: :stopped} = await_state(&(&1.radio == {:error, :stalled}))
+      end)
+
+    assert log =~ "adapter reset failed (:not_back)"
+    assert disable(ctx) == "0"
+    refute File.exists?(marker(ctx))
+  end
+
+  test "the reset outlives the server; a restarted server switches the port back on", ctx do
+    {_server, cycle} = held_reset(ctx, :ap)
+
+    stop_supervised!(:server)
+    assert Process.alive?(cycle)
+    assert disable(ctx) == "1"
+
+    start_server(ctx, recovery_supervisor: ctx.recovery_sup, usb_port_opts: usb_opts(ctx))
+    assert disable(ctx) == "0"
+    refute File.exists?(marker(ctx))
+
+    ref = Process.monitor(cycle)
+    send(cycle, :release)
+    assert_receive {:DOWN, ^ref, :process, ^cycle, :normal}, 2_000
+    assert disable(ctx) == "0"
+  end
+
+  test "a reset killed mid-way: the server switches the port back on", ctx do
+    {server, cycle} = held_reset(ctx, :ap)
+
+    log =
+      capture_log(fn ->
+        Process.exit(cycle, :kill)
+        await_state(&(&1.radio == {:error, :stalled}))
+      end)
+
+    assert log =~ "adapter reset failed ({:crashed, :killed})"
+    assert log =~ "back on after an interrupted reset"
+    assert disable(ctx) == "0"
+    refute File.exists?(marker(ctx))
+    assert %{daemon: :stopped} = Server.get_state(server)
+  end
+
+  test "a reset that raises still switches the port back on", ctx do
+    test = self()
+
+    opts =
+      Keyword.put(usb_opts(ctx), :sleep_fun, fn _ms ->
+        send(test, :raising)
+        raise "boom"
+      end)
+
+    {server, _pid} = start_running(ctx, :ap, usb_port_opts: opts)
+
+    capture_log(fn ->
+      stall(server)
+      assert_receive :raising, 2_000
+      await_state(&(&1.radio == {:error, :stalled}))
+    end)
+
+    assert disable(ctx) == "0"
+  end
+
+  test "mode :off during a reset: nothing reloads; the port still comes back on", ctx do
+    {server, cycle} = held_reset(ctx, :ap)
+    Fake.put(:log, [])
+
+    capture_log(fn ->
+      off_mode(ctx)
+      assert %{radio: :ok, daemon: :stopped} = await_state(&(&1.mode == :off))
+      ref = Process.monitor(cycle)
+      send(cycle, :release)
+      assert_receive {:DOWN, ^ref, :process, ^cycle, :normal}, 2_000
+      :ok = Server.check_now(server)
+    end)
+
+    assert disable(ctx) == "0"
+    refute File.exists?(marker(ctx))
+    refute Enum.any?(Fake.events(), &match?({:cmd, "modprobe", _}, &1))
+    assert %{mode: :off, daemon: :stopped, radio: :ok} = Server.get_state(server)
+  end
+
+  test "a settings change during a reset waits for it, then starts as usual", ctx do
+    {server, cycle} = held_reset(ctx, :ap)
+    Fake.put(:log, [])
+
+    capture_log(fn ->
+      ap_mode(ctx, "renamed")
+      await_state(&(&1.ap.ssid == "renamed"))
+      :ok = Server.check_now(server)
+      refute Enum.any?(Fake.events(), &match?({:cmd, "modprobe", _}, &1))
+
+      send(cycle, :release)
+      assert_receive {:daemon_pid, :ap, _}, 2_000
+      await_state(&(&1.daemon == :running and &1.radio == :ok))
+    end)
+
+    assert disable(ctx) == "0"
+  end
+
+  test "the deadline gives up a reset that hangs; the port still comes back on", ctx do
+    {server, cycle} = held_reset(ctx, :ap, recovery_deadline_ms: 30)
+
+    log =
+      capture_log(fn ->
+        assert %{daemon: :stopped} = await_state(&(&1.radio == {:error, :stalled}))
+        ref = Process.monitor(cycle)
+        send(cycle, :release)
+        assert_receive {:DOWN, ^ref, :process, ^cycle, :normal}, 2_000
+        :ok = Server.check_now(server)
+      end)
+
+    assert log =~ "did not come back"
+    assert disable(ctx) == "0"
+    # Its own re-enumeration is not a replug: still given up.
+    assert %{radio: {:error, :stalled}, daemon: :stopped} = Server.get_state(server)
+    refute_received {:daemon_pid, _, _}
+  end
+
+  test "a marker left by an earlier incarnation is switched back on at start", ctx do
+    File.write!(Path.join(ctx.sys, @disable), "1")
+    File.mkdir_p!(run_dir(ctx))
+    File.write!(marker(ctx), @disable <> "\n0\n")
+
+    capture_log(fn -> start_server(ctx) end)
+    assert disable(ctx) == "0"
+    refute File.exists?(marker(ctx))
   end
 
   test "one URB hiccup is not a stall; a burst over the threshold in one read is", ctx do
@@ -226,8 +431,6 @@ defmodule UniversalProxy.HaLow.ServerStallTest do
       capture_log(fn ->
         stall(server)
         assert_receive {:port_off, _, _}, 2_000
-        await_state(&(not &1.present?))
-        replug(ctx, server)
         assert_receive {:daemon_pid, :ap, _}, 2_000
         await_state(&(&1.daemon == :running and &1.radio == :ok))
         :ok = Server.poll_status(server)
@@ -275,19 +478,6 @@ defmodule UniversalProxy.HaLow.ServerStallTest do
     await_state(&(&1.daemon == :running and &1.radio == :ok))
   end
 
-  test "an adapter that does not come back is given up after the deadline", ctx do
-    {server, _pid} = start_running(ctx, :ap, recovery_deadline_ms: 30)
-
-    log =
-      capture_log(fn ->
-        stall(server)
-        assert_receive {:port_off, _, _}, 2_000
-        assert %{daemon: :stopped} = await_state(&(&1.radio == {:error, :stalled}))
-      end)
-
-    assert log =~ "did not come back"
-  end
-
   test "no reset control is a given-up radio", ctx do
     File.rm!(Path.join(ctx.sys, @disable))
     {server, _pid} = start_running(ctx, :ap)
@@ -326,6 +516,7 @@ defmodule UniversalProxy.HaLow.ServerStallTest do
       end)
 
     assert File.read!(authorized) == "1"
+    refute File.exists?(marker(ctx))
     assert log =~ "USB re-authorization fallback"
   end
 end
