@@ -40,6 +40,10 @@ defmodule UniversalProxy.WifiPolicy do
   restore), and it persists the credentials it writes. All VintageNet access
   is guarded (`Code.ensure_loaded?`) and injectable, so the module loads and
   the decision logic is tested on host without a radio.
+
+  Every mode change is broadcast as `{:wifi_policy_mode, mode}` on
+  `topic/0` (`UniversalProxy.PubSub`, or the `:pubsub` start option);
+  `mode/1` reads the current one.
   """
 
   use GenServer
@@ -57,6 +61,9 @@ defmodule UniversalProxy.WifiPolicy do
   # a few seconds; the margin covers slow PHYs and USB adapters.
   @default_boot_grace_ms 8_000
 
+  @topic "wifi_policy"
+  @pubsub UniversalProxy.PubSub
+
   @doc false
   def start_link(opts \\ []) do
     {name, opts} = Keyword.pop(opts, :name, __MODULE__)
@@ -70,6 +77,22 @@ defmodule UniversalProxy.WifiPolicy do
           suspended: [String.t()]
         }
   def status(server \\ __MODULE__), do: GenServer.call(server, :status)
+
+  @doc "The PubSub topic mode changes are broadcast on (`{:wifi_policy_mode, mode}`)."
+  @spec topic() :: String.t()
+  def topic, do: @topic
+
+  @doc """
+  The current mode. `:deciding` while the policy is not running or does not
+  answer (the `catch :exit` idiom: a wedged policy reads like an undecided
+  one).
+  """
+  @spec mode(GenServer.server(), timeout()) :: :deciding | :wired | :wireless
+  def mode(server \\ __MODULE__, timeout \\ 5_000) do
+    GenServer.call(server, :mode, timeout)
+  catch
+    :exit, _ -> :deciding
+  end
 
   # ── pure decision (host-tested) ────────────────────────────────────────────
 
@@ -160,9 +183,10 @@ defmodule UniversalProxy.WifiPolicy do
       settle_ms: Keyword.get(opts, :settle_ms, @default_settle_ms),
       boot_grace_ms: Keyword.get(opts, :boot_grace_ms, @default_boot_grace_ms),
       subscribe?: Keyword.get(opts, :subscribe?, true),
+      pubsub: Keyword.get(opts, :pubsub, @pubsub),
       match_fn: Keyword.get(opts, :match_fn, &vintage_match/1),
       get_fn: Keyword.get(opts, :get_fn, &vintage_get/1),
-      load_persisted_fn: Keyword.get(opts, :load_persisted_fn, &vintage_load_persisted/1),
+      load_persisted_fn: Keyword.get(opts, :load_persisted_fn, &load_persisted/1),
       configure_fn: Keyword.get(opts, :configure_fn, &vintage_configure/3),
       deconfigure_fn: Keyword.get(opts, :deconfigure_fn, &vintage_deconfigure/2)
     }
@@ -185,6 +209,8 @@ defmodule UniversalProxy.WifiPolicy do
   def handle_continue(:evaluate, state), do: {:noreply, evaluate(state)}
 
   @impl true
+  def handle_call(:mode, _from, state), do: {:reply, state.mode, state}
+
   def handle_call(:status, _from, state) do
     ifaces = interfaces(state)
 
@@ -254,7 +280,16 @@ defmodule UniversalProxy.WifiPolicy do
 
   defp transition(state, mode) do
     Logger.info("WifiPolicy: #{state.mode} -> #{mode} (locked until reboot)")
+    broadcast(state.pubsub, mode)
     %{state | mode: mode}
+  end
+
+  # A PubSub that isn't running (an isolated test, early boot) raises
+  # ArgumentError; the mode change itself must still happen.
+  defp broadcast(pubsub, mode) do
+    Phoenix.PubSub.broadcast(pubsub, @topic, {:wifi_policy_mode, mode})
+  rescue
+    ArgumentError -> :ok
   end
 
   defp cancel_boot_timer_if_locked(%{mode: :deciding} = state), do: state
@@ -300,9 +335,14 @@ defmodule UniversalProxy.WifiPolicy do
     if Code.ensure_loaded?(VintageNet), do: apply(VintageNet, :get, [path]), else: nil
   end
 
-  # The persisted (on-disk) config, or nil. A corrupt/undecryptable file must
-  # degrade to "nothing to restore", never crash a top-level child.
-  defp vintage_load_persisted(ifname) do
+  @doc """
+  The persisted (on-disk) VintageNet config of `ifname`, or nil. A
+  corrupt or undecryptable file degrades to "nothing saved" (never a
+  crash), as does VintageNet not running. `UniversalProxy.HaLow.Network`
+  shares it.
+  """
+  @spec load_persisted(String.t()) :: map() | nil
+  def load_persisted(ifname) do
     if Code.ensure_loaded?(VintageNet.Persistence) do
       case apply(VintageNet.Persistence, :call, [:load, [ifname]]) do
         {:ok, config} -> config

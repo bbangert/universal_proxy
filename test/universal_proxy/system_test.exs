@@ -231,6 +231,16 @@ defmodule UniversalProxy.SystemTest do
       assert Sys.network_type(interfaces: ["eth0", "wlan0"], vintage_get: get) == :ethernet
     end
 
+    test "the HaLow bridge counts as ethernet" do
+      get = fn
+        ["interface", "br0", "connection"] -> :internet
+        _ -> :disconnected
+      end
+
+      assert Sys.network_type(interfaces: ["eth0", "br0", "wlan0"], vintage_get: get) ==
+               :ethernet
+    end
+
     test "disconnected when nothing is connected" do
       get = fn _ -> :disconnected end
       assert Sys.network_type(interfaces: ["eth0", "wlan0"], vintage_get: get) == :disconnected
@@ -270,6 +280,56 @@ defmodule UniversalProxy.SystemTest do
       {new, since2} = Sys.recent_log(since: since1, count: 10)
       assert is_list(new)
       assert since2 >= since1
+    end
+  end
+
+  describe "format_network_iface/2" do
+    @describetag :tmp_dir
+
+    defp net_dev(sys, ifname, speed, driver \\ nil) do
+      dir = Path.join([sys, "class/net", ifname])
+      File.mkdir_p!(dir)
+      if speed, do: File.write!(Path.join(dir, "speed"), "#{speed}\n")
+
+      if driver do
+        drv = Path.join([sys, "drivers", driver])
+        File.mkdir_p!(drv)
+        File.mkdir_p!(Path.join(dir, "device"))
+        File.ln_s!(drv, Path.join(dir, "device/driver"))
+      end
+    end
+
+    test "br0 is bridged Ethernet with the uplink port's speed", %{tmp_dir: sys} do
+      net_dev(sys, "eth0", 100)
+      net_dev(sys, "wlan1", -1, "morse_usb")
+      # A bridge reports no speed of its own.
+      net_dev(sys, "br0", nil)
+      File.mkdir_p!(Path.join(sys, "class/net/br0/brif/eth0"))
+      File.mkdir_p!(Path.join(sys, "class/net/br0/brif/wlan1"))
+
+      assert Sys.format_network_iface("br0", sys_root: sys) == "Ethernet (bridged), 100 Mbps"
+    end
+
+    test "br0 with no uplink port is just labelled", %{tmp_dir: sys} do
+      net_dev(sys, "br0", nil)
+      assert Sys.format_network_iface("br0", sys_root: sys) == "Ethernet (bridged)"
+    end
+
+    test "the HaLow netdev is found by driver, not name", %{tmp_dir: sys} do
+      net_dev(sys, "wlan0", nil, "morse_usb")
+      net_dev(sys, "wlan1", nil, "brcmfmac")
+
+      assert Sys.format_network_iface("wlan0", sys_root: sys) == "Wi-Fi HaLow"
+      assert Sys.format_network_iface("wlan1", sys_root: sys) == "wlan1"
+    end
+
+    test "eth0 and wlan0 keep their labels and speeds", %{tmp_dir: sys} do
+      net_dev(sys, "eth0", 1000)
+      net_dev(sys, "wlan0", nil, "brcmfmac")
+
+      assert Sys.format_network_iface("eth0", sys_root: sys) == "Ethernet, 1 Gbps"
+      assert Sys.format_network_iface("wlan0", sys_root: sys) == "Wi-Fi"
+      assert Sys.format_network_iface("usb0", sys_root: sys) == "usb0"
     end
   end
 end

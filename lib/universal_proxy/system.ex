@@ -12,6 +12,7 @@ defmodule UniversalProxy.System do
   alias Nerves.Runtime.KV
   alias UniversalProxy.ESPHome
   alias UniversalProxy.ESPHome.MdnsAdapter
+  alias UniversalProxy.HaLow
 
   require Logger
 
@@ -317,15 +318,26 @@ defmodule UniversalProxy.System do
     end
   end
 
-  defp format_network_iface(iface) do
-    type =
-      case iface do
-        "eth0" -> "Ethernet"
-        "wlan0" -> "Wi-Fi"
-        _ -> iface
-      end
+  @doc false
+  # "<label>[, <speed>]" for a connected interface. The HaLow bridge reads
+  # its uplink port's link speed (a bridge has none of its own); the HaLow
+  # netdev is found by driver (`HaLow.Probe`), whatever its name.
+  # Options: `:sys_root` (default "/sys"), `:halow_ifname`.
+  @spec format_network_iface(String.t(), keyword()) :: String.t()
+  def format_network_iface(iface, opts \\ []) do
+    sys_root = Keyword.get(opts, :sys_root, "/sys")
 
-    case File.read("/sys/class/net/#{iface}/speed") do
+    halow =
+      Keyword.get_lazy(opts, :halow_ifname, fn ->
+        case HaLow.Probe.find_netdev(sys_root: sys_root) do
+          %{ifname: ifname} -> ifname
+          nil -> nil
+        end
+      end)
+
+    {type, speed_iface} = iface_label(iface, halow, sys_root)
+
+    case speed_iface && File.read(Path.join([sys_root, "class/net", speed_iface, "speed"])) do
       {:ok, s} ->
         case Integer.parse(String.trim(s)) do
           {n, _} when n >= 1000 -> "#{type}, #{div(n, 1000)} Gbps"
@@ -335,6 +347,34 @@ defmodule UniversalProxy.System do
 
       _ ->
         type
+    end
+  end
+
+  # {label, interface whose `speed` to report}
+  defp iface_label(iface, halow, sys_root) do
+    cond do
+      iface == HaLow.Network.bridge_ifname() ->
+        {"Ethernet (bridged)", bridge_uplink(sys_root, iface, halow)}
+
+      iface == halow ->
+        {"Wi-Fi HaLow", iface}
+
+      iface == "eth0" ->
+        {"Ethernet", iface}
+
+      iface == "wlan0" ->
+        {"Wi-Fi", iface}
+
+      true ->
+        {iface, iface}
+    end
+  end
+
+  # The bridge's first port that isn't the HaLow netdev hostapd added.
+  defp bridge_uplink(sys_root, bridge, halow) do
+    case File.ls(Path.join([sys_root, "class/net", bridge, "brif"])) do
+      {:ok, ports} -> ports |> Enum.sort() |> Enum.find(&(&1 != halow))
+      {:error, _} -> nil
     end
   end
 
