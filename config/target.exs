@@ -188,6 +188,10 @@ config :universal_proxy,
 # subsystem finds no adapters and starts nothing.
 config :universal_proxy, UniversalProxy.Cec, enabled: true
 
+# Wi-Fi HaLow: only the rpi3/rpi4 system images ship the `morse` kernel module
+# and the *_s1g tools. Elsewhere the subtree returns `:ignore`.
+config :universal_proxy, UniversalProxy.HaLow, enabled: Mix.target() in [:rpi3, :rpi4]
+
 # TV UI on the Pi HDMI output (`UniversalProxy.Display`), display targets only.
 # Every other target leaves the subsystem off (config.exs) and has no
 # `:emerge` dependency, so `:emerge` is configured only where it exists.

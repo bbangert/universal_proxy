@@ -379,5 +379,15 @@
       "Only templates or a macro's code in its module call UniversalProxyWeb.Router.put_content_security_policy/2.",
     reason:
       "Deliberately public: it is a function plug in the :browser pipeline, invoked from the code Phoenix.Router's pipeline macro generates (Plug.Builder). Made private, dialyzer reports it as an unused function (unused_fun) and fails the CI gate, so it stays a documented def."
+  },
+  %{
+    analysis: "shutdown",
+    file: "lib/universal_proxy/halow/server.ex",
+    title: "Server terminates a process it still monitors",
+    at_label: "the monitored process is terminated here",
+    detail:
+      "UniversalProxy.HaLow.Server monitors processes from its callbacks and also terminates them on purpose, without demonitoring first. The {:DOWN, ...} for a death this server caused is delivered like any other — into the clause written for crashes, which may restart, reconnect or log what was a deliberate stop.",
+    reason:
+      "False positive: the flagged terminate_child is sweep_daemons/1, which stops children this server lost track of (left by a previous incarnation or a half-failed start); none of them is monitored. The one monitored daemon is stopped in stop_daemon/1, which calls Process.demonitor(daemon_ref, [:flush]) before its terminate_child and before the sweep runs."
   }
 ]

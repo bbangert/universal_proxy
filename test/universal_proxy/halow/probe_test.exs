@@ -48,7 +48,16 @@ defmodule UniversalProxy.HaLow.ProbeTest do
     test "finds wlan1 by driver", %{tmp_dir: sys} do
       netdev(sys, "wlan0", "brcmfmac", "aa:aa:aa:aa:aa:aa")
       netdev(sys, "wlan1", "morse_usb", "02:11:22:33:44:55")
-      assert Probe.find_netdev(sys_root: sys) == %{ifname: "wlan1", mac: "02:11:22:33:44:55"}
+
+      assert Probe.find_netdev(sys_root: sys) ==
+               %{ifname: "wlan1", mac: "02:11:22:33:44:55", phy: nil}
+    end
+
+    test "reports the wiphy name", %{tmp_dir: sys} do
+      netdev(sys, "wlan1", "morse_usb", "02:11:22:33:44:55")
+      File.mkdir_p!(Path.join(sys, "class/net/wlan1/phy80211"))
+      File.write!(Path.join(sys, "class/net/wlan1/phy80211/name"), "phy2\n")
+      assert %{phy: "phy2"} = Probe.find_netdev(sys_root: sys)
     end
 
     test "name is not significant: wlan0 of another driver is ignored", %{tmp_dir: sys} do
@@ -98,7 +107,7 @@ defmodule UniversalProxy.HaLow.ProbeTest do
 
     assert Probe.scan(sys_root: sys) == %{
              adapter: "2-1",
-             netdev: %{ifname: "wlan1", mac: "02:11:22:33:44:55"},
+             netdev: %{ifname: "wlan1", mac: "02:11:22:33:44:55", phy: nil},
              module_loaded?: true,
              country: "US"
            }
@@ -129,6 +138,21 @@ defmodule UniversalProxy.HaLow.ProbeTest do
       log = "firmware is in failsafe mode due to: old\nfirmware is in failsafe mode due to: new\n"
       assert Probe.parse_failsafe(log) == {:failsafe, "new"}
       assert Probe.parse_failsafe("firmware is in failsafe mode due to:\n") == {:failsafe, nil}
+    end
+
+    test "only the latest module load counts" do
+      old_load =
+        "[ 3.4] morse micro driver registration. Version 0-rel\n" <>
+          "[ 3.5] morse_usb 1-1.3:1.0: ERROR: MM8108 firmware is in failsafe mode due to: BCF not found\n" <>
+          "[ 3.6] morse_usb 1-1.3:1.0: Chip started in failsafe mode\n"
+
+      new_load =
+        "[ 9.1] morse micro driver registration. Version 0-rel\n" <>
+          "[ 9.2] morse_usb 1-1.3:1.0: Loaded BCF from morse/bcf_boardtype_0a02.bin\n"
+
+      assert Probe.parse_failsafe(old_load) == {:failsafe, "BCF not found"}
+      assert Probe.parse_failsafe(old_load <> new_load) == :ok
+      assert Probe.parse_failsafe(new_load <> old_load) == {:failsafe, "BCF not found"}
     end
   end
 end

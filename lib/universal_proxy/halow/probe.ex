@@ -14,9 +14,10 @@ defmodule UniversalProxy.HaLow.Probe do
   @vendor_id 0x325B
   @product_id 0x8100
   @driver "morse_usb"
+  @registration_line "morse micro driver registration"
 
   @typedoc "A HaLow network interface."
-  @type netdev :: %{ifname: String.t(), mac: String.t() | nil}
+  @type netdev :: %{ifname: String.t(), mac: String.t() | nil, phy: String.t() | nil}
 
   @typedoc "Summary of everything `scan/1` can see."
   @type scan :: %{
@@ -55,7 +56,8 @@ defmodule UniversalProxy.HaLow.Probe do
 
   @doc """
   The network interface bound to the `morse_usb` driver, as
-  `%{ifname:, mac:}`, or `nil`. Interfaces of other drivers are ignored
+  `%{ifname:, mac:, phy:}` (`phy` is the wiphy name, e.g. `"phy2"`), or
+  `nil`. Interfaces of other drivers are ignored
   whatever their name.
   """
   @spec find_netdev(keyword()) :: netdev() | nil
@@ -67,7 +69,11 @@ defmodule UniversalProxy.HaLow.Probe do
     |> Enum.sort()
     |> Enum.find_value(fn ifname ->
       if driver(Path.join([dir, ifname, "device/driver"])) == @driver do
-        %{ifname: ifname, mac: read_trimmed(Path.join([dir, ifname, "address"]))}
+        %{
+          ifname: ifname,
+          mac: read_trimmed(Path.join([dir, ifname, "address"])),
+          phy: read_trimmed(Path.join([dir, ifname, "phy80211/name"]))
+        }
       end
     end)
   end
@@ -102,12 +108,18 @@ defmodule UniversalProxy.HaLow.Probe do
   @doc """
   Detects failsafe mode in kernel-log text (board config file missing).
 
+  Only the text after the last `morse micro driver registration` line (the
+  module's init message) counts: the kernel ring buffer still holds the
+  lines of every earlier load, so an old failsafe boot would otherwise be
+  reported for a good one. Without such a line the whole text is used.
+
   `{:failsafe, reason}` when a `firmware is in failsafe mode due to: <reason>`
   line is present (the last one wins), `{:failsafe, nil}` when only
   `Chip started in failsafe mode` is, otherwise `:ok`.
   """
   @spec parse_failsafe(String.t()) :: :ok | {:failsafe, String.t() | nil}
   def parse_failsafe(log) when is_binary(log) do
+    log = log |> String.split(@registration_line) |> List.last()
     reasons = Regex.scan(~r/firmware is in failsafe mode due to:[ \t]*([^\r\n]*)/, log)
 
     cond do

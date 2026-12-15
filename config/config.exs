@@ -72,6 +72,11 @@ config :logger, :console,
   format: "$time $metadata[$level] $message\n",
   metadata: [:request_id]
 
+# Wi-Fi HaLow (`UniversalProxy.HaLow`): the Morse Micro USB adapter subsystem.
+# Off here so host/test never run modprobe; config/target.exs enables it on
+# the targets whose system image ships the `morse` module and tools.
+config :universal_proxy, UniversalProxy.HaLow, enabled: false
+
 # HDMI-CEC control of the AV receiver / TV on a Pi's HDMI link (see
 # `UniversalProxy.Cec`). Off here; config/target.exs turns it on for firmware.
 # `:receiver_la` is the CEC logical address commands go to (5 = Audio System,
