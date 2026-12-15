@@ -184,8 +184,10 @@ defmodule UniversalProxyWeb.Components.HaLow do
       {_state, {:link_only, :policy_deciding}} ->
         status("Link only", :neutral, "Waiting for the network policy — link only, no IP", link)
 
+      # Associated, but no address yet: the link alone is not "Connected".
       _connecting ->
-        status("Connecting", :neutral, connecting_text(ssid), link)
+        detail = if link, do: "#{link} · waiting for an IP address"
+        status("Connecting", :neutral, connecting_text(ssid), detail)
     end
   end
 
@@ -287,6 +289,17 @@ defmodule UniversalProxyWeb.Components.HaLow do
       end
     end
   end
+
+  @doc """
+  The stations to list as connected: those the AP has authorized (a
+  station still authenticating, or failing its handshake, is not). `nil`
+  (not reported) stays `nil`.
+  """
+  @spec connected_stations([map()] | nil) :: [map()] | nil
+  def connected_stations(stations) when is_list(stations),
+    do: Enum.filter(stations, &(&1[:authorized?] != false))
+
+  def connected_stations(_stations), do: nil
 
   @doc "A station row's signal, tolerant of missing keys."
   @spec station_signal(map()) :: String.t()
@@ -515,7 +528,7 @@ defmodule UniversalProxyWeb.Components.HaLow do
             <span>Clients join your Ethernet network (bridged).</span>
           </div>
 
-          <.stations stations={get_in(@payload, [:ap, :stations])} />
+          <.stations stations={connected_stations(get_in(@payload, [:ap, :stations]))} />
         </div>
 
         <%!-- Client --%>
@@ -544,7 +557,7 @@ defmodule UniversalProxyWeb.Components.HaLow do
           >
             <dt class="text-fg-3">Link</dt>
             <dd class="m-0 text-fg-1">
-              {client_link(@payload.client) || status(@payload).text}
+              {client_link(@payload[:client]) || status(@payload).text}
             </dd>
             <dt class="text-fg-3">IP address</dt>
             <dd class="m-0 text-fg-1 font-mono">{get_in(@payload, [:client, :ip]) || "—"}</dd>

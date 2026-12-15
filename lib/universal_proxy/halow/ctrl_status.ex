@@ -131,12 +131,18 @@ defmodule UniversalProxy.HaLow.CtrlStatus do
 
   # The wpa_ctrl client's own failures: no socket, a refused command, a
   # timeout. A daemon answers a bad command with a bare `FAIL`/`UNKNOWN
-  # COMMAND` line.
+  # COMMAND` line. Only lines that are not `key=value` are checked, so an
+  # SSID such as `ssid=timed out` is not a failure.
   defp failure?(text) do
-    String.contains?(text, "Failed to connect") or
-      String.contains?(text, "wpa_ctrl") or
-      Enum.any?(lines(text), &(&1 in ["FAIL", "UNKNOWN COMMAND"])) or
-      String.contains?(text, "timed out")
+    text
+    |> lines()
+    |> Enum.reject(&String.contains?(&1, "="))
+    |> Enum.any?(fn line ->
+      line in ["FAIL", "UNKNOWN COMMAND"] or
+        String.contains?(line, "Failed to connect") or
+        String.contains?(line, "wpa_ctrl") or
+        String.contains?(line, "timed out")
+    end)
   end
 
   defp lines(text) do

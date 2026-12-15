@@ -406,10 +406,11 @@ defmodule UniversalProxy.HaLow.Server do
 
   @doc """
   Read the running daemon's status now, outside the interval. Returns
-  once the read is applied (`:ok`), or `:not_running` when no daemon
-  runs. The read itself runs in a task, so the server stays responsive.
+  once the read is applied (`:ok`), `:not_running` when no daemon runs,
+  or `:error` when the read's task could not be started. The read itself
+  runs in a task, so the server stays responsive.
   """
-  @spec poll_status(GenServer.server(), timeout()) :: :ok | :not_running
+  @spec poll_status(GenServer.server(), timeout()) :: :ok | :not_running | :error
   def poll_status(server \\ __MODULE__, timeout \\ 15_000),
     do: GenServer.call(server, :poll_status, timeout)
 
@@ -547,7 +548,17 @@ defmodule UniversalProxy.HaLow.Server do
 
   def handle_call(:poll_status, from, %{status: %{key: key}} = state) when key != nil do
     state = start_status_read(state)
-    {:noreply, put_status(state, waiters: [from | state.status.waiters])}
+
+    state = put_status(state, waiters: [from | state.status.waiters])
+
+    # No read could be started (the one in flight was dropped for it):
+    # nothing would ever answer the callers.
+    if state.status.task do
+      {:noreply, state}
+    else
+      for waiter <- state.status.waiters, do: GenServer.reply(waiter, :error)
+      {:noreply, put_status(state, waiters: [])}
+    end
   end
 
   def handle_call(:poll_status, _from, state), do: {:reply, :not_running, state}

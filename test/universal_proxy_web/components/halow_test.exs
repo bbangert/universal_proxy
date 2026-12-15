@@ -137,6 +137,29 @@ defmodule UniversalProxyWeb.Components.HaLowTest do
       end
     end
 
+    test "associated without an address yet is still connecting" do
+      client = %{ssid: "Barn", state: :completed, bssid: "0c:bf:74:00:00:09", rssi: -52, ip: nil}
+
+      assert %{
+               label: "Connecting",
+               detail: "Connected to 0c:bf:74:00:00:09 · -52 dBm · waiting for an IP address"
+             } = HaLow.status(running(mode: :client, network: :dhcp, client: client))
+    end
+
+    test "connected_stations/1 lists only authorized stations" do
+      authorized = %{mac: "00:3c:b7:a0:d4:68", authorized?: true}
+      joining = %{mac: "00:3c:b7:a0:d4:69", authorized?: false}
+
+      assert HaLow.connected_stations([authorized, joining]) == [authorized]
+
+      assert HaLow.connected_stations([%{mac: "00:3c:b7:a0:d4:70"}]) == [
+               %{mac: "00:3c:b7:a0:d4:70"}
+             ]
+
+      assert HaLow.connected_stations([]) == []
+      assert HaLow.connected_stations(nil) == nil
+    end
+
     test "client_link/1" do
       assert HaLow.client_link(nil) == nil
       assert HaLow.client_link(%{state: nil}) == nil

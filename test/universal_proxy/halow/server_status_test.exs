@@ -64,7 +64,18 @@ defmodule UniversalProxy.HaLow.ServerStatusTest do
     await_state(&(&1.ap.stations == [@station]))
 
     :ok = Server.poll_status(server)
-    refute_receive {:halow_state, _}, 50
+    # A broadcast would precede this reply (same sender, ordered).
+    Server.get_state(server)
+    refute_received {:halow_state, _}
+  end
+
+  test "a read whose task cannot start answers :error instead of hanging", ctx do
+    {server, _pid} = running(ctx, :ap)
+    stop_supervised!(:tsup)
+
+    log = capture_log(fn -> assert Server.poll_status(server, 2_000) == :error end)
+    assert log =~ "status exited"
+    assert %{daemon: :running} = Server.get_state(server)
   end
 
   test "client: link state, BSSID, RSSI and the supplicant's address", ctx do

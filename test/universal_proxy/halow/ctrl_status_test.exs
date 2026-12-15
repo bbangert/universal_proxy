@@ -158,6 +158,19 @@ defmodule UniversalProxy.HaLow.CtrlStatusTest do
       assert CtrlStatus.parse_wpa_status(
                "Failed to connect to non-global ctrl_ifname: wlan1  error: No such file or directory\n"
              ) == :error
+
+      assert CtrlStatus.parse_wpa_status("wpa_state=COMPLETED\n'STATUS' command timed out.\n") ==
+               :error
+    end
+
+    test "an SSID that reads like a failure is still a link; CRLF output parses" do
+      for ssid <- ["timed out", "wpa_ctrl lab", "Failed to connect", "FAIL"] do
+        text = "bssid=0c:bf:74:00:00:01\r\nssid=#{ssid}\r\nwpa_state=COMPLETED\r\n"
+
+        assert {:ok, %{state: :completed, bssid: "0c:bf:74:00:00:01"}} =
+                 CtrlStatus.parse_wpa_status(text),
+               ssid
+      end
     end
   end
 
