@@ -441,7 +441,7 @@ defmodule UniversalProxy.HaLow.Server do
                 deadline_ms: @recovery_deadline_ms,
                 usb_opts: [],
                 supervisor: UniversalProxy.TaskSupervisor,
-                # The reset in flight: `%{token, ref}` (its monitor).
+                # The reset in flight: `%{token, ref, slot}` (`ref` its monitor).
                 cycle: nil,
                 cursor: nil,
                 strikes: 0,
@@ -449,9 +449,9 @@ defmodule UniversalProxy.HaLow.Server do
                 method: nil,
                 recoveries: [],
                 deadline: nil,
-                # The last reset left the adapter off the bus: its coming
-                # back is that reset's own re-enumeration, not a replug.
-                away?: false
+                # The slot the last reset left off the bus: the adapter coming
+                # back there is that reset's own re-enumeration, not a replug.
+                away: nil
               }
             }
 
@@ -824,17 +824,17 @@ defmodule UniversalProxy.HaLow.Server do
 
   def handle_info(
         {:halow_port_reset, token, result},
-        %{status: %{stall: %{cycle: %{token: token, ref: ref}}}} = state
+        %{status: %{stall: %{cycle: %{token: token, ref: ref, slot: slot}}}} = state
       ) do
     Process.demonitor(ref, [:flush])
-    {:noreply, reset_done(put_stall(state, cycle: nil), result)}
+    {:noreply, reset_done(put_stall(state, cycle: nil), slot, result)}
   end
 
   def handle_info(
         {:DOWN, ref, :process, _pid, reason},
-        %{status: %{stall: %{cycle: %{ref: ref}}}} = state
+        %{status: %{stall: %{cycle: %{ref: ref, slot: slot}}}} = state
       ) do
-    {:noreply, reset_done(put_stall(state, cycle: nil), {:error, {:crashed, reason}})}
+    {:noreply, reset_done(put_stall(state, cycle: nil), slot, {:error, {:crashed, reason}})}
   end
 
   def handle_info({:status_poll, token}, %{status: %{timer: {_t, token}}} = state) do
@@ -916,7 +916,7 @@ defmodule UniversalProxy.HaLow.Server do
           module_loads: 0
         })
         |> put_regdom(reloads: 0)
-        |> replug_stall()
+        |> replug_stall(scan.adapter)
       else
         state
       end
@@ -2098,7 +2098,7 @@ defmodule UniversalProxy.HaLow.Server do
           |> put_stall(
             phase: :recovering,
             method: nil,
-            cycle: %{token: token, ref: Process.monitor(pid)}
+            cycle: %{token: token, ref: Process.monitor(pid), slot: slot}
           )
           |> arm_deadline()
 
@@ -2107,7 +2107,7 @@ defmodule UniversalProxy.HaLow.Server do
       # Failed like a reset that ran: given up, never retried by the very
       # pass that `reset_done/2` runs (a `:pending` phase would re-enter here).
       other ->
-        reset_done(put_stall(state, phase: :recovering), {:error, {:start, other}})
+        reset_done(put_stall(state, phase: :recovering), slot, {:error, {:start, other}})
     end
   end
 
@@ -2123,7 +2123,7 @@ defmodule UniversalProxy.HaLow.Server do
 
   # A reset that was superseded (settings change, give-up) changes nothing
   # but the pass it triggers.
-  defp reset_done(state, result) do
+  defp reset_done(state, slot, result) do
     before = payload(state)
 
     state =
@@ -2146,7 +2146,8 @@ defmodule UniversalProxy.HaLow.Server do
     # does not read it as a replug; nor its coming back, if it is still away.
     adapter = scan(state).adapter
     state = %{state | scan: state.scan |> Map.put(:adapter, adapter) |> Map.delete(:removed?)}
-    converge(sweep_port(put_stall(state, away?: adapter == nil)), before)
+    away = if adapter == nil, do: slot
+    converge(sweep_port(put_stall(state, away: away)), before)
   end
 
   defp port_marker(state), do: Path.join(Daemon.run_dir(state.daemon_opts), "usb_port_reset")
@@ -2183,7 +2184,7 @@ defmodule UniversalProxy.HaLow.Server do
   # reset in flight keeps (or regains) its deadline, so one that hangs is
   # still reported.
   defp reset_stall(state) do
-    state = put_stall(state, phase: :ok, recoveries: [], strikes: 0, away?: false)
+    state = put_stall(state, phase: :ok, recoveries: [], strikes: 0, away: nil)
 
     case state.status.stall do
       %{cycle: nil} -> cancel_deadline(state)
@@ -2194,13 +2195,17 @@ defmodule UniversalProxy.HaLow.Server do
 
   # The adapter leaving and coming back under the server's own reset is
   # not a replug.
-  defp replug_stall(%{status: %{stall: %{phase: :recovering}}} = state), do: state
-  defp replug_stall(%{status: %{stall: %{cycle: cycle}}} = state) when cycle != nil, do: state
+  defp replug_stall(%{status: %{stall: %{phase: :recovering}}} = state, _slot), do: state
 
-  defp replug_stall(%{status: %{stall: %{away?: true}}} = state),
-    do: put_stall(state, away?: false)
+  defp replug_stall(%{status: %{stall: %{cycle: cycle}}} = state, _slot) when cycle != nil,
+    do: state
 
-  defp replug_stall(state), do: reset_stall(state)
+  # Back where the last reset left it off the bus: that reset's own late
+  # re-enumeration. Plugged in anywhere else, it is a replug.
+  defp replug_stall(%{status: %{stall: %{away: slot}}} = state, slot) when slot != nil,
+    do: put_stall(state, away: nil)
+
+  defp replug_stall(state, _slot), do: reset_stall(state)
 
   defp arm_deadline(state) do
     state = cancel_deadline(state)

@@ -283,6 +283,24 @@ defmodule UniversalProxy.HaLow.ServerStallTest do
     await_state(&(&1.daemon == :running and &1.radio == :ok))
   end
 
+  test "a reset that left the adapter off the bus: another port is a replug", ctx do
+    Fake.put(:enable, :dead)
+    {server, _pid} = start_running(ctx, :ap)
+
+    capture_log(fn ->
+      stall(server)
+      await_state(&(&1.radio == {:error, :stalled} and not &1.present?))
+    end)
+
+    other = Path.join(ctx.sys, "bus/usb/devices/1-1.4")
+    File.mkdir_p!(other)
+    File.write!(Path.join(other, "idVendor"), "325b\n")
+    File.write!(Path.join(other, "idProduct"), "8100\n")
+    capture_log(fn -> :ok = Server.check_now(server) end)
+
+    assert %{present?: true, radio: :ok} = Server.get_state(server)
+  end
+
   test "a settings change during a reset that then hangs: the deadline still reports it", ctx do
     {_server, cycle} = held_reset(ctx, :ap, recovery_deadline_ms: 300)
 
