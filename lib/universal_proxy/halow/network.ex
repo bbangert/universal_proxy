@@ -295,10 +295,12 @@ defmodule UniversalProxy.HaLow.Network do
   def bridge_present?(opts \\ []), do: get(["interface", @bridge, "present"], opts) == true
 
   @doc """
-  Whether the bridge has the connectivity the uplink would have had:
-  VintageNet's `connection` is `:lan` or `:internet`, or — for a static
-  config — the bridge holds its address. A bridge with IPv4 disabled has
-  nothing to wait for.
+  Whether the bridge has the connectivity the uplink would have had: for
+  a static config, the bridge holds its address; otherwise VintageNet's
+  `connection` is `:lan` or `:internet` AND the bridge holds a routable
+  IPv4 address (VintageNet reports `:lan` from carrier alone, so a bridge
+  that never got a lease would otherwise pass). A bridge with IPv4
+  disabled has nothing to wait for.
   """
   @spec bridge_connected?(keyword()) :: boolean()
   def bridge_connected?(opts \\ []) do
@@ -307,10 +309,10 @@ defmodule UniversalProxy.HaLow.Network do
         true
 
       %{ipv4: %{method: :static, address: address}} ->
-        connected?(opts) or has_address?(address, opts)
+        has_address?(address, opts)
 
       _ ->
-        connected?(opts)
+        connected?(opts) and has_ipv4?(opts)
     end
   end
 
@@ -422,6 +424,16 @@ defmodule UniversalProxy.HaLow.Network do
 
     (get(["interface", @bridge, "addresses"], opts) || [])
     |> Enum.any?(&(is_map(&1) and Map.get(&1, :address) == wanted and wanted != nil))
+  end
+
+  # Any IPv4 address but a link-local one.
+  defp has_ipv4?(opts) do
+    (get(["interface", @bridge, "addresses"], opts) || [])
+    |> Enum.any?(fn
+      %{family: :inet, address: {169, 254, _, _}} -> false
+      %{family: :inet, address: {_, _, _, _}} -> true
+      _ -> false
+    end)
   end
 
   defp ip_tuple(address) when is_tuple(address), do: address

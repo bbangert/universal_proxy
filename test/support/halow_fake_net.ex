@@ -4,7 +4,8 @@ defmodule UniversalProxy.HaLow.FakeNet do
   # Agent of properties plus an ordered call log. `configure`/`deconfigure`
   # update the `config`/`type` properties the way VintageNet does, and a
   # bridge configure makes the bridge `present` unless `auto_present: false`
-  # and `connection: :internet` unless `auto_connect: false`.
+  # and `connection: :internet` (with an IPv4 address: the static one, or
+  # `lease_address/0`) unless `auto_connect: false`.
   #
   # Persisted configs live under `{:persisted, ifname}`; nothing the fakes
   # do writes there, so a test can assert nothing was persisted.
@@ -179,6 +180,22 @@ defmodule UniversalProxy.HaLow.FakeNet do
     end
   end
 
+  @doc "The IPv4 address a DHCP bridge gets when it auto-connects."
+  def lease_address, do: {192, 168, 2, 77}
+
+  @doc "A VintageNet `addresses` entry for an IPv4 address."
+  def inet(address), do: %{family: :inet, address: address, prefix_length: 24}
+
+  defp config_address(%{ipv4: %{method: :static, address: address}}) when is_tuple(address),
+    do: address
+
+  defp config_address(%{ipv4: %{method: :static, address: address}}) when is_binary(address) do
+    {:ok, ip} = :inet.parse_address(String.to_charlist(address))
+    ip
+  end
+
+  defp config_address(_config), do: lease_address()
+
   defp store(s, ifname, config) do
     props =
       s.props
@@ -194,11 +211,16 @@ defmodule UniversalProxy.HaLow.FakeNet do
             ["interface", ifname, "connection"],
             if(s.auto_connect, do: :internet, else: :disconnected)
           )
+          |> Map.put(
+            ["interface", ifname, "addresses"],
+            if(s.auto_connect, do: [inet(config_address(config))], else: [])
+          )
 
         ifname == "br0" and config.type == @null ->
           props
           |> Map.put(["interface", ifname, "present"], nil)
           |> Map.put(["interface", ifname, "connection"], nil)
+          |> Map.put(["interface", ifname, "addresses"], nil)
 
         true ->
           props

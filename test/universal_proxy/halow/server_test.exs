@@ -754,6 +754,11 @@ defmodule UniversalProxy.HaLow.ServerTest do
     defp present(ctx, server) do
       FakeNet.put(ctx.net, ["interface", "br0", "present"], true)
       FakeNet.put(ctx.net, ["interface", "br0", "connection"], :internet)
+
+      FakeNet.put(ctx.net, ["interface", "br0", "addresses"], [
+        FakeNet.inet(FakeNet.lease_address())
+      ])
+
       send(server, {VintageNet, ["interface", "br0", "present"], nil, true, %{}})
     end
 

@@ -485,9 +485,11 @@ defmodule UniversalProxy.HaLow.NetworkTest do
   end
 
   describe "bridge_connected?/1" do
-    test "connection :lan or :internet" do
+    test "dhcp: connection :lan or :internet with a leased IPv4 address" do
       {agent, opts} = fake(%{["interface", "br0", "config"] => %{ipv4: %{method: :dhcp}}})
+      lease = [FakeNet.inet({192, 168, 2, 77})]
       refute Network.bridge_connected?(opts)
+      FakeNet.put(agent, ["interface", "br0", "addresses"], lease)
       FakeNet.put(agent, ["interface", "br0", "connection"], :disconnected)
       refute Network.bridge_connected?(opts)
       FakeNet.put(agent, ["interface", "br0", "connection"], :lan)
@@ -496,8 +498,23 @@ defmodule UniversalProxy.HaLow.NetworkTest do
       assert Network.bridge_connected?(opts)
     end
 
+    test "dhcp: carrier-only :lan without a lease is not connected" do
+      {agent, opts} = fake(%{["interface", "br0", "config"] => %{ipv4: %{method: :dhcp}}})
+      FakeNet.put(agent, ["interface", "br0", "connection"], :lan)
+      refute Network.bridge_connected?(opts)
+
+      FakeNet.put(agent, ["interface", "br0", "addresses"], [
+        %{family: :inet6, address: {0xFE80, 0, 0, 0, 0, 0, 0, 1}, prefix_length: 64},
+        FakeNet.inet({169, 254, 7, 7})
+      ])
+
+      refute Network.bridge_connected?(opts)
+    end
+
     test "static: holding the configured address is enough" do
       {agent, opts} = fake(%{["interface", "br0", "config"] => @static})
+      refute Network.bridge_connected?(opts)
+      FakeNet.put(agent, ["interface", "br0", "connection"], :lan)
       refute Network.bridge_connected?(opts)
 
       FakeNet.put(agent, ["interface", "br0", "addresses"], [
