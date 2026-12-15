@@ -193,7 +193,7 @@ defmodule UniversalProxyWeb.HaLowForm do
     section =
       %{}
       |> put_changed(:ssid, blank_to_nil(draft.ap.ssid), Map.get(saved, :ssid))
-      |> put_typed(:passphrase, draft.ap.passphrase)
+      |> put_passphrase(draft.ap.passphrase)
       |> put_changed(:width_mhz, draft.ap.width_mhz, Map.get(saved, :width_mhz))
       |> put_changed(:channel, draft.ap.channel, Map.get(saved, :channel))
       |> put_changed(
@@ -212,7 +212,7 @@ defmodule UniversalProxyWeb.HaLowForm do
     section =
       %{}
       |> put_changed(:ssid, blank_to_nil(draft.client.ssid), Map.get(saved, :ssid))
-      |> put_typed(:passphrase, draft.client.passphrase)
+      |> put_passphrase(draft.client.passphrase)
 
     put_nonempty(params, :client, section)
   end
@@ -222,8 +222,8 @@ defmodule UniversalProxyWeb.HaLowForm do
   defp put_changed(map, _key, same, same), do: map
   defp put_changed(map, key, value, _saved), do: Map.put(map, key, value)
 
-  defp put_typed(map, _key, ""), do: map
-  defp put_typed(map, key, value), do: Map.put(map, key, value)
+  defp put_passphrase(map, ""), do: map
+  defp put_passphrase(map, value), do: Map.put(map, :passphrase, value)
 
   defp put_nonempty(params, _key, section) when map_size(section) == 0, do: params
   defp put_nonempty(params, key, section), do: Map.put(params, key, section)
@@ -327,31 +327,30 @@ defmodule UniversalProxyWeb.HaLowForm do
 
   # ── Copy ──────────────────────────────────────────────────────────────
 
-  @doc "User-facing copy for a validation reason on a field."
-  @spec field_copy(field_key(), atom()) :: String.t()
-  def field_copy({_section, :ssid}, :missing), do: "Enter a network name."
-  def field_copy({_section, :ssid}, :bad_length), do: "Network name must be 1–32 bytes."
-  def field_copy({_section, :ssid}, :invalid_utf8), do: "Network name must be valid text."
-  def field_copy({_section, :ssid}, _reason), do: "Enter a valid network name."
-  def field_copy({_section, :passphrase}, :missing), do: "Enter a passphrase."
+  # User-facing copy for a validation reason on a field.
+  defp field_copy({_section, :ssid}, :missing), do: "Enter a network name."
+  defp field_copy({_section, :ssid}, :bad_length), do: "Network name must be 1–32 bytes."
+  defp field_copy({_section, :ssid}, :invalid_utf8), do: "Network name must be valid text."
+  defp field_copy({_section, :ssid}, _reason), do: "Enter a valid network name."
+  defp field_copy({_section, :passphrase}, :missing), do: "Enter a passphrase."
 
-  def field_copy({_section, :passphrase}, :bad_length),
+  defp field_copy({_section, :passphrase}, :bad_length),
     do: "Passphrase must be 8–63 characters."
 
-  def field_copy({_section, :passphrase}, :invalid_character),
+  defp field_copy({_section, :passphrase}, :invalid_character),
     do: ~s(Use printable ASCII characters only, without " or \\.)
 
-  def field_copy({_section, :passphrase}, :edge_space),
+  defp field_copy({_section, :passphrase}, :edge_space),
     do: "Passphrase can't start or end with a space."
 
-  def field_copy({_section, :passphrase}, :pipe), do: "Passphrase can't contain |."
+  defp field_copy({_section, :passphrase}, :pipe), do: "Passphrase can't contain |."
 
-  def field_copy({_section, :passphrase}, _reason), do: "Enter a valid passphrase."
-  def field_copy({:ap, :width_mhz}, _reason), do: "Pick a supported channel width."
-  def field_copy({:ap, :channel}, _reason), do: "Pick a channel available at this width."
-  def field_copy(:country, _reason), do: "That country isn't supported."
-  def field_copy(:mode, _reason), do: "That mode isn't available."
-  def field_copy(_key, _reason), do: "Check this value."
+  defp field_copy({_section, :passphrase}, _reason), do: "Enter a valid passphrase."
+  defp field_copy({:ap, :width_mhz}, _reason), do: "Pick a supported channel width."
+  defp field_copy({:ap, :channel}, _reason), do: "Pick a channel available at this width."
+  defp field_copy(:country, _reason), do: "That country isn't supported."
+  defp field_copy(:mode, _reason), do: "That mode isn't available."
+  defp field_copy(_key, _reason), do: "Check this value."
 
   @doc """
   Where to show a `put_settings/1` error and what to say:
