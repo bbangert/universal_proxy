@@ -69,13 +69,16 @@ defmodule UniversalProxy.HaLow.ServerStatusTest do
     refute_received {:halow_state, _}
   end
 
-  test "a read whose task cannot start answers :error instead of hanging", ctx do
+  test "a read whose task cannot start answers :error and forgets the last read", ctx do
     {server, _pid} = running(ctx, :ap)
+    Fake.reply_to("hostapd_cli_s1g", "all_sta", {@all_sta, 0})
+    :ok = Server.poll_status(server)
+    await_state(&(&1.ap.stations == [@station]))
     stop_supervised!(:tsup)
 
     log = capture_log(fn -> assert Server.poll_status(server, 2_000) == :error end)
     assert log =~ "status exited"
-    assert %{daemon: :running} = Server.get_state(server)
+    assert %{daemon: :running, ap: %{stations: nil}} = await_state(&(&1.ap.stations == nil))
   end
 
   test "client: link state, BSSID, RSSI and the supplicant's address", ctx do
@@ -151,13 +154,16 @@ defmodule UniversalProxy.HaLow.ServerStatusTest do
     assert :ok = Task.await(poller)
   end
 
-  test "a read crash is logged, not fatal", ctx do
+  test "a read crash is logged, not fatal, and forgets the last read", ctx do
     {server, _pid} = running(ctx, :ap)
-    Fake.reply_to("hostapd_cli_s1g", "all_sta", fn -> raise "boom" end)
+    Fake.reply_to("hostapd_cli_s1g", "all_sta", {@all_sta, 0})
+    :ok = Server.poll_status(server)
+    await_state(&(&1.ap.stations == [@station]))
 
+    Fake.reply_to("hostapd_cli_s1g", "all_sta", fn -> raise "boom" end)
     log = capture_log(fn -> assert :ok = Server.poll_status(server) end)
     assert log =~ "status read crashed"
-    assert %{daemon: :running, ap: %{stations: nil}} = Server.get_state(server)
+    assert %{daemon: :running, ap: %{stations: nil}} = await_state(&(&1.ap.stations == nil))
   end
 
   test "with timers on, reads run on the interval", ctx do

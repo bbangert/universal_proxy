@@ -1836,7 +1836,7 @@ defmodule UniversalProxy.HaLow.Server do
 
     case safe(fn -> Task.Supervisor.async_nolink(state.task_supervisor, fun) end, :status) do
       %Task{ref: ref, pid: pid} -> put_status(state, task: %{ref: ref, pid: pid})
-      _ -> state
+      _ -> status_failed(state)
     end
   end
 
@@ -1871,12 +1871,24 @@ defmodule UniversalProxy.HaLow.Server do
         {key, %{mode: :client, link: link}} when key == state.status.key ->
           put_status(state, link: link)
 
+        :failed ->
+          put_status(state, link: nil, stations: nil)
+
         _ ->
           state
       end
 
     for from <- state.status.waiters, do: GenServer.reply(from, :ok)
     state = put_status(state, waiters: [])
+    maybe_broadcast(state, before)
+    state
+  end
+
+  # A read that could not even start is a failed read: what an earlier one
+  # reported is no longer known.
+  defp status_failed(state) do
+    before = payload(state)
+    state = put_status(state, link: nil, stations: nil)
     maybe_broadcast(state, before)
     state
   end
