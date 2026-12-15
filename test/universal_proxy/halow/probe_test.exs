@@ -48,7 +48,16 @@ defmodule UniversalProxy.HaLow.ProbeTest do
     test "finds wlan1 by driver", %{tmp_dir: sys} do
       netdev(sys, "wlan0", "brcmfmac", "aa:aa:aa:aa:aa:aa")
       netdev(sys, "wlan1", "morse_usb", "02:11:22:33:44:55")
-      assert Probe.find_netdev(sys_root: sys) == %{ifname: "wlan1", mac: "02:11:22:33:44:55"}
+
+      assert Probe.find_netdev(sys_root: sys) ==
+               %{ifname: "wlan1", mac: "02:11:22:33:44:55", phy: nil}
+    end
+
+    test "reports the wiphy name", %{tmp_dir: sys} do
+      netdev(sys, "wlan1", "morse_usb", "02:11:22:33:44:55")
+      File.mkdir_p!(Path.join(sys, "class/net/wlan1/phy80211"))
+      File.write!(Path.join(sys, "class/net/wlan1/phy80211/name"), "phy2\n")
+      assert %{phy: "phy2"} = Probe.find_netdev(sys_root: sys)
     end
 
     test "name is not significant: wlan0 of another driver is ignored", %{tmp_dir: sys} do
@@ -98,7 +107,7 @@ defmodule UniversalProxy.HaLow.ProbeTest do
 
     assert Probe.scan(sys_root: sys) == %{
              adapter: "2-1",
-             netdev: %{ifname: "wlan1", mac: "02:11:22:33:44:55"},
+             netdev: %{ifname: "wlan1", mac: "02:11:22:33:44:55", phy: nil},
              module_loaded?: true,
              country: "US"
            }

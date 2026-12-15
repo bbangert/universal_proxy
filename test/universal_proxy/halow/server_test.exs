@@ -50,6 +50,7 @@ defmodule UniversalProxy.HaLow.ServerTest do
           sys = get(:sys)
           File.mkdir_p!(Path.join(sys, "module/morse/parameters"))
           File.write!(Path.join(sys, "module/morse/parameters/country"), country <> "\n")
+          put(:regdom, get(:regdom_on_load))
           if get(:netdev_on_load), do: UniversalProxy.HaLow.ServerTest.add_netdev(sys)
           {"", 0}
 
@@ -66,6 +67,13 @@ defmodule UniversalProxy.HaLow.ServerTest do
     end
 
     defp reply("dmesg", []), do: {get(:dmesg), 0}
+
+    defp reply("iw", ["phy", "phy0", "reg", "get"]) do
+      case get(:regdom) do
+        nil -> {"command failed: No such file or directory (-2)\n", 237}
+        cc -> {"phy#0\ncountry #{cc}: DFS-invalid\n\n", 0}
+      end
+    end
   end
 
   defmodule FakeDaemon do
@@ -105,6 +113,8 @@ defmodule UniversalProxy.HaLow.ServerTest do
     File.rm(Path.join(dev, "driver"))
     File.ln_s!(driver, Path.join(dev, "driver"))
     File.write!(Path.join(sys, "class/net/wlan1/address"), "0c:bf:74:00:00:01\n")
+    File.mkdir_p!(Path.join(sys, "class/net/wlan1/phy80211"))
+    File.write!(Path.join(sys, "class/net/wlan1/phy80211/name"), "phy0\n")
   end
 
   defp remove_adapter(sys) do
@@ -125,6 +135,8 @@ defmodule UniversalProxy.HaLow.ServerTest do
          block: nil,
          modprobe_reply: nil,
          netdev_on_load: true,
+         regdom: "US",
+         regdom_on_load: "US",
          dmesg: "[    1.0] morse_usb: firmware loaded\n"
        }}
     )
@@ -330,6 +342,7 @@ defmodule UniversalProxy.HaLow.ServerTest do
              {:cmd, "rmmod", ["morse"]},
              {:cmd, "modprobe", ["morse", "country=US"]},
              {:cmd, "dmesg", []},
+             {:cmd, "iw", ["phy", "phy0", "reg", "get"]},
              {:daemon_started, :ap}
            ]
   end
@@ -341,7 +354,12 @@ defmodule UniversalProxy.HaLow.ServerTest do
 
     assert_receive {:daemon_pid, :client, _}
     await_state(&(&1.mode == :client and &1.daemon == :running))
-    assert Fake.events() == [{:daemon_stopped, :ap}, {:daemon_started, :client}]
+
+    assert Fake.events() == [
+             {:cmd, "iw", ["phy", "phy0", "reg", "get"]},
+             {:daemon_stopped, :ap},
+             {:daemon_started, :client}
+           ]
   end
 
   test "a settings change restarts the daemon; an unrelated pass does not", ctx do
@@ -494,5 +512,88 @@ defmodule UniversalProxy.HaLow.ServerTest do
 
     assert %{present?: true} = await_state(& &1.present?)
     refute_receive {:halow_state, _}, 50
+  end
+
+  test "a drifted regulatory domain reloads the module before the daemon starts", ctx do
+    add_adapter(ctx.sys)
+    add_netdev(ctx.sys)
+    File.mkdir_p!(Path.join(ctx.sys, "module/morse/parameters"))
+    File.write!(Path.join(ctx.sys, "module/morse/parameters/country"), "US\n")
+    Fake.put(:regdom, "00")
+    ap_mode(ctx)
+    server = start_server(ctx)
+
+    log =
+      capture_log(fn ->
+        :ok = Server.check_now(server)
+        assert_receive {:daemon_pid, :ap, _}
+        await_state(&(&1.daemon == :running))
+      end)
+
+    assert log =~ ~s(regulatory domain is "00", not US; reloading morse)
+
+    assert Fake.events() == [
+             {:cmd, "dmesg", []},
+             {:cmd, "iw", ["phy", "phy0", "reg", "get"]},
+             {:cmd, "rmmod", ["morse"]},
+             {:cmd, "modprobe", ["morse", "country=US"]},
+             {:cmd, "dmesg", []},
+             {:cmd, "iw", ["phy", "phy0", "reg", "get"]},
+             {:daemon_started, :ap}
+           ]
+  end
+
+  test "a poll that finds drift under a running daemon restarts it on a reloaded module", ctx do
+    {server, pid} = running_ap(ctx)
+    Fake.put(:log, [])
+
+    send(server, :poll)
+    _ = Server.get_state(server)
+    assert_receive {:cmd, "iw", ["phy", "phy0", "reg", "get"]}
+    refute_receive {:daemon_pid, _, _}, 50
+    assert Process.alive?(pid)
+
+    Fake.put(:regdom, "00")
+
+    capture_log(fn ->
+      send(server, :poll)
+      assert_receive {:daemon_pid, :ap, pid2}
+      assert pid2 != pid
+    end)
+
+    assert %{daemon: :running} = Server.get_state(server)
+    assert {:cmd, "rmmod", ["morse"]} in Fake.events()
+  end
+
+  test "a radio still drifted after one reload is a module error", ctx do
+    Fake.put(:regdom_on_load, "00")
+    add_adapter(ctx.sys)
+    ap_mode(ctx)
+    server = start_server(ctx)
+
+    capture_log(fn ->
+      :ok = Server.check_now(server)
+      await_state(&match?({:error, {:module, {:regdom_mismatch, "00"}}}, &1.daemon))
+    end)
+
+    refute_received {:daemon_spec, _, _, _}
+    assert Enum.count(Fake.events(), &match?({:cmd, "modprobe", _}, &1)) == 2
+  end
+
+  test "an unreadable regulatory domain does not hold the daemon", ctx do
+    Fake.put(:regdom, nil)
+    Fake.put(:regdom_on_load, nil)
+    add_adapter(ctx.sys)
+    ap_mode(ctx)
+    server = start_server(ctx)
+
+    log =
+      capture_log(fn ->
+        :ok = Server.check_now(server)
+        assert_receive {:daemon_pid, :ap, _}
+        await_state(&(&1.daemon == :running))
+      end)
+
+    assert log =~ "cannot read"
   end
 end

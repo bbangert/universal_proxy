@@ -17,7 +17,7 @@ defmodule UniversalProxy.HaLow.Probe do
   @registration_line "morse micro driver registration"
 
   @typedoc "A HaLow network interface."
-  @type netdev :: %{ifname: String.t(), mac: String.t() | nil}
+  @type netdev :: %{ifname: String.t(), mac: String.t() | nil, phy: String.t() | nil}
 
   @typedoc "Summary of everything `scan/1` can see."
   @type scan :: %{
@@ -56,7 +56,8 @@ defmodule UniversalProxy.HaLow.Probe do
 
   @doc """
   The network interface bound to the `morse_usb` driver, as
-  `%{ifname:, mac:}`, or `nil`. Interfaces of other drivers are ignored
+  `%{ifname:, mac:, phy:}` (`phy` is the wiphy name, e.g. `"phy2"`), or
+  `nil`. Interfaces of other drivers are ignored
   whatever their name.
   """
   @spec find_netdev(keyword()) :: netdev() | nil
@@ -68,7 +69,11 @@ defmodule UniversalProxy.HaLow.Probe do
     |> Enum.sort()
     |> Enum.find_value(fn ifname ->
       if driver(Path.join([dir, ifname, "device/driver"])) == @driver do
-        %{ifname: ifname, mac: read_trimmed(Path.join([dir, ifname, "address"]))}
+        %{
+          ifname: ifname,
+          mac: read_trimmed(Path.join([dir, ifname, "address"])),
+          phy: read_trimmed(Path.join([dir, ifname, "phy80211/name"]))
+        }
       end
     end)
   end
