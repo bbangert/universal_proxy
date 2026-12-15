@@ -101,11 +101,23 @@ defmodule UniversalProxyWeb.Components.HaLow do
         }
 
   @doc """
-  The status derived from a state payload. Precedence: adapter absent,
-  off, daemon error, network error, failsafe, blocked, waiting for the
+  The status derived from a state payload. Precedence: a stalled or
+  recovering radio (the adapter drops off the bus while it is reset),
+  adapter absent, off, daemon error, network error, failsafe, blocked, waiting for the
   bridge, starting/stopped, then running (AP or client).
   """
   @spec status(map()) :: status()
+  def status(%{radio: {:error, :stalled}}),
+    do:
+      status(
+        "Not responding",
+        :danger,
+        "The HaLow adapter stopped responding. Unplug and replug it, or reboot."
+      )
+
+  def status(%{radio: :recovering}),
+    do: status("Recovering", :warning, "The HaLow adapter stopped responding. Resetting it…")
+
   def status(%{present?: false}),
     do: status("Not connected", :neutral, "Adapter not connected")
 

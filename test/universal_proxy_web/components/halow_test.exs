@@ -58,6 +58,20 @@ defmodule UniversalProxyWeb.Components.HaLowTest do
                HaLow.status(payload(present?: false, mode: :ap, daemon: {:error, :crashloop}))
     end
 
+    test "a stalled or recovering radio outranks everything, even an absent adapter" do
+      assert %{
+               label: "Not responding",
+               variant: :danger,
+               text: "The HaLow adapter stopped responding. Unplug and replug it, or reboot."
+             } = HaLow.status(payload(present?: true, mode: :ap, radio: {:error, :stalled}))
+
+      assert %{label: "Recovering", variant: :warning} =
+               HaLow.status(payload(present?: false, mode: :client, radio: :recovering))
+
+      assert %{label: "AP running"} =
+               HaLow.status(running(mode: :ap, network: :bridged, radio: :ok, ap: @ap))
+    end
+
     test "off" do
       assert %{label: "Off", variant: :neutral} = HaLow.status(payload(present?: true))
     end

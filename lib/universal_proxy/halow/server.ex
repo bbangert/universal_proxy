@@ -158,6 +158,30 @@ defmodule UniversalProxy.HaLow.Server do
   any read in flight whenever the daemon stops or changes (mode, netdev,
   restart). `poll_status/2` reads now.
 
+  ## Stalls
+
+  A chip can stop answering over USB while everything above it looks
+  fine (the daemon runs, the AP still lists its station). Each status
+  read therefore also runs `dmesg` (the ring buffer only; no chip
+  command), and `UniversalProxy.HaLow.Stall` judges the lines logged
+  since the previous read of the same daemon — the first read after a
+  daemon start is a baseline, so the `-19` burst of the server's own
+  teardowns (mode changes, module unloads, which all stop the daemon
+  first) is never judged. `:stall_threshold` evidence lines in one read,
+  or evidence in two reads in a row, is a stall: one `Logger.warning`,
+  then (`radio: :recovering`) the station is taken down if any, the
+  daemon stopped, and a `{:recover, slot}` job unloads the module and
+  power-cycles the adapter's hub port (`UniversalProxy.HaLow.UsbPort`,
+  `authorized` fallback). The ordinary hotplug and convergence paths then
+  load the module and start the daemon again — an AP's bridge is never
+  touched. The daemon running again is a recovery; still not running
+  `:recovery_deadline_ms` after the reset, or a reset that failed, is
+  `radio: {:error, :stalled}` with the daemon held stopped.
+
+  At most `:stall_max_recoveries` resets per `:stall_window_ms`; the
+  next stall is `{:error, :stalled}` straight away. A settings change or
+  a replug (other than the server's own reset) clears it and the count.
+
   ## State broadcast
 
   `{:halow_state, payload}` on `"halow:state"`, only when the payload
@@ -186,6 +210,9 @@ defmodule UniversalProxy.HaLow.Server do
       `:max_fast_failures`, `:log_lines`, `:regdom_flap_max`,
       `:regdom_flap_window_ms`, `:regdom_flap_backoff_ms`.
     * `:status_interval_ms`, `:status_first_ms`, `:cli_timeout_ms`.
+    * `:stall_threshold`, `:stall_max_recoveries`, `:stall_window_ms`,
+      `:recovery_deadline_ms`; `:usb_port_opts` for `UsbPort` (its
+      `:sys_root` defaults to the probe's, `:sleep_fun`, `:off_ms`).
     * `:subscribe_uevents?` — `false` skips the uevent subscription.
     * `:start_timer` — `false` disables the initial pass, the poll and the
       status reads; tests drive passes with `check_now/1` and reads with
@@ -206,9 +233,11 @@ defmodule UniversalProxy.HaLow.Server do
     Regdom,
     Runner,
     Settings,
+    Stall,
     Station,
     StatusPoll,
-    Supplicant
+    Supplicant,
+    UsbPort
   }
 
   alias UniversalProxy.WifiPolicy
@@ -240,6 +269,12 @@ defmodule UniversalProxy.HaLow.Server do
   @status_interval_ms 15_000
   @status_first_ms 2_000
   @cli_timeout_ms 3_000
+  # Evidence lines in one read that make a stall on their own; fewer need
+  # evidence in the next read too (a single URB timeout prints ~3 lines).
+  @stall_threshold 6
+  @stall_max_recoveries 3
+  @stall_window_ms 1_800_000
+  @recovery_deadline_ms 120_000
 
   @type daemon :: :stopped | :starting | :running | {:error, term()}
 
@@ -263,6 +298,7 @@ defmodule UniversalProxy.HaLow.Server do
           mode: Settings.mode(),
           daemon: daemon(),
           regdom_flapping?: boolean(),
+          radio: :ok | :recovering | {:error, :stalled},
           network: network(),
           ap: map() | nil,
           client: map() | nil,
@@ -381,7 +417,23 @@ defmodule UniversalProxy.HaLow.Server do
               task: nil,
               waiters: [],
               link: nil,
-              stations: nil
+              stations: nil,
+              # Stall detection and recovery (see "Stalls"): the kernel-log
+              # cursor and strikes of the current daemon; the phase, recent
+              # recoveries and the recovery deadline outlive it.
+              stall: %{
+                threshold: @stall_threshold,
+                max_recoveries: @stall_max_recoveries,
+                window_ms: @stall_window_ms,
+                deadline_ms: @recovery_deadline_ms,
+                usb_opts: [],
+                cursor: nil,
+                strikes: 0,
+                phase: :ok,
+                method: nil,
+                recoveries: [],
+                deadline: nil
+              }
             }
 
   # -- Client API --
@@ -432,6 +484,7 @@ defmodule UniversalProxy.HaLow.Server do
       mode: :off,
       daemon: :stopped,
       regdom_flapping?: false,
+      radio: :ok,
       network: :none,
       ap: nil,
       client: nil,
@@ -500,7 +553,22 @@ defmodule UniversalProxy.HaLow.Server do
         %__MODULE__{}.status
         | interval_ms: Keyword.get(opts, :status_interval_ms, @status_interval_ms),
           first_ms: Keyword.get(opts, :status_first_ms, @status_first_ms),
-          cli_timeout_ms: Keyword.get(opts, :cli_timeout_ms, @cli_timeout_ms)
+          cli_timeout_ms: Keyword.get(opts, :cli_timeout_ms, @cli_timeout_ms),
+          stall: %{
+            %__MODULE__{}.status.stall
+            | threshold: Keyword.get(opts, :stall_threshold, @stall_threshold),
+              max_recoveries: Keyword.get(opts, :stall_max_recoveries, @stall_max_recoveries),
+              window_ms: Keyword.get(opts, :stall_window_ms, @stall_window_ms),
+              deadline_ms: Keyword.get(opts, :recovery_deadline_ms, @recovery_deadline_ms),
+              usb_opts:
+                Keyword.merge(
+                  [
+                    sys_root:
+                      opts |> Keyword.get(:probe_opts, []) |> Keyword.get(:sys_root, "/sys")
+                  ],
+                  Keyword.get(opts, :usb_port_opts, [])
+                )
+          }
       }
     }
 
@@ -576,6 +644,7 @@ defmodule UniversalProxy.HaLow.Server do
       |> clear_station_error()
       |> put_regdom(reloads: 0, reload?: false)
       |> Map.merge(%{crashloop?: false, fast_failures: 0, module_loads: 0})
+      |> reset_stall()
 
     {:noreply, converge(next, payload(state))}
   end
@@ -713,6 +782,23 @@ defmodule UniversalProxy.HaLow.Server do
     {:noreply, daemon_down(state, reason)}
   end
 
+  def handle_info(
+        {:recovery_deadline, token},
+        %{status: %{stall: %{deadline: {_t, token}}}} = state
+      ) do
+    state = put_stall(state, deadline: nil)
+
+    if state.status.stall.phase == :recovering do
+      Logger.error(
+        "HaLow: adapter did not come back after a reset; giving up until replug/settings"
+      )
+
+      {:noreply, converge(put_stall(state, phase: :stalled), payload(state))}
+    else
+      {:noreply, state}
+    end
+  end
+
   def handle_info({:status_poll, token}, %{status: %{timer: {_t, token}}} = state) do
     # A read still running a whole interval later has failed: what an
     # earlier one reported is no longer known.
@@ -792,6 +878,7 @@ defmodule UniversalProxy.HaLow.Server do
           module_loads: 0
         })
         |> put_regdom(reloads: 0)
+        |> replug_stall()
       else
         state
       end
@@ -930,6 +1017,7 @@ defmodule UniversalProxy.HaLow.Server do
     with %{ifname: ifname} <- scan.netdev,
          true <- scan.adapter != nil and scan.module_loaded? and state.module_error == nil,
          false <- state.regdom.reload?,
+         false <- state.status.stall.phase in [:pending, :stalled],
          false <- country_mismatch?(scan.country, settings.country) do
       ifname
     else
@@ -1047,6 +1135,14 @@ defmodule UniversalProxy.HaLow.Server do
 
   defp converge_module(%{scan: scan} = state, settings) do
     cond do
+      # A wedged chip: daemon off, module out, port power-cycled. The
+      # hotplug events and the passes after them load and start it again.
+      state.status.stall.phase == :pending ->
+        state |> stop_daemon() |> start_recovery(scan.adapter)
+
+      state.status.stall.phase == :stalled ->
+        %{stop_daemon(state) | daemon: :stopped}
+
       state.module_error != nil ->
         state |> stop_daemon() |> Map.put(:daemon, {:error, {:module, state.module_error}})
 
@@ -1393,6 +1489,20 @@ defmodule UniversalProxy.HaLow.Server do
       :dmesg -> fn -> {:dmesg, run_dmesg(runner, dmesg)} end
       {:regdom, phy, country} -> fn -> {:regdom, Regdom.check(phy, country, regdom_opts)} end
       {:net, op} -> net_job_fun(op, net_opts)
+      {:recover, slot} -> recover_job_fun(slot, kmod_opts, state.status.stall.usb_opts)
+    end
+  end
+
+  # Unloading is best effort: the port power cycle is what resets the chip.
+  defp recover_job_fun(slot, kmod_opts, usb_opts) do
+    fn ->
+      if Probe.module_loaded?(Keyword.take(kmod_opts, [:sys_root])) do
+        with {:error, reason} <- Kmod.unload(kmod_opts),
+             do:
+               Logger.warning("HaLow: rmmod before the adapter reset failed: #{inspect(reason)}")
+      end
+
+      {:recover, UsbPort.power_cycle(slot, usb_opts)}
     end
   end
 
@@ -1423,6 +1533,7 @@ defmodule UniversalProxy.HaLow.Server do
   defp job_tag(:dmesg), do: :dmesg
   defp job_tag({:regdom, _, _}), do: :regdom
   defp job_tag({:net, _}), do: :net
+  defp job_tag({:recover, _}), do: :recover
 
   defp finish_job(%{job: job} = state, result) do
     Process.cancel_timer(job.timer)
@@ -1506,6 +1617,21 @@ defmodule UniversalProxy.HaLow.Server do
   defp apply_result(state, {:regdom, phy, _country}, {:regdom, {:error, reason}}) do
     Logger.warning("HaLow: cannot read #{inspect(phy)} regulatory domain: #{inspect(reason)}")
     put_regdom(state, ok?: true)
+  end
+
+  defp apply_result(state, {:recover, _slot}, {:recover, {:ok, method}}) do
+    token = make_ref()
+    ms = state.status.stall.deadline_ms
+    timer = Process.send_after(self(), {:recovery_deadline, token}, ms)
+    put_stall(state, method: method, deadline: {timer, token})
+  end
+
+  defp apply_result(state, {:recover, _slot}, {:recover, {:error, reason}}) do
+    Logger.error(
+      "HaLow: adapter reset failed (#{inspect(reason)}); giving up until replug/settings"
+    )
+
+    put_stall(state, phase: :stalled)
   end
 
   defp apply_result(state, {:net, op}, {:net, :ok}), do: net_done(state, op)
@@ -1791,7 +1917,7 @@ defmodule UniversalProxy.HaLow.Server do
         drop_status(state)
 
       true ->
-        state = put_status(drop_status(state), key: key)
+        state = put_status(drop_status(state), key: key) |> recovered()
         if state.auto?, do: arm_status(state, state.status.first_ms), else: state
     end
   end
@@ -1809,7 +1935,8 @@ defmodule UniversalProxy.HaLow.Server do
   defp drop_status(state) do
     state = state |> cancel_status_timer() |> kill_status_read()
     for from <- state.status.waiters, do: GenServer.reply(from, :not_running)
-    put_status(state, key: nil, waiters: [], link: nil, stations: nil)
+    state = put_status(state, key: nil, waiters: [], link: nil, stations: nil)
+    put_stall(state, cursor: nil, strikes: 0)
   end
 
   defp arm_status(state, ms) do
@@ -1857,7 +1984,8 @@ defmodule UniversalProxy.HaLow.Server do
     [
       runner: Runner.resolve(kmod_opts(state)),
       daemon_opts: state.daemon_opts,
-      cli_timeout_ms: state.status.cli_timeout_ms
+      cli_timeout_ms: state.status.cli_timeout_ms,
+      dmesg: state.dmesg
     ]
   end
 
@@ -1881,10 +2009,14 @@ defmodule UniversalProxy.HaLow.Server do
           state
       end
 
+    state = check_stall(state, result)
     for from <- state.status.waiters, do: GenServer.reply(from, :ok)
     state = put_status(state, waiters: [])
-    maybe_broadcast(state, before)
-    state
+
+    # A stall just detected is acted on by a pass.
+    if state.status.stall.phase != :ok,
+      do: converge(state, before),
+      else: tap(state, &maybe_broadcast(&1, before))
   end
 
   # A read that could not even start is a failed read: what an earlier one
@@ -1898,6 +2030,78 @@ defmodule UniversalProxy.HaLow.Server do
 
   defp put_status(state, changes),
     do: %{state | status: Map.merge(state.status, Map.new(changes))}
+
+  # -- Stalls --
+
+  # Only a read of the current daemon, with the radio meant to be up, is
+  # judged; the first after each daemon start is the baseline.
+  defp check_stall(
+         %{status: %{key: key, stall: %{phase: :ok} = stall}} = state,
+         {key, %{kernel_log: {:ok, log}}}
+       )
+       when key != nil do
+    scan = Stall.scan(log, stall.cursor, state.scan.adapter)
+    {verdict, strikes} = Stall.judge(scan.evidence, stall.strikes, stall.threshold)
+    state = put_stall(state, cursor: scan.cursor, strikes: strikes)
+    if verdict == :stall, do: stall_detected(state, scan.sample), else: state
+  end
+
+  defp check_stall(state, _result), do: state
+
+  defp stall_detected(state, sample) do
+    stall = state.status.stall
+    now = state.now_fun.()
+    recent = Enum.filter(stall.recoveries, &(now - &1 < stall.window_ms))
+
+    Logger.warning("HaLow: adapter stopped responding (kernel: #{String.slice(sample, 0, 160)})")
+
+    if length(recent) >= stall.max_recoveries do
+      Logger.error(
+        "HaLow: #{length(recent)} adapter resets in #{div(stall.window_ms, 60_000)} min; " <>
+          "giving up until replug/settings"
+      )
+
+      put_stall(state, phase: :stalled, recoveries: recent)
+    else
+      put_stall(state, phase: :pending, recoveries: [now | recent])
+    end
+  end
+
+  defp start_recovery(state, slot) do
+    state = start_job(state, {:recover, slot})
+    if state.job, do: put_stall(state, phase: :recovering, method: nil), else: state
+  end
+
+  # The daemon runs again after a reset.
+  defp recovered(%{status: %{stall: %{phase: :recovering} = stall}} = state) do
+    how = if stall.method == :authorized, do: " (USB re-authorization fallback)", else: ""
+    Logger.info("HaLow: adapter recovered after a reset#{how}")
+    state |> cancel_deadline() |> put_stall(phase: :ok)
+  end
+
+  defp recovered(state), do: state
+
+  # A settings change, or a replug that is not the server's own reset.
+  defp reset_stall(state) do
+    state |> cancel_deadline() |> put_stall(phase: :ok, recoveries: [], strikes: 0)
+  end
+
+  defp replug_stall(%{status: %{stall: %{phase: :recovering}}} = state), do: state
+  defp replug_stall(state), do: reset_stall(state)
+
+  defp cancel_deadline(%{status: %{stall: %{deadline: {timer, _}}}} = state) do
+    Process.cancel_timer(timer)
+    put_stall(state, deadline: nil)
+  end
+
+  defp cancel_deadline(state), do: state
+
+  defp put_stall(state, changes),
+    do: put_status(state, stall: Map.merge(state.status.stall, Map.new(changes)))
+
+  defp radio(:ok), do: :ok
+  defp radio(:stalled), do: {:error, :stalled}
+  defp radio(_pending_or_recovering), do: :recovering
 
   # -- Payload --
 
@@ -1920,6 +2124,7 @@ defmodule UniversalProxy.HaLow.Server do
       mode: view.mode,
       daemon: state.daemon,
       regdom_flapping?: state.regdom.flap.flapping?,
+      radio: radio(state.status.stall.phase),
       network: state.network,
       ap: ap_payload(view, state.status.stations),
       client: client_payload(view, state.net.client_ip, state.status.link),

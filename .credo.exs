@@ -31,7 +31,8 @@
       # fields), so the gate catches regressions without a large unrelated
       # refactor of working GenServers. Lower them as code is reworked.
       # (57: HaLow.Server's `status` map, which holds all of its status
-      # poll's bookkeeping rather than a field per concern.)
+      # poll's and stall recovery's bookkeeping rather than a field per
+      # concern.)
       checks: %{
         extra: [
           {Credo.Check.Refactor.Nesting, [max_nesting: 3]},
