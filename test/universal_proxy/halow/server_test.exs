@@ -9,6 +9,8 @@ defmodule UniversalProxy.HaLow.ServerTest do
 
   @moduletag :tmp_dir
   @pass "correct horse battery"
+  # Job chains (task → result → pass → next task) under a loaded run.
+  @wait 2_000
   @slot "1-1.3"
 
   defmodule Fake do
@@ -49,10 +51,14 @@ defmodule UniversalProxy.HaLow.ServerTest do
         nil ->
           sys = get(:sys)
           File.mkdir_p!(Path.join(sys, "module/morse/parameters"))
-          File.write!(Path.join(sys, "module/morse/parameters/country"), country <> "\n")
+          loaded = get(:loaded_country) || country
+          File.write!(Path.join(sys, "module/morse/parameters/country"), loaded <> "\n")
           put(:regdom, get(:regdom_on_load))
           if get(:netdev_on_load), do: UniversalProxy.HaLow.ServerTest.add_netdev(sys)
           {"", 0}
+
+        :raise ->
+          raise "modprobe fake crashed"
 
         reply ->
           reply
@@ -209,7 +215,7 @@ defmodule UniversalProxy.HaLow.ServerTest do
 
   # Wait for a broadcast payload matching `fun`, collecting every payload
   # seen on the way into the process dictionary (for secret checks).
-  defp await_state(fun, timeout \\ 1_000) do
+  defp await_state(fun, timeout \\ @wait) do
     receive do
       {:halow_state, payload} ->
         Process.put(:payloads, [payload | Process.get(:payloads, [])])
@@ -224,7 +230,7 @@ defmodule UniversalProxy.HaLow.ServerTest do
     ap_mode(ctx)
     server = start_server(ctx)
     :ok = Server.check_now(server)
-    assert_receive {:daemon_pid, :ap, pid}
+    assert_receive {:daemon_pid, :ap, pid}, @wait
     await_state(&(&1.daemon == :running))
     {server, pid}
   end
@@ -258,9 +264,9 @@ defmodule UniversalProxy.HaLow.ServerTest do
     server = start_server(ctx)
     :ok = Server.check_now(server)
 
-    assert_receive {:cmd, "modprobe", ["morse", "country=US"]}
-    assert_receive {:cmd, "dmesg", []}
-    assert_receive {:daemon_spec, :ap, config, dopts}
+    assert_receive {:cmd, "modprobe", ["morse", "country=US"]}, @wait
+    assert_receive {:cmd, "dmesg", []}, @wait
+    assert_receive {:daemon_spec, :ap, config, dopts}, @wait
     assert config.interface == "wlan1"
     assert config.country == "US"
     refute Map.has_key?(config, :bridge)
@@ -303,8 +309,8 @@ defmodule UniversalProxy.HaLow.ServerTest do
     server = start_server(ctx)
     :ok = Server.check_now(server)
 
-    assert_receive {:cmd, "modprobe", ["morse", "country=US"]}
-    assert_receive {:daemon_spec, :client, config, dopts}
+    assert_receive {:cmd, "modprobe", ["morse", "country=US"]}, @wait
+    assert_receive {:daemon_spec, :client, config, dopts}, @wait
     assert config == %{ssid: "up", passphrase: @pass, country: "US"}
     assert dopts[:ifname] == "wlan1"
 
@@ -334,7 +340,7 @@ defmodule UniversalProxy.HaLow.ServerTest do
     # change is made on the module's side).
     File.write!(Path.join(ctx.sys, "module/morse/parameters/country"), "JP\n")
     :ok = Server.check_now(server)
-    assert_receive {:daemon_pid, :ap, _}
+    assert_receive {:daemon_pid, :ap, _}, @wait
     await_state(&(&1.daemon == :running))
 
     assert Fake.events() == [
@@ -352,7 +358,7 @@ defmodule UniversalProxy.HaLow.ServerTest do
     Fake.put(:log, [])
     client_mode(ctx)
 
-    assert_receive {:daemon_pid, :client, _}
+    assert_receive {:daemon_pid, :client, _}, @wait
     await_state(&(&1.mode == :client and &1.daemon == :running))
 
     assert Fake.events() == [
@@ -369,7 +375,7 @@ defmodule UniversalProxy.HaLow.ServerTest do
     refute_received {:daemon_pid, _, _}
 
     ap_mode(ctx, "renamed")
-    assert_receive {:daemon_pid, :ap, _}
+    assert_receive {:daemon_pid, :ap, _}, @wait
     await_state(&(&1.ap.ssid == "renamed"))
   end
 
@@ -390,7 +396,7 @@ defmodule UniversalProxy.HaLow.ServerTest do
     add_adapter(ctx.sys)
     add_netdev(ctx.sys)
     :ok = Server.check_now(server)
-    assert_receive {:daemon_pid, :ap, _}
+    assert_receive {:daemon_pid, :ap, _}, @wait
     await_state(&(&1.present? and &1.daemon == :running))
     # The module stayed loaded across the unplug.
     refute Enum.any?(Fake.events(), &match?({:cmd, "modprobe", _}, &1))
@@ -403,9 +409,9 @@ defmodule UniversalProxy.HaLow.ServerTest do
       capture_log(fn ->
         Process.exit(pid, :kill)
         await_state(&match?({:error, {:exited, :killed}}, &1.daemon))
-        assert_receive {:daemon_pid, :ap, pid2}
+        assert_receive {:daemon_pid, :ap, pid2}, @wait
         Process.exit(pid2, :kill)
-        assert_receive {:daemon_pid, :ap, pid3}
+        assert_receive {:daemon_pid, :ap, pid3}, @wait
         Process.exit(pid3, :kill)
 
         state = await_state(&(&1.daemon == {:error, :crashloop}))
@@ -416,7 +422,7 @@ defmodule UniversalProxy.HaLow.ServerTest do
     assert log =~ "giving up"
 
     ap_mode(ctx, "fixed")
-    assert_receive {:daemon_pid, :ap, _}
+    assert_receive {:daemon_pid, :ap, _}, @wait
     await_state(&(&1.daemon == :running))
   end
 
@@ -427,7 +433,7 @@ defmodule UniversalProxy.HaLow.ServerTest do
     server = start_server(ctx)
     :ok = Server.check_now(server)
 
-    assert_receive {:cmd, "modprobe", _}
+    assert_receive {:cmd, "modprobe", _}, @wait
     await_state(&(&1.daemon == :starting))
     assert %{module: {:loaded, "US"}} = await_state(&(&1.daemon == {:error, :no_netdev}))
     refute_received {:daemon_spec, _, _, _}
@@ -465,7 +471,8 @@ defmodule UniversalProxy.HaLow.ServerTest do
     ap_mode(ctx)
     server = start_server(ctx)
     :ok = Server.check_now(server)
-    assert_receive {:blocked, task}
+    assert_receive {:blocked, task}, @wait
+    assert_received {:cmd, "modprobe", ["morse", "country=US"]}
 
     # A settings change while modprobe is in flight bumps the generation.
     ap_mode(ctx, "newer")
@@ -475,7 +482,7 @@ defmodule UniversalProxy.HaLow.ServerTest do
       send(task, {:release, {"FATAL: boom\n", 1}})
       # The failure belonged to the older generation: dropped, and the
       # pass that follows loads the module again.
-      assert_receive {:cmd, "modprobe", ["morse", "country=US"]}
+      assert_receive {:cmd, "modprobe", ["morse", "country=US"]}, @wait
       await_state(&(&1.daemon == :running))
     end)
 
@@ -488,7 +495,7 @@ defmodule UniversalProxy.HaLow.ServerTest do
     ap_mode(ctx)
     server = start_server(ctx)
     :ok = Server.check_now(server)
-    assert_receive {:blocked, task}
+    assert_receive {:blocked, task}, @wait
 
     assert %{daemon: :starting, present?: true} = Server.get_state(server)
 
@@ -526,7 +533,7 @@ defmodule UniversalProxy.HaLow.ServerTest do
     log =
       capture_log(fn ->
         :ok = Server.check_now(server)
-        assert_receive {:daemon_pid, :ap, _}
+        assert_receive {:daemon_pid, :ap, _}, @wait
         await_state(&(&1.daemon == :running))
       end)
 
@@ -549,7 +556,7 @@ defmodule UniversalProxy.HaLow.ServerTest do
 
     send(server, :poll)
     _ = Server.get_state(server)
-    assert_receive {:cmd, "iw", ["phy", "phy0", "reg", "get"]}
+    assert_receive {:cmd, "iw", ["phy", "phy0", "reg", "get"]}, @wait
     refute_receive {:daemon_pid, _, _}, 50
     assert Process.alive?(pid)
 
@@ -557,7 +564,7 @@ defmodule UniversalProxy.HaLow.ServerTest do
 
     capture_log(fn ->
       send(server, :poll)
-      assert_receive {:daemon_pid, :ap, pid2}
+      assert_receive {:daemon_pid, :ap, pid2}, @wait
       assert pid2 != pid
     end)
 
@@ -590,10 +597,284 @@ defmodule UniversalProxy.HaLow.ServerTest do
     log =
       capture_log(fn ->
         :ok = Server.check_now(server)
-        assert_receive {:daemon_pid, :ap, _}
+        assert_receive {:daemon_pid, :ap, _}, @wait
         await_state(&(&1.daemon == :running))
       end)
 
     assert log =~ "cannot read"
+  end
+
+  describe "retries, guards and job results" do
+    test "a module error is retried after :retry_interval", ctx do
+      Fake.put(:modprobe_reply, {"FATAL: busy\n", 1})
+      add_adapter(ctx.sys)
+      ap_mode(ctx)
+      server = start_server(ctx, retry_interval: 50)
+
+      capture_log(fn ->
+        :ok = Server.check_now(server)
+        await_state(&match?({:error, {:module, _}}, &1.daemon))
+        assert_received {:cmd, "modprobe", _}
+
+        # Not retried before the interval, then retried and recovered.
+        Fake.put(:modprobe_reply, nil)
+        refute_receive {:cmd, "modprobe", _}, 20
+        assert_receive {:cmd, "modprobe", ["morse", "country=US"]}, @wait
+        await_state(&(&1.daemon == :running))
+      end)
+    end
+
+    test "a module that keeps reporting another country is one load, then an error", ctx do
+      # The module accepts country=US but reports JP: loading again would loop.
+      Fake.put(:loaded_country, "JP")
+      add_adapter(ctx.sys)
+      ap_mode(ctx)
+      server = start_server(ctx, debounce_ms: 1)
+
+      log =
+        capture_log(fn ->
+          :ok = Server.check_now(server)
+          await_state(&match?({:error, {:module, {:country_mismatch, "JP"}}}, &1.daemon))
+
+          # The load's own uevents must not reset the guard.
+          send(server, %PropertyTable.Event{property: ["devices", "virtual", "net", "wlan1"]})
+          Process.sleep(20)
+          :ok = Server.check_now(server)
+        end)
+
+      assert log =~ "reports JP"
+      assert Enum.count(Fake.events(), &match?({:cmd, "modprobe", _}, &1)) == 1
+      refute Enum.any?(Fake.events(), &match?({:cmd, "rmmod", _}, &1))
+      assert %{daemon: {:error, {:module, {:country_mismatch, "JP"}}}} = Server.get_state(server)
+    end
+
+    test "a hotplug event during a module load keeps the load's result", ctx do
+      Fake.put(:block, "modprobe")
+      add_adapter(ctx.sys)
+      ap_mode(ctx)
+      server = start_server(ctx, debounce_ms: 1)
+      :ok = Server.check_now(server)
+      assert_receive {:blocked, task}, @wait
+
+      send(server, %PropertyTable.Event{property: ["devices", "virtual", "net", "wlan1"]})
+      Process.sleep(20)
+      _ = Server.get_state(server)
+
+      log =
+        capture_log(fn ->
+          send(task, {:release, {"FATAL: boom\n", 1}})
+          await_state(&match?({:error, {:module, {1, "FATAL: boom"}}}, &1.daemon))
+        end)
+
+      # Reported, and not retried at once (retry_interval: 0 disables it).
+      assert log =~ "failed"
+      :ok = Server.check_now(server)
+      assert Enum.count(Fake.events(), &match?({:cmd, "modprobe", _}, &1)) == 1
+    end
+
+    test "a superseded successful load still counts as loaded", ctx do
+      Fake.put(:block, "modprobe")
+      add_adapter(ctx.sys)
+      ap_mode(ctx)
+      server = start_server(ctx)
+      :ok = Server.check_now(server)
+      assert_receive {:blocked, task}, @wait
+
+      ap_mode(ctx, "newer")
+      _ = Server.get_state(server)
+
+      log =
+        capture_log(fn ->
+          # What the blocked modprobe did, before it reports back.
+          File.mkdir_p!(Path.join(ctx.sys, "module/morse/parameters"))
+          File.write!(Path.join(ctx.sys, "module/morse/parameters/country"), "US\n")
+          add_netdev(ctx.sys)
+          send(task, {:release, {"", 0}})
+          await_state(&(&1.daemon == :running and &1.ap.ssid == "newer"))
+        end)
+
+      refute log =~ "failed"
+      assert Enum.count(Fake.events(), &match?({:cmd, "modprobe", _}, &1)) == 1
+      assert {:cmd, "dmesg", []} in Fake.events()
+    end
+
+    test "a crashed job is an error, not a wedge", ctx do
+      Fake.put(:modprobe_reply, :raise)
+      add_adapter(ctx.sys)
+      ap_mode(ctx)
+      server = start_server(ctx)
+
+      capture_log(fn ->
+        :ok = Server.check_now(server)
+        await_state(&match?({:error, {:module, {:crashed, _}}}, &1.daemon))
+      end)
+
+      assert %{daemon: {:error, {:module, {:crashed, _}}}} = Server.get_state(server)
+    end
+
+    test "a daemon_fun error backs off and retries", ctx do
+      test = self()
+      Agent.start_link(fn -> 0 end, name: :halow_daemon_fun_calls)
+
+      daemon_fun = fn mode, _config, dopts ->
+        case Agent.get_and_update(:halow_daemon_fun_calls, &{&1, &1 + 1}) do
+          0 ->
+            {:error, :render_failed}
+
+          _ ->
+            {:ok,
+             %{
+               id: :fake_daemon,
+               start: {FakeDaemon, :start_link, [test, mode, dopts[:log_fun]]},
+               restart: :temporary
+             }}
+        end
+      end
+
+      add_adapter(ctx.sys)
+      ap_mode(ctx)
+      server = start_server(ctx, daemon_fun: daemon_fun)
+
+      capture_log(fn ->
+        :ok = Server.check_now(server)
+        await_state(&(&1.daemon == {:error, :render_failed}))
+        assert_receive {:daemon_pid, :ap, _}, @wait
+        await_state(&(&1.daemon == :running))
+      end)
+    end
+
+    test "a daemon that ran past :fast_failure_ms resets the crash count", ctx do
+      clock = start_supervised!({Agent, fn -> 0 end}, id: :clock)
+      now_fun = fn -> Agent.get(clock, & &1) end
+      add_adapter(ctx.sys)
+      ap_mode(ctx)
+      server = start_server(ctx, now_fun: now_fun, fast_failure_ms: 1_000, max_fast_failures: 2)
+      :ok = Server.check_now(server)
+      assert_receive {:daemon_pid, :ap, pid}, @wait
+      _ = Server.get_state(server)
+
+      capture_log(fn ->
+        # Crashes far apart are never a crashloop.
+        pid =
+          Enum.reduce(1..3, pid, fn _, pid ->
+            Agent.update(clock, &(&1 + 5_000))
+            Process.exit(pid, :kill)
+            assert_receive {:daemon_pid, :ap, next}, @wait
+            # The server reads the clock right after the child starts.
+            _ = Server.get_state(server)
+            next
+          end)
+
+        # A quick one right after a slow one makes two in a row.
+        Process.exit(pid, :kill)
+        await_state(&(&1.daemon == {:error, :crashloop}))
+      end)
+    end
+
+    test "log lines from a stopped daemon are not kept", ctx do
+      {server, _pid} = running_ap(ctx)
+      assert_received {:daemon_spec, :ap, _, dopts}
+      :ok = Settings.put(ctx.settings, %{mode: :off})
+      await_state(&(&1.daemon == :stopped))
+
+      dopts[:log_fun].("late line")
+      _ = Server.get_state(server)
+      refute "late line" in :sys.get_state(server).log_tail
+    end
+
+    test "rendered configs are removed at start and when the daemon stops", ctx do
+      run_dir = Path.join(ctx.sys, "run")
+      File.mkdir_p!(run_dir)
+      stale = Path.join(run_dir, "wpa_supplicant.conf")
+      File.write!(stale, "sae_password=old")
+      test = self()
+
+      daemon_fun = fn mode, _config, dopts ->
+        File.write!(Path.join(run_dir, "hostapd.conf"), "sae_password=x")
+
+        {:ok,
+         %{
+           id: :fake_daemon,
+           start: {FakeDaemon, :start_link, [test, mode, dopts[:log_fun]]},
+           restart: :temporary
+         }}
+      end
+
+      add_adapter(ctx.sys)
+      ap_mode(ctx)
+      server = start_server(ctx, daemon_fun: daemon_fun, daemon_opts: [run_dir: run_dir])
+      refute File.exists?(stale)
+
+      :ok = Server.check_now(server)
+      await_state(&(&1.daemon == :running))
+      assert File.exists?(Path.join(run_dir, "hostapd.conf"))
+
+      :ok = Settings.put(ctx.settings, %{mode: :off})
+      await_state(&(&1.daemon == :stopped))
+      refute File.exists?(Path.join(run_dir, "hostapd.conf"))
+    end
+
+    test "an idle pass makes no daemon-supervisor calls after the first sweep", ctx do
+      server = start_server(ctx, daemon_supervisor: :halow_no_such_supervisor)
+
+      first = capture_log(fn -> :ok = Server.check_now(server) end)
+      assert first =~ "which exited"
+
+      again = capture_log(fn -> :ok = Server.check_now(server) end)
+      refute again =~ "exited"
+    end
+
+    test "a radio that keeps drifting is reported as flapping and reloads back off", ctx do
+      clock = start_supervised!({Agent, fn -> 0 end}, id: :clock)
+      now_fun = fn -> Agent.get(clock, & &1) end
+
+      {server, _pid} =
+        (fn ->
+           add_adapter(ctx.sys)
+           ap_mode(ctx)
+
+           server =
+             start_server(ctx,
+               now_fun: now_fun,
+               regdom_flap_max: 1,
+               regdom_flap_backoff_ms: 10_000
+             )
+
+           :ok = Server.check_now(server)
+           assert_receive {:daemon_pid, :ap, pid}, @wait
+           await_state(&(&1.daemon == :running))
+           {server, pid}
+         end).()
+
+      drift = fn ->
+        Agent.update(clock, &(&1 + 1_000))
+        Fake.put(:regdom, "00")
+        send(server, :poll)
+      end
+
+      capture_log(fn ->
+        # Two drift reloads within the window: flapping.
+        for _ <- 1..2 do
+          drift.()
+          assert_receive {:daemon_pid, :ap, _}, @wait
+        end
+
+        assert %{regdom_flapping?: true} = await_state(& &1.regdom_flapping?)
+
+        # A third drift inside the backoff is served through, no reload.
+        Fake.put(:log, [])
+        drift.()
+        assert_receive {:cmd, "iw", _}, @wait
+        _ = Server.get_state(server)
+        refute_receive {:daemon_pid, :ap, _}, 50
+        refute {:cmd, "rmmod", ["morse"]} in Fake.events()
+        assert %{daemon: :running} = Server.get_state(server)
+
+        # Once the backoff has passed, it reloads again.
+        Agent.update(clock, &(&1 + 10_000))
+        drift.()
+        assert_receive {:daemon_pid, :ap, _}, @wait
+      end)
+    end
   end
 end

@@ -23,7 +23,9 @@ defmodule UniversalProxy.HaLow.Server do
     4. Netdev (`morse_usb` driver): absent → wait, re-checking every
        `:netdev_retry_ms` up to `:netdev_retries` times, then
        `{:error, :no_netdev}` (cleared by a hotplug event or a settings
-       change).
+       change). A module just (re)loaded with the country that still
+       reports another is `{:error, {:module, {:country_mismatch, cc}}}`
+       rather than another reload.
     5. Failsafe, once per module load: `dmesg` through the runner,
        `Probe.parse_failsafe/1`. A failsafe chip is still started, with
        `failsafe?: true` in the state.
@@ -32,8 +34,15 @@ defmodule UniversalProxy.HaLow.Server do
        domain is read. One that drifted from the country (a global user
        hint such as VintageNet's `country=00`) stops the daemon and
        reloads the module, once; still wrong after that reload is
-       `{:error, {:module, {:regdom_mismatch, cc}}}` until the settings
-       change. An unreadable domain is logged and does not hold the daemon.
+       `{:error, {:module, {:regdom_mismatch, cc}}}`. Like every module
+       error it is re-checked after `:retry_interval` (the domain is read
+       again, without another reload) and cleared by a settings change or
+       a replug. An unreadable domain is logged and does not hold the
+       daemon. A radio that keeps drifting — more than
+       `:regdom_flap_max` reloads within `:regdom_flap_window_ms` — is
+       reported as `regdom_flapping?: true`, and from then on reloaded at
+       most once per `:regdom_flap_backoff_ms`; the daemon keeps running
+       in between.
     7. Network shape (`apply_network/2`) — a no-op until bridging and
        client addressing land; it runs before the daemon starts.
     8. Daemon: the wanted daemon is identified by a fingerprint of
@@ -43,11 +52,14 @@ defmodule UniversalProxy.HaLow.Server do
 
   `modprobe`/`rmmod`/`dmesg`/`iw` run in a `Task.Supervisor.async_nolink/2`
   task, one at a time, so a slow module load never blocks `get_state/1`.
-  Every job carries the generation it was started in; settings changes
-  and hotplug events bump the generation, and a result from an older
-  generation is dropped (only a successful module load still resets the
-  failsafe check, because the module did get loaded). A pass always
-  follows a job.
+  Every job carries the generation it was started in; a settings change
+  bumps the generation, and a result from an older generation is dropped
+  (only a successful module load still resets the failsafe check,
+  because the module did get loaded). Hotplug events do not: the jobs
+  themselves cause them (`modprobe`/`rmmod` add and remove the netdev),
+  so an event only clears the netdev wait and triggers a pass once the
+  job is done. A netdev that changed under the pass re-checks the
+  regulatory domain. A pass always follows a job.
 
   ## Daemon crashes
 
@@ -63,6 +75,10 @@ defmodule UniversalProxy.HaLow.Server do
   `last_log` in the state is the last lines a daemon printed before it
   last exited (lines are kept live but published only at exit, so log
   output never drives broadcasts).
+
+  The rendered config holds the passphrase, so it only exists while its
+  daemon does: it is deleted whenever the daemon stops or exits (every
+  start renders it again), and stale ones are deleted at start.
 
   ## State broadcast
 
@@ -84,7 +100,8 @@ defmodule UniversalProxy.HaLow.Server do
     * `:poll_interval`, `:fallback_poll_interval`, `:debounce_ms`,
       `:netdev_retries`, `:netdev_retry_ms`, `:retry_interval`,
       `:backoff_base_ms`, `:backoff_max_ms`, `:fast_failure_ms`,
-      `:max_fast_failures`, `:log_lines`.
+      `:max_fast_failures`, `:log_lines`, `:regdom_flap_max`,
+      `:regdom_flap_window_ms`, `:regdom_flap_backoff_ms`.
     * `:subscribe_uevents?` — `false` skips the uevent subscription.
     * `:start_timer` — `false` disables the initial pass and the poll;
       tests drive passes with `check_now/1`.
@@ -120,6 +137,9 @@ defmodule UniversalProxy.HaLow.Server do
   @fast_failure_ms 30_000
   @max_fast_failures 5
   @log_lines 20
+  @regdom_flap_max 3
+  @regdom_flap_window_ms 600_000
+  @regdom_flap_backoff_ms 300_000
 
   @type daemon :: :stopped | :starting | :running | {:error, term()}
 
@@ -133,6 +153,7 @@ defmodule UniversalProxy.HaLow.Server do
           failsafe?: boolean(),
           mode: Settings.mode(),
           daemon: daemon(),
+          regdom_flapping?: boolean(),
           network: :none,
           ap: map() | nil,
           client: map() | nil,
@@ -178,20 +199,36 @@ defmodule UniversalProxy.HaLow.Server do
             view: nil,
             module_error: nil,
             retry_timer: nil,
-            verify_country: nil,
+            # Successful module (re)loads since the country last read right:
+            # a mismatch after one is an error, not another reload.
+            module_loads: 0,
             netdev_timer: nil,
             netdev_attempts: 0,
             netdev_error?: false,
             failsafe_checked?: false,
             failsafe?: false,
             regdom_ok?: false,
-            regdom_reloads: 0,
+            # Drift reloads: since the domain last read right (`reloads`),
+            # flapping limits, monotonic times of recent ones and the last.
+            flap: %{
+              reloads: 0,
+              max: @regdom_flap_max,
+              window_ms: @regdom_flap_window_ms,
+              backoff_ms: @regdom_flap_backoff_ms,
+              drifts: [],
+              reload_at: nil,
+              flapping?: false
+            },
             network: :none,
             daemon: :stopped,
             daemon_pid: nil,
             daemon_ref: nil,
             daemon_fp: nil,
             daemon_started_at: nil,
+            # Whether the daemon supervisor still needs a sweep for
+            # children this server lost track of (once after start, and
+            # after a start_child that failed oddly).
+            sweep?: true,
             backoff_timer: nil,
             fast_failures: 0,
             crashloop?: false,
@@ -236,6 +273,7 @@ defmodule UniversalProxy.HaLow.Server do
       failsafe?: false,
       mode: :off,
       daemon: :stopped,
+      regdom_flapping?: false,
       network: :none,
       ap: nil,
       client: nil,
@@ -273,6 +311,15 @@ defmodule UniversalProxy.HaLow.Server do
       fast_failure_ms: Keyword.get(opts, :fast_failure_ms, @fast_failure_ms),
       max_fast_failures: Keyword.get(opts, :max_fast_failures, @max_fast_failures),
       log_lines: Keyword.get(opts, :log_lines, @log_lines),
+      flap: %{
+        reloads: 0,
+        max: Keyword.get(opts, :regdom_flap_max, @regdom_flap_max),
+        window_ms: Keyword.get(opts, :regdom_flap_window_ms, @regdom_flap_window_ms),
+        backoff_ms: Keyword.get(opts, :regdom_flap_backoff_ms, @regdom_flap_backoff_ms),
+        drifts: [],
+        reload_at: nil,
+        flapping?: false
+      },
       supported?: Keyword.get(opts, :supported?, true),
       subscribe_uevents?: Keyword.get(opts, :subscribe_uevents?, true),
       auto?: Keyword.get(opts, :start_timer, true),
@@ -280,6 +327,7 @@ defmodule UniversalProxy.HaLow.Server do
     }
 
     subscribe_settings(state)
+    remove_configs(state)
 
     if state.auto? do
       interval =
@@ -317,7 +365,8 @@ defmodule UniversalProxy.HaLow.Server do
       state
       |> bump()
       |> cancel_backoff()
-      |> Map.merge(%{crashloop?: false, fast_failures: 0, regdom_reloads: 0})
+      |> Map.merge(%{crashloop?: false, fast_failures: 0, module_loads: 0})
+      |> then(&%{&1 | flap: %{&1.flap | reloads: 0}})
 
     {:noreply, converge(next, payload(state))}
   end
@@ -331,8 +380,11 @@ defmodule UniversalProxy.HaLow.Server do
       else: {:noreply, state}
   end
 
+  # No generation bump: an in-flight job's result stays valid (the job
+  # itself is the likely source of the event), and the pass runs after it.
   def handle_info(:check_hotplug, state) do
-    {:noreply, converge(bump(%{state | hotplug_pending: false}), payload(state))}
+    next = %{state | hotplug_pending: false, netdev_error?: false, netdev_attempts: 0}
+    {:noreply, converge(next, payload(state))}
   end
 
   # A poll also re-verifies the regulatory domain under a running daemon.
@@ -435,6 +487,8 @@ defmodule UniversalProxy.HaLow.Server do
         do: state,
         else: %{state | failsafe_checked?: false, failsafe?: false, regdom_ok?: false}
 
+    state = if scan.netdev != state.scan.netdev, do: %{state | regdom_ok?: false}, else: state
+
     %{state | scan: scan}
   end
 
@@ -454,10 +508,9 @@ defmodule UniversalProxy.HaLow.Server do
       not scan.module_loaded? ->
         state |> stop_daemon() |> start_job({:load, settings.country})
 
-      country_mismatch?(scan.country, settings.country) and
-          state.verify_country == settings.country ->
-        # Just loaded with this country and it still reads differently:
-        # reloading again would loop.
+      country_mismatch?(scan.country, settings.country) and state.module_loads > 0 ->
+        # Loaded with this country since it last read right, and it still
+        # reads differently: reloading again would loop.
         Logger.error(
           "HaLow: morse loaded with country=#{settings.country} reports #{scan.country}"
         )
@@ -471,7 +524,7 @@ defmodule UniversalProxy.HaLow.Server do
         state |> stop_daemon() |> start_job({:reload, settings.country})
 
       true ->
-        converge_netdev(%{state | verify_country: nil}, settings)
+        converge_netdev(%{state | module_loads: 0}, settings)
     end
   end
 
@@ -591,7 +644,8 @@ defmodule UniversalProxy.HaLow.Server do
 
       {:error, reason} ->
         Logger.error("HaLow: #{daemon_name(mode)} failed to start: #{inspect(reason)}")
-        record_failure(%{state | daemon_started_at: nil}, reason)
+        # A start that failed half-way may have left a child behind.
+        record_failure(%{state | daemon_started_at: nil, sweep?: true}, reason)
     end
   end
 
@@ -613,8 +667,11 @@ defmodule UniversalProxy.HaLow.Server do
         daemon_ref: nil,
         daemon_fp: nil,
         regdom_ok?: false,
+        log_token: nil,
         last_log: Enum.reverse(state.log_tail)
     }
+
+    remove_configs(next)
 
     scan = scan(next)
 
@@ -652,6 +709,9 @@ defmodule UniversalProxy.HaLow.Server do
   # The monitored child first, then anything else left under the daemon
   # supervisor: nothing else runs there, so a survivor is a daemon this
   # server lost track of.
+  # Supervisor calls only when there is something to stop.
+  defp stop_daemon(%{daemon_pid: nil, sweep?: false} = state), do: state
+
   defp stop_daemon(state) do
     if state.daemon_ref, do: Process.demonitor(state.daemon_ref, [:flush])
 
@@ -665,7 +725,25 @@ defmodule UniversalProxy.HaLow.Server do
     end
 
     sweep_daemons(state)
-    %{state | daemon_pid: nil, daemon_ref: nil, daemon_fp: nil, daemon_started_at: nil}
+    remove_configs(state)
+
+    %{
+      state
+      | daemon_pid: nil,
+        daemon_ref: nil,
+        daemon_fp: nil,
+        daemon_started_at: nil,
+        log_token: nil,
+        sweep?: false
+    }
+  end
+
+  # The rendered configs hold the passphrase; every start renders its own.
+  defp remove_configs(state) do
+    for path <- [Hostapd.conf_path(state.daemon_opts), Supplicant.conf_path(state.daemon_opts)],
+        do: File.rm(path)
+
+    :ok
   end
 
   defp sweep_daemons(state) do
@@ -797,20 +875,48 @@ defmodule UniversalProxy.HaLow.Server do
   end
 
   defp apply_result(state, {:regdom, _phy, _country}, {:regdom, :ok}),
-    do: %{state | regdom_ok?: true, regdom_reloads: 0}
+    do: prune_drifts(%{state | regdom_ok?: true, flap: %{state.flap | reloads: 0}})
 
   defp apply_result(state, {:regdom, phy, country}, {:regdom, {:mismatch, current}}) do
-    if state.regdom_reloads >= 1 do
-      Logger.error("HaLow: #{phy} regulatory domain is #{inspect(current)} after a reload")
-      state |> stop_daemon() |> set_module_error({:regdom_mismatch, current})
-    else
-      Logger.warning(
-        "HaLow: #{phy} regulatory domain is #{inspect(current)}, not #{country}; reloading morse"
-      )
+    state = prune_drifts(state)
 
-      %{state | regdom_reloads: state.regdom_reloads + 1}
-      |> stop_daemon()
-      |> start_job({:reload, country})
+    cond do
+      state.flap.reloads >= 1 ->
+        Logger.error("HaLow: #{phy} regulatory domain is #{inspect(current)} after a reload")
+        state |> stop_daemon() |> set_module_error({:regdom_mismatch, current})
+
+      state.flap.flapping? and state.daemon_pid != nil and drift_backoff?(state.flap, state) ->
+        # Keeps drifting: serve on until the backed-off reload is due.
+        Logger.warning(
+          "HaLow: #{phy} regulatory domain keeps drifting (#{inspect(current)}); " <>
+            "next reload in at most #{div(state.flap.backoff_ms, 1000)} s"
+        )
+
+        %{state | regdom_ok?: true}
+
+      true ->
+        Logger.warning(
+          "HaLow: #{phy} regulatory domain is #{inspect(current)}, not #{country}; reloading morse"
+        )
+
+        now = state.now_fun.()
+        drifts = [now | state.flap.drifts]
+        flapping? = length(drifts) > state.flap.max
+
+        if flapping? and not state.flap.flapping?,
+          do: Logger.error("HaLow: #{phy} regulatory domain is flapping; backing off reloads")
+
+        flap = %{
+          state.flap
+          | reloads: state.flap.reloads + 1,
+            drifts: drifts,
+            reload_at: now,
+            flapping?: flapping?
+        }
+
+        %{state | flap: flap}
+        |> stop_daemon()
+        |> start_job({:reload, country})
     end
   end
 
@@ -819,22 +925,40 @@ defmodule UniversalProxy.HaLow.Server do
     %{state | regdom_ok?: true}
   end
 
-  defp apply_stale(state, {:module, :ok}),
-    do: %{state | failsafe_checked?: false, failsafe?: false, verify_country: nil}
+  # Superseded by a settings change; what the module did still happened.
+  defp apply_stale(state, {:module, :ok}) do
+    Logger.info("HaLow: morse module loaded (superseded)")
+    %{state | failsafe_checked?: false, failsafe?: false, regdom_ok?: false}
+  end
+
+  defp apply_stale(state, {:module, {:error, reason}}) do
+    Logger.warning("HaLow: superseded module change failed: #{inspect(reason)}")
+    state
+  end
 
   defp apply_stale(state, _result), do: state
 
-  defp module_loaded(state, {_, country}) do
+  defp module_loaded(state, _kind) do
     %{
       state
       | failsafe_checked?: false,
         failsafe?: false,
         regdom_ok?: false,
-        verify_country: country,
+        module_loads: state.module_loads + 1,
         netdev_attempts: 0,
         netdev_error?: false
     }
   end
+
+  # Drift reloads older than the window no longer count.
+  defp prune_drifts(%{flap: flap} = state) do
+    now = state.now_fun.()
+    drifts = Enum.filter(flap.drifts, &(now - &1 < flap.window_ms))
+    %{state | flap: %{flap | drifts: drifts, flapping?: length(drifts) > flap.max}}
+  end
+
+  defp drift_backoff?(%{reload_at: nil}, _state), do: false
+  defp drift_backoff?(flap, state), do: state.now_fun.() - flap.reload_at < flap.backoff_ms
 
   defp set_module_error(state, reason) do
     state = cancel_retry(state)
@@ -860,7 +984,6 @@ defmodule UniversalProxy.HaLow.Server do
       | gen: state.gen + 1,
         regdom_ok?: false,
         module_error: nil,
-        verify_country: nil,
         netdev_error?: false,
         netdev_attempts: 0
     }
@@ -958,6 +1081,7 @@ defmodule UniversalProxy.HaLow.Server do
       failsafe?: state.failsafe?,
       mode: view.mode,
       daemon: state.daemon,
+      regdom_flapping?: state.flap.flapping?,
       network: state.network,
       ap: ap_payload(view),
       client: client_payload(view),
