@@ -58,12 +58,9 @@ defmodule UniversalProxy.HaLow.Daemon do
     end
   end
 
-  @doc """
-  The `PATH` value for a daemon: the directory holding `morse_cli` (when
-  found) first, then the standard directories, without duplicates.
-  """
-  @spec path_env(keyword()) :: String.t()
-  def path_env(opts) do
+  # The `PATH` value for a daemon: the directory holding `morse_cli` (when
+  # found) first, then the standard directories, without duplicates.
+  defp path_env(opts) do
     morse_dir =
       case find("morse_cli", opts) do
         nil -> []
@@ -127,9 +124,7 @@ defmodule UniversalProxy.HaLow.Daemon do
     end
   end
 
-  @doc false
-  @spec scrub(String.t(), [String.t()]) :: String.t()
-  def scrub(line, redact) do
+  defp scrub(line, redact) do
     line = if String.valid?(line), do: line, else: String.replace_invalid(line)
     Enum.reduce(redact, line, &String.replace(&2, &1, "***"))
   end
