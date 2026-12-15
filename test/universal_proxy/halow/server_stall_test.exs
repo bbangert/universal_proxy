@@ -263,6 +263,41 @@ defmodule UniversalProxy.HaLow.ServerStallTest do
     assert disable(ctx) == "0"
     refute File.exists?(marker(ctx))
     assert %{daemon: :stopped} = Server.get_state(server)
+
+    # The port back on, the adapter re-enumerates: still the server's own
+    # reset, not a replug, so the radio stays given up.
+    add_adapter(ctx.sys)
+    :ok = Server.check_now(server)
+
+    assert %{present?: true, radio: {:error, :stalled}, daemon: :stopped} =
+             Server.get_state(server)
+
+    refute_received {:daemon_pid, _, _}
+
+    # A physical replug after that clears it.
+    remove_adapter(ctx.sys)
+    :ok = Server.check_now(server)
+    add_adapter(ctx.sys)
+    :ok = Server.check_now(server)
+    assert_receive {:daemon_pid, :ap, _}, 2_000
+    await_state(&(&1.daemon == :running and &1.radio == :ok))
+  end
+
+  test "a settings change during a reset that then hangs: the deadline still reports it", ctx do
+    {_server, cycle} = held_reset(ctx, :ap, recovery_deadline_ms: 300)
+
+    log =
+      capture_log(fn ->
+        ap_mode(ctx, "renamed")
+        await_state(&(&1.ap.ssid == "renamed" and &1.radio == :ok))
+        assert %{daemon: :stopped} = await_state(&(&1.radio == {:error, :stalled}))
+      end)
+
+    assert log =~ "did not come back"
+
+    ref = Process.monitor(cycle)
+    send(cycle, :release)
+    assert_receive {:DOWN, ^ref, :process, ^cycle, :normal}, 2_000
   end
 
   test "a reset that raises still switches the port back on", ctx do

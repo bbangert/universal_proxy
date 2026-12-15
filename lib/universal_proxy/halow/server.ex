@@ -448,7 +448,10 @@ defmodule UniversalProxy.HaLow.Server do
                 phase: :ok,
                 method: nil,
                 recoveries: [],
-                deadline: nil
+                deadline: nil,
+                # The last reset left the adapter off the bus: its coming
+                # back is that reset's own re-enumeration, not a replug.
+                away?: false
               }
             }
 
@@ -806,7 +809,9 @@ defmodule UniversalProxy.HaLow.Server do
       ) do
     state = put_stall(state, deadline: nil)
 
-    if state.status.stall.phase == :recovering do
+    # A reset still in flight counts even after a settings change cleared
+    # the phase: it holds the daemon down until it ends.
+    if state.status.stall.phase == :recovering or state.status.stall.cycle != nil do
       Logger.error(
         "HaLow: adapter did not come back after a reset; giving up until replug/settings"
       )
@@ -2088,18 +2093,16 @@ defmodule UniversalProxy.HaLow.Server do
 
     case safe(fn -> Task.Supervisor.start_child(state.status.stall.supervisor, fun) end, :reset) do
       {:ok, pid} ->
-        timer =
-          Process.send_after(self(), {:recovery_deadline, token}, state.status.stall.deadline_ms)
-
-        %{
-          put_stall(state,
+        state =
+          state
+          |> put_stall(
             phase: :recovering,
             method: nil,
-            cycle: %{token: token, ref: Process.monitor(pid)},
-            deadline: {timer, token}
+            cycle: %{token: token, ref: Process.monitor(pid)}
           )
-          | daemon: :stopped
-        }
+          |> arm_deadline()
+
+        %{state | daemon: :stopped}
 
       # Failed like a reset that ran: given up, never retried by the very
       # pass that `reset_done/2` runs (a `:pending` phase would re-enter here).
@@ -2136,14 +2139,14 @@ defmodule UniversalProxy.HaLow.Server do
           state |> cancel_deadline() |> put_stall(phase: :stalled)
 
         _ ->
-          state
+          cancel_deadline(state)
       end
 
     # The adapter's own disappearance is absorbed here, so the next scan
-    # does not read it as a replug.
+    # does not read it as a replug; nor its coming back, if it is still away.
     adapter = scan(state).adapter
     state = %{state | scan: state.scan |> Map.put(:adapter, adapter) |> Map.delete(:removed?)}
-    converge(sweep_port(state), before)
+    converge(sweep_port(put_stall(state, away?: adapter == nil)), before)
   end
 
   defp port_marker(state), do: Path.join(Daemon.run_dir(state.daemon_opts), "usb_port_reset")
@@ -2176,16 +2179,38 @@ defmodule UniversalProxy.HaLow.Server do
 
   defp recovered(state), do: state
 
-  # A settings change, or a replug that is not the server's own reset.
+  # A settings change, or a replug that is not the server's own reset. A
+  # reset in flight keeps (or regains) its deadline, so one that hangs is
+  # still reported.
   defp reset_stall(state) do
-    state |> cancel_deadline() |> put_stall(phase: :ok, recoveries: [], strikes: 0)
+    state = put_stall(state, phase: :ok, recoveries: [], strikes: 0, away?: false)
+
+    case state.status.stall do
+      %{cycle: nil} -> cancel_deadline(state)
+      %{deadline: nil} -> arm_deadline(state)
+      _ -> state
+    end
   end
 
   # The adapter leaving and coming back under the server's own reset is
   # not a replug.
   defp replug_stall(%{status: %{stall: %{phase: :recovering}}} = state), do: state
   defp replug_stall(%{status: %{stall: %{cycle: cycle}}} = state) when cycle != nil, do: state
+
+  defp replug_stall(%{status: %{stall: %{away?: true}}} = state),
+    do: put_stall(state, away?: false)
+
   defp replug_stall(state), do: reset_stall(state)
+
+  defp arm_deadline(state) do
+    state = cancel_deadline(state)
+    token = make_ref()
+
+    timer =
+      Process.send_after(self(), {:recovery_deadline, token}, state.status.stall.deadline_ms)
+
+    put_stall(state, deadline: {timer, token})
+  end
 
   defp cancel_deadline(%{status: %{stall: %{deadline: {timer, _}}}} = state) do
     Process.cancel_timer(timer)

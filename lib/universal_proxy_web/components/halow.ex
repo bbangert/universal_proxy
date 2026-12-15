@@ -101,13 +101,14 @@ defmodule UniversalProxyWeb.Components.HaLow do
         }
 
   @doc """
-  The status derived from a state payload. Precedence: a stalled or
-  recovering radio (the adapter drops off the bus while it is reset),
+  The status derived from a state payload. Precedence: a stalled radio
+  whose adapter is plugged in, a recovering one (the adapter drops off
+  the bus while it is reset),
   adapter absent, off, daemon error, network error, failsafe, blocked, waiting for the
   bridge, starting/stopped, then running (AP or client).
   """
   @spec status(map()) :: status()
-  def status(%{radio: {:error, :stalled}}),
+  def status(%{radio: {:error, :stalled}, present?: true}),
     do:
       status(
         "Not responding",
