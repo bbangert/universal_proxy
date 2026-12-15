@@ -271,8 +271,8 @@ defmodule UniversalProxy.HaLow.NetworkTest do
     # FakeNet `model: true`: a configure during :reconfiguring exits like
     # VintageNet 0.13.14, and removing br0 re-runs each port's config
     # (present nil -> true) as early as possible.
-    defp model(props \\ FakeNet.ethernet("eth0", @mac)) do
-      agent = start_supervised!({FakeNet, model: true, props: props})
+    defp model(props \\ FakeNet.ethernet("eth0", @mac), extra \\ []) do
+      agent = start_supervised!({FakeNet, [model: true, props: props] ++ extra})
       {agent, FakeNet.opts(agent)}
     end
 
@@ -353,6 +353,18 @@ defmodule UniversalProxy.HaLow.NetworkTest do
       assert :ok = Network.disable_bridge(observe(opts, agent))
       assert_received {:call_at, "br0", :configured, _, "br0"}
       assert FakeNet.crashes(agent) == []
+    end
+
+    test "disable during br0's up commands waits for its ports to join before finding them" do
+      {agent, opts} = model(FakeNet.ethernet("eth0", @mac), late_ports: true)
+      :ok = Network.enable_bridge(opts)
+      assert FakeNet.get(agent, {:master, "eth0"}) == nil
+
+      assert :ok = Network.disable_bridge(observe(opts, agent))
+      assert_received {:call_at, "br0", :configured, _, "br0"}
+      assert_received {:call_at, "eth0", :configured, :configured, nil}
+      assert FakeNet.crashes(agent) == []
+      assert FakeNet.get(agent, ["interface", "eth0", "config"]).ipv4 == @dhcp
     end
 
     test "a failed enable rolls back through the same release wait" do

@@ -389,5 +389,25 @@
       "UniversalProxy.HaLow.Server monitors processes from its callbacks and also terminates them on purpose, without demonitoring first. The {:DOWN, ...} for a death this server caused is delivered like any other — into the clause written for crashes, which may restart, reconnect or log what was a deliberate stop.",
     reason:
       "False positive: the flagged terminate_child is sweep_daemons/1, which stops children this server lost track of (left by a previous incarnation or a half-failed start); none of them is monitored. The one monitored daemon is stopped in stop_daemon/1, which calls Process.demonitor(daemon_ref, [:flush]) before its terminate_child and before the sweep runs."
+  },
+  %{
+    analysis: "mailbox",
+    file: "lib/universal_proxy/halow/network.ex",
+    title: "Task.yield on a linked task cannot see it crash",
+    at_label: "linked task started here",
+    detail:
+      "UniversalProxy.HaLow.Network.wait_configured/3 starts a task with Task.async (or Task.Supervisor.async), which links it to the caller, and collects it with Task.yield. yield's {:exit, reason} result is documented for a crashed task, but the link delivers the crash to this process first: unless it traps exits, the branch handling a failed task never runs — the caller is already down.",
+    reason:
+      "Deliberate: the only caller is HaLow.Server's network job, a Task.Supervisor.async_nolink child under HaLow.TaskSupervisor that does not trap exits. The link is the point: when the Server kills a wedged job at :job_timeout_ms, the wait_until_configured task dies with it instead of lingering. The task body catches the :exit a dead VintageNet.Interface raises, and a timeout is handled by Task.yield || Task.shutdown(:brutal_kill); a crash beyond that takes the job down, which the Server already reports as {:error, {:crashed, reason}}."
+  },
+  %{
+    analysis: "mailbox",
+    file: "lib/universal_proxy/halow/network.ex",
+    title: "Task.async in library code links to an unknown caller",
+    at_label: "linked task started in library code",
+    detail:
+      "UniversalProxy.HaLow.Network.wait_configured/3 is a plain function, not a process callback, so the task it starts with Task.async is linked to whichever process called it. A caller that traps exits then receives the task's exit as an {:EXIT, pid, :normal} message that collecting the task (Task.await, Task.yield) never consumes, and a crashing task takes the caller down with it.",
+    reason:
+      "Deliberate: the only caller is HaLow.Server's network job, a Task.Supervisor.async_nolink child under HaLow.TaskSupervisor that does not trap exits. The link is the point: when the Server kills a wedged job at :job_timeout_ms, the wait_until_configured task dies with it instead of lingering. The task body catches the :exit a dead VintageNet.Interface raises, and a timeout is handled by Task.yield || Task.shutdown(:brutal_kill); a crash beyond that takes the job down, which the Server already reports as {:error, {:crashed, reason}}."
   }
 ]

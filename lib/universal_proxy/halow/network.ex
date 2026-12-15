@@ -200,9 +200,11 @@ defmodule UniversalProxy.HaLow.Network do
   defp remove_bridge(candidates, opts) do
     if ours?(get(["interface", @bridge, "config"], opts)) do
       Logger.info("HaLow: removing #{@bridge}")
+      # The bridge's up commands add its ports: let them finish first, or
+      # a port about to join is missed and never waited for.
+      await(@bridge, &busy?/2, opts)
       ports = Enum.filter(candidates, &(bridge_master(&1, opts) == @bridge))
       Enum.each(ports, &subscribe(present_path(&1), opts))
-      await(@bridge, &busy?/2, opts)
 
       try do
         with :ok <- deconfigure(@bridge, opts) do
@@ -310,12 +312,9 @@ defmodule UniversalProxy.HaLow.Network do
     :ok
   end
 
-  @doc """
-  The bridge's VintageNet config, with the uplink's `:hostname` (what DHCP
-  sends) when it has one. Pure.
-  """
-  @spec bridge_config(String.t(), String.t(), map(), String.t() | nil) :: map()
-  def bridge_config(uplink, mac, ipv4, hostname \\ nil) do
+  # The bridge's VintageNet config, with the uplink's `:hostname` (what DHCP
+  # sends) when it has one.
+  defp bridge_config(uplink, mac, ipv4, hostname) do
     config = %{
       type: BridgeTechnology,
       ipv4: ipv4,
@@ -337,12 +336,9 @@ defmodule UniversalProxy.HaLow.Network do
     |> Map.merge(%{type: VintageNetEthernet, ipv4: @disabled})
   end
 
-  @doc """
-  The Ethernet uplink: the `VintageNetEthernet`-typed interface with a
-  carrier, else the first one by name.
-  """
-  @spec find_uplink(keyword()) :: {:ok, String.t()} | {:error, :no_uplink}
-  def find_uplink(opts \\ []) do
+  # The Ethernet uplink: the `VintageNetEthernet`-typed interface with a
+  # carrier, else the first one by name.
+  defp find_uplink(opts) do
     ethernet = ethernet_ifnames(opts)
 
     case Enum.find(ethernet, &(get(["interface", &1, "lower_up"], opts) == true)) ||
@@ -352,12 +348,9 @@ defmodule UniversalProxy.HaLow.Network do
     end
   end
 
-  @doc """
-  The config `ifname` returns to when the bridge goes: persisted, else the
-  application default, else DHCP Ethernet.
-  """
-  @spec saved_config(String.t(), keyword()) :: map()
-  def saved_config(ifname, opts \\ []) do
+  # The config `ifname` returns to when the bridge goes: persisted, else the
+  # application default, else DHCP Ethernet.
+  defp saved_config(ifname, opts) do
     load = Keyword.get(opts, :load_persisted_fn, &UniversalProxy.WifiPolicy.load_persisted/1)
     default = Keyword.get(opts, :default_config_fn, &app_default_config/1)
 

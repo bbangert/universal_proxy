@@ -28,7 +28,10 @@ defmodule UniversalProxy.HaLow.FakeNet do
   #     later call is handled — so a call that only read a state can lose
   #     the race, as on hardware;
   #   * `remove_netdev/2` drops `present` at once but lets the interface
-  #     react only at the next call or tick (an event still on its way).
+  #     react only at the next call or tick (an event still on its way);
+  #   * `late_ports: true` adds a bridge's ports (`{:master, port}`) only
+  #     when its up commands finish (`:configured`), as `brctl addif` in
+  #     them does, instead of as soon as the config is accepted.
 
   use Agent
 
@@ -47,6 +50,8 @@ defmodule UniversalProxy.HaLow.FakeNet do
       auto_connect: Keyword.get(opts, :auto_connect, true),
       notify: Keyword.get(opts, :notify),
       model?: model?,
+      late_ports?: Keyword.get(opts, :late_ports, false),
+      pending_ports: %{},
       steps: %{},
       teardown: MapSet.new(),
       events: [],
@@ -258,8 +263,11 @@ defmodule UniversalProxy.HaLow.FakeNet do
 
         s =
           case config do
+            %{type: @bridge_tech, halow_bridge: %{interfaces: ports}} when s.late_ports? ->
+              %{s | pending_ports: Map.put(s.pending_ports, ifname, ports)}
+
             %{type: @bridge_tech, halow_bridge: %{interfaces: ports}} ->
-              Enum.reduce(ports, s, &put_in(&2, [:props, {:master, &1}], ifname))
+              add_ports(s, ifname, ports)
 
             _ ->
               s
@@ -268,6 +276,9 @@ defmodule UniversalProxy.HaLow.FakeNet do
         {:ok, start_config(s, ifname, state)}
     end
   end
+
+  defp add_ports(s, ifname, ports),
+    do: Enum.reduce(ports, s, &put_in(&2, [:props, {:master, &1}], ifname))
 
   defp start_config(s, ifname, state) when state in [nil, :configured],
     do: put_steps(s, ifname, :reconfiguring, [:configuring, :configured])
@@ -293,12 +304,18 @@ defmodule UniversalProxy.HaLow.FakeNet do
           put_steps(s, ifname, :retrying, []) |> done(ifname)
         else
           s = put_in(s, [:props, ["interface", ifname, "state"]], next)
+          s = if next == :configured, do: join_pending(s, ifname), else: s
           if rest == [], do: done(s, ifname), else: %{s | steps: Map.put(s.steps, ifname, rest)}
         end
     end
   end
 
   defp done(s, ifname), do: %{s | steps: Map.delete(s.steps, ifname)}
+
+  defp join_pending(s, ifname) do
+    {ports, pending} = Map.pop(s.pending_ports, ifname, [])
+    add_ports(%{s | pending_ports: pending}, ifname, ports)
+  end
 
   defp absent?(s, ifname) do
     Map.get(s.props, ["interface", ifname, "type"]) in @presence_bound and
