@@ -57,8 +57,10 @@ defmodule UniversalProxy.HaLow.Server do
        started under `HaLow.DaemonSupervisor`, then monitored. The AP
        daemon starts only while `network` is `:bridged`. Every client
        start is preceded by a job that switches mac80211 power save off
-       on the netdev (`UniversalProxy.HaLow.PowerSave`); it failing is one
-       warning, and the supplicant starts regardless.
+       on the netdev (`UniversalProxy.HaLow.PowerSave`); the supplicant
+       starts regardless. Failed, it is tried once more after the first
+       status read that shows the supplicant answering (an interface hostapd
+       left in AP type takes it only then); that failing too is one warning.
 
   ## Network shape
 
@@ -306,6 +308,8 @@ defmodule UniversalProxy.HaLow.Server do
   # How long after a reset left the adapter off the bus its reappearance in
   # the same slot still counts as that reset's own late re-enumeration.
   @away_ms 60_000
+  # Switching power save off before a client start, and its one re-apply.
+  @power_save_jobs [:power_save, :power_save_retry]
 
   @type daemon :: :stopped | :starting | :running | {:error, term()}
 
@@ -398,10 +402,12 @@ defmodule UniversalProxy.HaLow.Server do
             netdev_attempts: 0,
             netdev_error?: false,
             # Kernel-side checks around the netdev: failsafe (once per module
-            # load), the netdev power save was last switched off on (for the
-            # next client start, which consumes it), and whether the kernel
-            # log was read for a failed probe since the netdev wait ran out.
-            checks: %{failsafe: :unchecked, power_save: nil, probe?: false},
+            # load); `{ifname, :ok | :retry}` from switching power save off
+            # before the next client start (which consumes it), and
+            # `{daemon pid, ifname}` for the one re-apply that start still
+            # owes; whether the kernel log was read for a failed probe since
+            # the netdev wait ran out.
+            checks: %{failsafe: :unchecked, power_save: nil, power_retry: nil, probe?: false},
             network: :none,
             # Network-shape bookkeeping: the cached WifiPolicy mode, what is
             # applied (bridge; client station `{ifname, method}` and its
@@ -1290,7 +1296,10 @@ defmodule UniversalProxy.HaLow.Server do
 
       true ->
         state = converge_daemon(state, settings, ifname)
-        if settings.mode == :client, do: converge_station(state, ifname), else: state
+
+        if settings.mode == :client,
+          do: state |> converge_station(ifname) |> retry_power_save(ifname),
+          else: state
     end
   end
 
@@ -1325,16 +1334,35 @@ defmodule UniversalProxy.HaLow.Server do
       state.backoff_timer != nil ->
         stop_daemon(state)
 
-      settings.mode == :client and state.checks.power_save != ifname ->
+      settings.mode == :client and not match?({^ifname, _}, state.checks.power_save) ->
         state |> stop_daemon() |> start_job({:power_save, ifname})
 
       true ->
-        state
-        |> stop_daemon()
-        |> put_checks(power_save: nil)
-        |> start_daemon(settings.mode, config, ifname, fp)
+        retry? = state.checks.power_save == {ifname, :retry}
+
+        state =
+          state
+          |> stop_daemon()
+          |> put_checks(power_save: nil, power_retry: nil)
+          |> start_daemon(settings.mode, config, ifname, fp)
+
+        if retry? and state.daemon_pid,
+          do: put_checks(state, power_retry: {state.daemon_pid, ifname}),
+          else: state
     end
   end
+
+  # Power save that did not switch off before the start (an interface still
+  # of AP type after hostapd refuses it) is tried once more when a status
+  # read shows the supplicant answering, i.e. with the interface its own.
+  defp retry_power_save(%{job: nil, daemon_pid: pid, status: %{link: link}} = state, ifname)
+       when pid != nil and link != nil do
+    if state.checks.power_retry == {pid, ifname},
+      do: state |> put_checks(power_retry: nil) |> start_job({:power_save_retry, ifname}),
+      else: state
+  end
+
+  defp retry_power_save(state, _ifname), do: state
 
   # Only reached with `network: :bridged`.
   defp daemon_config(%{mode: :ap} = settings, ifname) do
@@ -1568,7 +1596,7 @@ defmodule UniversalProxy.HaLow.Server do
     runner = Runner.resolve(kmod_opts)
     dmesg = state.dmesg
     regdom_opts = Keyword.merge([runner: runner], state.regdom.opts)
-    power_save_opts = [runner: runner] ++ Keyword.take(state.regdom.opts, [:iw])
+    ps_opts = [runner: runner] ++ Keyword.take(state.regdom.opts, [:iw])
     net_opts = state.network_opts
 
     case kind do
@@ -1577,10 +1605,12 @@ defmodule UniversalProxy.HaLow.Server do
       :dmesg -> fn -> {:dmesg, run_dmesg(runner, dmesg)} end
       :probe_dmesg -> fn -> {:probe_dmesg, run_dmesg(runner, dmesg)} end
       {:regdom, phy, country} -> fn -> {:regdom, Regdom.check(phy, country, regdom_opts)} end
-      {:power_save, ifname} -> fn -> {:power_save, PowerSave.disable(ifname, power_save_opts)} end
+      {ps, ifname} when ps in @power_save_jobs -> power_save_fun(ifname, ps_opts)
       {:net, op} -> net_job_fun(op, net_opts)
     end
   end
+
+  defp power_save_fun(ifname, opts), do: fn -> {:power_save, PowerSave.disable(ifname, opts)} end
 
   defp net_job_fun(:bridge, net_opts), do: fn -> {:net, Network.enable_bridge(net_opts)} end
   defp net_job_fun(:none, net_opts), do: fn -> {:net, Network.disable_bridge(net_opts)} end
@@ -1610,6 +1640,7 @@ defmodule UniversalProxy.HaLow.Server do
   defp job_tag(:probe_dmesg), do: :probe_dmesg
   defp job_tag({:regdom, _, _}), do: :regdom
   defp job_tag({:power_save, _}), do: :power_save
+  defp job_tag({:power_save_retry, _}), do: :power_save
   defp job_tag({:net, _}), do: :net
 
   defp finish_job(%{job: job} = state, result) do
@@ -1719,13 +1750,28 @@ defmodule UniversalProxy.HaLow.Server do
     put_regdom(state, ok?: true)
   end
 
-  # Best effort: the supplicant starts either way.
-  defp apply_result(state, {:power_save, ifname}, {:power_save, result}) do
-    with {:error, reason} <- result,
-         do:
-           Logger.warning("HaLow: power save on #{ifname} not confirmed off: #{inspect(reason)}")
+  # Best effort: the supplicant starts either way. A failure here is tried
+  # once more after the start; only that one failing is a warning.
+  defp apply_result(state, {:power_save, ifname}, {:power_save, :ok}),
+    do: put_checks(state, power_save: {ifname, :ok})
 
-    put_checks(state, power_save: ifname)
+  defp apply_result(state, {:power_save, ifname}, {:power_save, {:error, reason}}) do
+    Logger.info(
+      "HaLow: power save on #{ifname} not off before the start (#{inspect(reason)}); " <>
+        "retrying once the supplicant runs"
+    )
+
+    put_checks(state, power_save: {ifname, :retry})
+  end
+
+  defp apply_result(state, {:power_save_retry, ifname}, {:power_save, :ok}) do
+    Logger.info("HaLow: power save on #{ifname} off after the supplicant started")
+    state
+  end
+
+  defp apply_result(state, {:power_save_retry, ifname}, {:power_save, {:error, reason}}) do
+    Logger.warning("HaLow: power save on #{ifname} not confirmed off: #{inspect(reason)}")
+    state
   end
 
   defp apply_result(state, {:net, op}, {:net, :ok}), do: net_done(state, op)
@@ -2109,11 +2155,18 @@ defmodule UniversalProxy.HaLow.Server do
     for from <- state.status.waiters, do: GenServer.reply(from, :ok)
     state = put_status(state, waiters: [])
 
-    # A stall just detected is acted on by a pass.
-    if state.status.stall.phase != :ok,
+    # A stall just detected, or a power-save re-apply now due, is acted on
+    # by a pass.
+    if state.status.stall.phase != :ok or power_retry_due?(state),
       do: converge(state, before),
       else: tap(state, &maybe_broadcast(&1, before))
   end
+
+  defp power_retry_due?(%{daemon_pid: pid, status: %{link: link}} = state)
+       when pid != nil and link != nil,
+       do: match?({^pid, _}, state.checks.power_retry)
+
+  defp power_retry_due?(_state), do: false
 
   # A read that could not even start is a failed read: what an earlier one
   # reported is no longer known.

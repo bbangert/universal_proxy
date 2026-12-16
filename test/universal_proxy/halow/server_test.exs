@@ -1333,7 +1333,7 @@ defmodule UniversalProxy.HaLow.ServerTest do
       assert power_save_cmds(Fake.events()) == []
     end
 
-    test "a failed command is one warning and the supplicant starts anyway", ctx do
+    test "a failed command does not hold the supplicant, nor warn yet", ctx do
       Fake.put(:power_save_reply, {"command failed: Operation not supported (-95)\n", 161})
 
       log =
@@ -1342,8 +1342,9 @@ defmodule UniversalProxy.HaLow.ServerTest do
           await_state(&(&1.daemon == :running))
         end)
 
-      assert [_] = String.split(log, "power save on wlan1 not confirmed off") |> tl()
-      assert log =~ "Operation not supported"
+      # Retried once the supplicant runs (see ServerStatusTest); only that
+      # failing too warns.
+      refute log =~ "not confirmed off"
       # A set that failed is not read back.
       assert [{:cmd, "iw", ["dev", "wlan1", "set", "power_save", "off"]}] =
                power_save_cmds(Fake.events())
@@ -1355,10 +1356,10 @@ defmodule UniversalProxy.HaLow.ServerTest do
       log =
         capture_log(fn ->
           {_server, _pid} = running_client(ctx, job_timeout_ms: 200)
-          await_state(&(&1.daemon == :running))
+          assert %{daemon: :running} = await_state(&(&1.daemon == :running))
         end)
 
-      assert log =~ "power save on wlan1 not confirmed off: :timeout"
+      assert log =~ "HaLow: :power_save job timed out"
     end
 
     test "re-issued before every supplicant restart", ctx do
