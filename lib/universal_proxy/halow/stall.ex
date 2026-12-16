@@ -22,7 +22,21 @@ defmodule UniversalProxy.HaLow.Stall do
   (`morse_usb 1-1.1.3:1.0: ...`) counts only for the adapter's own path.
   Lines without a `[seconds.micros]` timestamp cannot be placed against
   the cursor and are skipped.
+
+  ## A probe the chip did not answer
+
+  The same silence can meet a module load (seen on a Pi 3 after `rmmod`
+  and a fresh `modprobe` without a power cycle): the probe times out
+  (`morse_usb_cmd: timed out waiting for urb`,
+  `morse_chip_cfg_set_and_validate: Failed to access HW (errno:-110)`,
+  `probe with driver morse_usb failed with error -110`) and no netdev
+  appears. `probe_failure/2` looks for those lines in what the latest
+  module load printed (`UniversalProxy.HaLow.Probe.since_last_load/1`).
+  Only these timeouts count: a failsafe chip (missing board config), the
+  benign `-2`/`-16` lines and `-19` teardown bursts do not.
   """
+
+  alias UniversalProxy.HaLow.Probe
 
   @stall_patterns [
     ~r/timed out waiting for urb/,
@@ -33,8 +47,17 @@ defmodule UniversalProxy.HaLow.Stall do
     ~r/failed \(ret:-19\)/
   ]
 
+  @probe_patterns [
+    ~r/timed out waiting for urb/,
+    ~r/Failed to access HW \(errno:-110\)/,
+    ~r/probe with driver morse_usb failed with error -110\b/
+  ]
+
   @ts_re ~r/\A\[\s*(\d+)\.(\d{1,9})\]\s?(.*)\z/
   @device_re ~r/\bmorse_usb (\d+-[\d.]+):/
+  # The driver core names the interface with its bus (`usb 1-1.3:1.0: probe
+  # with driver ...`) when the driver is no longer bound.
+  @probe_device_re ~r/\b(?:morse_usb|usb) (\d+-[\d.]+):/
 
   @typedoc "Kernel timestamp in microseconds since boot."
   @type ts :: non_neg_integer()
@@ -71,6 +94,36 @@ defmodule UniversalProxy.HaLow.Stall do
   end
 
   @doc """
+  `{:probe_failed, line}` (the first such line, timestamp stripped) when
+  the latest module load in `log` printed a probe timeout for the adapter
+  at USB path `slot` (see "A probe the chip did not answer"), else `:ok`.
+  """
+  @spec probe_failure(String.t(), String.t() | nil) :: {:probe_failed, String.t()} | :ok
+  def probe_failure(log, slot) when is_binary(log) do
+    log
+    |> Probe.since_last_load()
+    |> String.split(["\r\n", "\n"])
+    |> Enum.map(&strip_ts/1)
+    |> Enum.find(&probe_line?(&1, slot))
+    |> case do
+      nil -> :ok
+      line -> {:probe_failed, line}
+    end
+  end
+
+  defp probe_line?(message, slot) do
+    String.contains?(message, "morse") and own_device?(message, slot, @probe_device_re) and
+      Enum.any?(@probe_patterns, &Regex.match?(&1, message))
+  end
+
+  defp strip_ts(line) do
+    case Regex.run(@ts_re, line) do
+      [_, _secs, _frac, msg] -> msg
+      nil -> line
+    end
+  end
+
+  @doc """
   Judge a read given the strikes so far: a stall at `threshold` evidence
   lines in one read, or evidence in two reads in a row. Returns
   `{:stall | :ok, strikes}`.
@@ -86,10 +139,12 @@ defmodule UniversalProxy.HaLow.Stall do
     end
   end
 
-  defp own_device?(_message, nil), do: true
+  defp own_device?(message, slot, re \\ @device_re)
 
-  defp own_device?(message, slot) do
-    case Regex.run(@device_re, message) do
+  defp own_device?(_message, nil, _re), do: true
+
+  defp own_device?(message, slot, re) do
+    case Regex.run(re, message) do
       [_, device] -> device == slot
       nil -> true
     end

@@ -28,7 +28,9 @@ defmodule UniversalProxy.HaLow.Server do
        matching.
     6. Netdev (`morse_usb` driver): absent → wait (daemon `:stopped`),
        re-checking every `:netdev_retry_ms` up to `:netdev_retries` times,
-       then `{:error, :no_netdev}` (cleared by a hotplug event or a settings
+       then the kernel log is read once: a probe the chip did not answer
+       (see "Stalls") is reset like a stall; otherwise
+       `{:error, :no_netdev}` (cleared by a hotplug event or a settings
        change). A module just (re)loaded with the country that still
        reports another is `{:error, {:module, {:country_mismatch, cc}}}`
        rather than another reload.
@@ -192,6 +194,14 @@ defmodule UniversalProxy.HaLow.Server do
   `:recovery_deadline_ms` after the reset started, or a reset that failed
   (including the device not re-enumerating after two switch-ons), is
   `radio: {:error, :stalled}` with the daemon held stopped and the port on.
+
+  A module load the chip does not answer is the same wedge, met at the
+  probe: the netdev never appears and the kernel log of that load holds
+  the probe timing out (`Stall.probe_failure/2`). When the netdev wait
+  runs out with the adapter still on the bus, that signature (and no
+  failsafe chip) is reset the same way; a load that fails the same way
+  after its reset is just another stall against the same budget. Without the signature, an absent
+  netdev stays `{:error, :no_netdev}`.
 
   At most `:stall_max_recoveries` resets per `:stall_window_ms`; the
   next stall is `{:error, :stalled}` straight away. A settings change or
@@ -388,9 +398,10 @@ defmodule UniversalProxy.HaLow.Server do
             netdev_attempts: 0,
             netdev_error?: false,
             # Kernel-side checks around the netdev: failsafe (once per module
-            # load), and the netdev power save was last switched off on (for
-            # the next client start, which consumes it).
-            checks: %{failsafe: :unchecked, power_save: nil},
+            # load), the netdev power save was last switched off on (for the
+            # next client start, which consumes it), and whether the kernel
+            # log was read for a failed probe since the netdev wait ran out.
+            checks: %{failsafe: :unchecked, power_save: nil, probe?: false},
             network: :none,
             # Network-shape bookkeeping: the cached WifiPolicy mode, what is
             # applied (bridge; client station `{ifname, method}` and its
@@ -780,7 +791,7 @@ defmodule UniversalProxy.HaLow.Server do
     attempts = state.netdev_attempts + 1
 
     next = %{
-      state
+      put_checks(state, probe?: false)
       | netdev_timer: nil,
         netdev_attempts: attempts,
         netdev_error?: attempts >= state.netdev_retries
@@ -1247,6 +1258,10 @@ defmodule UniversalProxy.HaLow.Server do
     state = stop_daemon(state)
 
     cond do
+      # The wait ran out: a probe the chip did not answer gets its port reset.
+      state.netdev_error? and not state.checks.probe? ->
+        start_job(%{state | daemon: :stopped}, :probe_dmesg)
+
       state.netdev_error? ->
         %{state | daemon: {:error, :no_netdev}}
 
@@ -1528,9 +1543,12 @@ defmodule UniversalProxy.HaLow.Server do
   defp start_job(state, kind) do
     fun = job_fun(kind, state)
 
-    # A network change, or a re-check under a running daemon, leaves the
-    # daemon status as it is.
-    daemon = if state.daemon_pid || job_tag(kind) == :net, do: state.daemon, else: :starting
+    # A network change, the failed-probe check, or a re-check under a
+    # running daemon leaves the daemon status as it is.
+    daemon =
+      if state.daemon_pid || job_tag(kind) in [:net, :probe_dmesg],
+        do: state.daemon,
+        else: :starting
 
     case safe(fn -> Task.Supervisor.async_nolink(state.task_supervisor, fun) end, :task) do
       %Task{ref: ref, pid: pid} ->
@@ -1557,6 +1575,7 @@ defmodule UniversalProxy.HaLow.Server do
       {:load, country} -> fn -> {:module, Kmod.load(country, kmod_opts)} end
       {:reload, country} -> fn -> {:module, Kmod.reload(country, kmod_opts)} end
       :dmesg -> fn -> {:dmesg, run_dmesg(runner, dmesg)} end
+      :probe_dmesg -> fn -> {:probe_dmesg, run_dmesg(runner, dmesg)} end
       {:regdom, phy, country} -> fn -> {:regdom, Regdom.check(phy, country, regdom_opts)} end
       {:power_save, ifname} -> fn -> {:power_save, PowerSave.disable(ifname, power_save_opts)} end
       {:net, op} -> net_job_fun(op, net_opts)
@@ -1588,6 +1607,7 @@ defmodule UniversalProxy.HaLow.Server do
   defp job_tag({:load, _}), do: :module
   defp job_tag({:reload, _}), do: :module
   defp job_tag(:dmesg), do: :dmesg
+  defp job_tag(:probe_dmesg), do: :probe_dmesg
   defp job_tag({:regdom, _, _}), do: :regdom
   defp job_tag({:power_save, _}), do: :power_save
   defp job_tag({:net, _}), do: :net
@@ -1635,6 +1655,29 @@ defmodule UniversalProxy.HaLow.Server do
   defp apply_result(state, :dmesg, {:dmesg, {:error, reason}}) do
     Logger.warning("HaLow: dmesg failed (#{inspect(reason)}); failsafe state unknown")
     put_checks(state, failsafe: false)
+  end
+
+  # No netdev after the wait: a probe the chip did not answer (and not a
+  # failsafe chip) on an adapter still on the bus with still no netdev is a
+  # stall, reset against the same budget; anything else stays `:no_netdev`.
+  defp apply_result(state, :probe_dmesg, {:probe_dmesg, result}) do
+    state = put_checks(state, probe?: true)
+    slot = state.scan.adapter
+
+    with {:ok, log} <- result,
+         :ok <- Probe.parse_failsafe(log),
+         {:probe_failed, sample} <- Stall.probe_failure(log, slot),
+         %{adapter: ^slot, netdev: nil} when slot != nil <- scan(state),
+         %{phase: phase, cycle: nil} when phase in [:ok, :recovering] <- state.status.stall do
+      Logger.warning(
+        "HaLow: adapter did not come up after the module load " <>
+          "(kernel: #{String.slice(sample, 0, 160)})"
+      )
+
+      request_reset(state)
+    else
+      _ -> state
+    end
   end
 
   defp apply_result(state, {:regdom, _phy, _country}, {:regdom, :ok}),
@@ -2102,11 +2145,17 @@ defmodule UniversalProxy.HaLow.Server do
   defp check_stall(state, _result), do: state
 
   defp stall_detected(state, sample) do
+    Logger.warning("HaLow: adapter stopped responding (kernel: #{String.slice(sample, 0, 160)})")
+    request_reset(state)
+  end
+
+  # A reset against the budget: `:pending` (a pass starts it) or, with
+  # `:stall_max_recoveries` resets in the window already, given up. A probe
+  # that fails again after a reset lands here too, so it cannot loop.
+  defp request_reset(state) do
     stall = state.status.stall
     now = state.now_fun.()
     recent = Enum.filter(stall.recoveries, &(now - &1 < stall.window_ms))
-
-    Logger.warning("HaLow: adapter stopped responding (kernel: #{String.slice(sample, 0, 160)})")
 
     if length(recent) >= stall.max_recoveries do
       Logger.error(
@@ -2114,7 +2163,7 @@ defmodule UniversalProxy.HaLow.Server do
           "giving up until replug/settings"
       )
 
-      put_stall(state, phase: :stalled, recoveries: recent)
+      state |> cancel_deadline() |> put_stall(phase: :stalled, recoveries: recent)
     else
       put_stall(state, phase: :pending, recoveries: [now | recent])
     end
