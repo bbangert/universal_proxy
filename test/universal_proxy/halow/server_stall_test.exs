@@ -44,6 +44,42 @@ defmodule UniversalProxy.HaLow.ServerStallTest do
     :ok
   end
 
+  @probe_failed [
+    "morse_usb 1-1.3:1.0: morse_usb_cmd: timed out waiting for urb",
+    "morse_usb 1-1.3:1.0: morse_chip_cfg_set_and_validate: Failed to access HW (errno:-110)",
+    "morse_usb 1-1.3:1.0: probe with driver morse_usb failed with error -110"
+  ]
+
+  # `modprobe` loads the module, but for the next `n` loads the chip does
+  # not answer its probe: the kernel prints the timeouts and no netdev
+  # appears. `extra` lines are printed by every load.
+  defp failing_probes(n, extra \\ []) do
+    Fake.put(:probe_failures, n)
+
+    Fake.reply_to("modprobe", "country=US", fn ->
+      sys = Fake.get(:sys)
+      File.mkdir_p!(Path.join(sys, "module/morse/parameters"))
+      File.write!(Path.join(sys, "module/morse/parameters/country"), "US\n")
+      kmsg(["morse micro driver registration. Version 0-rel" | extra])
+
+      case Fake.get(:probe_failures) do
+        0 ->
+          if File.dir?(Path.join(sys, "bus/usb/devices/1-1.3")), do: add_netdev(sys)
+
+        left ->
+          Fake.put(:probe_failures, left - 1)
+          kmsg(@probe_failed)
+      end
+
+      {"", 0}
+    end)
+  end
+
+  defp reload(ctx, server) do
+    File.write!(Path.join(ctx.sys, "module/morse/parameters/country"), "JP\n")
+    :ok = Server.check_now(server)
+  end
+
   defp disable(ctx), do: File.read!(Path.join(ctx.sys, @disable))
   defp marker(ctx), do: Path.join(run_dir(ctx), "usb_port_reset")
 
@@ -687,5 +723,186 @@ defmodule UniversalProxy.HaLow.ServerStallTest do
     assert File.read!(authorized) == "1"
     refute File.exists?(marker(ctx))
     assert log =~ "USB re-authorization fallback"
+  end
+
+  describe "a module load the chip does not answer" do
+    test "a reload: one port reset, then the AP starts as usual", ctx do
+      {server, _pid} = start_running(ctx, :ap)
+      failing_probes(1)
+      Fake.put(:log, [])
+
+      log =
+        capture_log(fn ->
+          reload(ctx, server)
+          assert_receive {:port_off, 3000, _}, 2_000
+          assert_receive {:daemon_pid, :ap, _}, 2_000
+          await_state(&(&1.daemon == :running and &1.radio == :ok))
+        end)
+
+      refute_received {:port_off, _, _}
+      assert log =~ "did not come up after the module load"
+      assert log =~ "timed out waiting for urb"
+      assert disable(ctx) == "0"
+      refute File.exists?(marker(ctx))
+
+      # The netdev wait, one kernel-log read, the reset, a plain load.
+      assert [
+               {:daemon_stopped, :ap},
+               {:cmd, "rmmod", ["morse"]},
+               {:cmd, "modprobe", ["morse", "country=US"]},
+               {:cmd, "dmesg", []},
+               {:cmd, "rmmod", ["morse"]},
+               {:cmd, "modprobe", ["morse", "country=US"]},
+               {:cmd, "dmesg", []},
+               {:cmd, "iw", ["phy", "phy0", "reg", "get"]},
+               {:daemon_started, :ap}
+             ] = boot_events()
+    end
+
+    test "a first load: the client comes up after the reset, power save off", ctx do
+      add_adapter(ctx.sys)
+      client_mode(ctx)
+      failing_probes(1)
+
+      server =
+        start_server(ctx, usb_port_opts: usb_opts(ctx), recovery_supervisor: ctx.recovery_sup)
+
+      capture_log(fn ->
+        :ok = Server.check_now(server)
+        assert_receive {:port_off, _, _}, 2_000
+        assert_receive {:daemon_pid, :client, _}, 2_000
+        await_state(&(&1.daemon == :running and &1.radio == :ok))
+      end)
+
+      refute_received {:port_off, _, _}
+      events = Fake.events()
+      reset = Enum.find_index(events, &(&1 == {:cmd, "rmmod", ["morse"]}))
+
+      assert {:cmd, "iw", ["dev", "wlan1", "set", "power_save", "off"]} in Enum.drop(
+               events,
+               reset
+             )
+    end
+
+    test "failing again after its reset uses up the budget: given up, no loop", ctx do
+      {server, _pid} = start_running(ctx, :ap, stall_max_recoveries: 1)
+      failing_probes(100)
+
+      log =
+        capture_log(fn ->
+          reload(ctx, server)
+          assert_receive {:port_off, _, _}, 2_000
+
+          assert %{daemon: :stopped, present?: true} =
+                   await_state(&(&1.radio == {:error, :stalled}))
+        end)
+
+      refute_received {:port_off, _, _}
+      assert log =~ "1 adapter resets in 30 min; giving up until replug/settings"
+      assert disable(ctx) == "0"
+
+      # Given up stays given up: no further load or reset.
+      Fake.put(:log, [])
+      :ok = Server.check_now(server)
+      refute Enum.any?(Fake.events(), &match?({:cmd, _, _}, &1))
+      assert %{radio: {:error, :stalled}, daemon: :stopped} = Server.get_state(server)
+    end
+
+    test "with the default budget: three resets, then given up", ctx do
+      {server, _pid} = start_running(ctx, :ap)
+      failing_probes(100)
+
+      capture_log(fn ->
+        reload(ctx, server)
+        for _ <- 1..3, do: assert_receive({:port_off, _, _}, 2_000)
+        await_state(&(&1.radio == {:error, :stalled}))
+      end)
+
+      refute_received {:port_off, _, _}
+    end
+
+    test "a failsafe chip is not reset, even with timeouts logged", ctx do
+      {server, _pid} = start_running(ctx, :ap)
+
+      failing_probes(100, [
+        "morse_usb 1-1.3:1.0: ERROR: MM8108 firmware is in failsafe mode due to: BCF not found"
+      ])
+
+      capture_log(fn ->
+        reload(ctx, server)
+        assert %{radio: :ok} = await_state(&(&1.daemon == {:error, :no_netdev}))
+      end)
+
+      refute_received {:port_off, _, _}
+    end
+
+    test "no netdev without the signature stays :no_netdev", ctx do
+      {server, _pid} = start_running(ctx, :ap)
+      # The timeouts belong to an earlier load; this one printed nothing.
+      kmsg(@probe_failed)
+      failing_probes(0)
+      Fake.put(:netdev_on_load, false)
+
+      Fake.reply_to("modprobe", "country=US", fn ->
+        sys = Fake.get(:sys)
+        File.mkdir_p!(Path.join(sys, "module/morse/parameters"))
+        File.write!(Path.join(sys, "module/morse/parameters/country"), "US\n")
+        kmsg(["morse micro driver registration. Version 0-rel"])
+        {"", 0}
+      end)
+
+      reload(ctx, server)
+      assert %{radio: :ok} = await_state(&(&1.daemon == {:error, :no_netdev}))
+      refute_received {:port_off, _, _}
+    end
+
+    # The next `dmesg` waits for `:release`; later ones answer as usual.
+    defp hold_next_dmesg do
+      test = self()
+
+      Fake.reply_to("dmesg", nil, fn ->
+        Fake.reply_to("dmesg", nil, nil)
+        send(test, {:dmesg_held, self()})
+
+        receive do
+          :release -> {Fake.get(:dmesg), 0}
+        end
+      end)
+    end
+
+    test "a netdev that appears while the kernel log is read is not reset", ctx do
+      {server, _pid} = start_running(ctx, :ap)
+      failing_probes(1)
+      hold_next_dmesg()
+
+      capture_log(fn ->
+        reload(ctx, server)
+        assert_receive {:dmesg_held, reader}, 2_000
+        # A probe that got there after all.
+        add_netdev(ctx.sys)
+        send(reader, :release)
+        assert_receive {:daemon_pid, :ap, _}, 2_000
+        assert %{radio: :ok} = await_state(&(&1.daemon == :running))
+      end)
+
+      refute_received {:port_off, _, _}
+    end
+
+    test "an adapter unplugged while the kernel log is read is not reset", ctx do
+      {server, _pid} = start_running(ctx, :ap)
+      failing_probes(1)
+      hold_next_dmesg()
+
+      capture_log(fn ->
+        reload(ctx, server)
+        assert_receive {:dmesg_held, reader}, 2_000
+        remove_adapter(ctx.sys)
+        send(reader, :release)
+        assert %{radio: :ok, daemon: :stopped} = await_state(&(not &1.present?))
+      end)
+
+      refute_received {:port_off, _, _}
+      assert %{radio: :ok, present?: false} = Server.get_state(server)
+    end
   end
 end

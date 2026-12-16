@@ -106,12 +106,21 @@ defmodule UniversalProxy.HaLow.Probe do
   end
 
   @doc """
+  The part of kernel-log text after the last `morse micro driver
+  registration` line (the module's init message, printed before the
+  adapter is probed): what the latest module load printed. The kernel ring
+  buffer still holds the lines of every earlier load. Without such a line
+  the whole text.
+  """
+  @spec since_last_load(String.t()) :: String.t()
+  def since_last_load(log) when is_binary(log),
+    do: log |> String.split(@registration_line) |> List.last()
+
+  @doc """
   Detects failsafe mode in kernel-log text (board config file missing).
 
-  Only the text after the last `morse micro driver registration` line (the
-  module's init message) counts: the kernel ring buffer still holds the
-  lines of every earlier load, so an old failsafe boot would otherwise be
-  reported for a good one. Without such a line the whole text is used.
+  Only `since_last_load/1` counts, so an old failsafe boot is never
+  reported for a good one.
 
   `{:failsafe, reason}` when a `firmware is in failsafe mode due to: <reason>`
   line is present (the last one wins), `{:failsafe, nil}` when only
@@ -119,7 +128,7 @@ defmodule UniversalProxy.HaLow.Probe do
   """
   @spec parse_failsafe(String.t()) :: :ok | {:failsafe, String.t() | nil}
   def parse_failsafe(log) when is_binary(log) do
-    log = log |> String.split(@registration_line) |> List.last()
+    log = since_last_load(log)
     reasons = Regex.scan(~r/firmware is in failsafe mode due to:[ \t]*([^\r\n]*)/, log)
 
     cond do

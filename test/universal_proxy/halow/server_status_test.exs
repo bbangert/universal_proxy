@@ -201,4 +201,125 @@ defmodule UniversalProxy.HaLow.ServerStatusTest do
     Fake.reply_to("hostapd_cli_s1g", "all_sta", fn -> Process.sleep(:infinity) end)
     await_state(&(&1.ap != nil and &1.ap.stations == nil))
   end
+
+  describe "client power save re-applied after the start" do
+    @status {"bssid=0c:bf:74:00:00:09\nfreq=5500\nwpa_state=SCANNING\n", 0}
+    @refused {"command failed: Operation not supported (-95)\n", 161}
+
+    # The job in flight has ended and the server has taken its result.
+    defp await_job(server) do
+      case :sys.get_state(server).job do
+        %{pid: pid} ->
+          ref = Process.monitor(pid)
+          assert_receive {:DOWN, ^ref, :process, ^pid, _}, 2_000
+
+        nil ->
+          :ok
+      end
+
+      _ = Server.get_state(server)
+    end
+
+    defp power_save_sets do
+      for {:cmd, "iw", ["dev", _, "set", "power_save", "off"]} <- Fake.events(), do: :set
+    end
+
+    # `iw ... set power_save off` answers `replies` in turn, then succeeds.
+    defp power_save_replies(replies) do
+      Fake.put(:ps_replies, replies)
+
+      Fake.reply_to("iw", "off", fn ->
+        case Fake.get(:ps_replies) do
+          [reply | rest] ->
+            Fake.put(:ps_replies, rest)
+            reply
+
+          [] ->
+            {"", 0}
+        end
+      end)
+    end
+
+    test "refused before the start (an AP-type interface): applied once the supplicant answers",
+         ctx do
+      {server, _pid} = running(ctx, :ap)
+      power_save_replies([@refused])
+      Fake.reply_to("wpa_cli_s1g", "status", @status)
+
+      log =
+        capture_log(fn ->
+          client_mode(ctx)
+          assert_receive {:daemon_pid, :client, _}, 2_000
+          await_state(&(&1.mode == :client and &1.daemon == :running))
+          assert power_save_sets() == [:set]
+
+          :ok = Server.poll_status(server)
+          assert_receive {:cmd, "iw", ["dev", "wlan1", "get", "power_save"]}, 2_000
+          # Once only: later reads do not try again.
+          :ok = Server.poll_status(server)
+          :ok = Server.poll_status(server)
+        end)
+
+      assert power_save_sets() == [:set, :set]
+      refute log =~ "not confirmed off"
+    end
+
+    test "not before a status read shows the supplicant answering", ctx do
+      power_save_replies([@refused])
+      {server, _pid} = running(ctx, :client)
+
+      # No control socket answering yet: nothing is retried.
+      :ok = Server.poll_status(server)
+      assert power_save_sets() == [:set]
+
+      Fake.reply_to("wpa_cli_s1g", "status", @status)
+      :ok = Server.poll_status(server)
+      assert_receive {:cmd, "iw", ["dev", "wlan1", "get", "power_save"]}, 2_000
+    end
+
+    test "failing again after the start is exactly one warning", ctx do
+      power_save_replies([@refused, @refused, @refused])
+      Fake.reply_to("wpa_cli_s1g", "status", @status)
+      {server, _pid} = running(ctx, :client)
+
+      log =
+        capture_log(fn ->
+          :ok = Server.poll_status(server)
+          assert_receive {:cmd, "iw", ["dev", "wlan1", "set", "power_save", "off"]}, 2_000
+          await_job(server)
+          :ok = Server.poll_status(server)
+          await_job(server)
+        end)
+
+      assert [_] = log |> String.split("power save on wlan1 not confirmed off") |> tl()
+      assert log =~ "Operation not supported"
+      assert power_save_sets() == [:set, :set]
+      assert %{daemon: :running} = Server.get_state(server)
+    end
+
+    test "switched off before the start: no retry", ctx do
+      Fake.reply_to("wpa_cli_s1g", "status", @status)
+      {server, _pid} = running(ctx, :client)
+      :ok = Server.poll_status(server)
+      :ok = Server.poll_status(server)
+      assert power_save_sets() == [:set]
+    end
+
+    test "a restart whose own start switched it off owes no retry", ctx do
+      power_save_replies([@refused])
+      {server, pid} = running(ctx, :client)
+
+      capture_log(fn ->
+        Process.exit(pid, :kill)
+        assert_receive {:daemon_pid, :client, _}, 2_000
+        await_state(&(&1.daemon == :running))
+      end)
+
+      Fake.reply_to("wpa_cli_s1g", "status", @status)
+      :ok = Server.poll_status(server)
+      :ok = Server.poll_status(server)
+      # The first start's set and the restart's: nothing after the start.
+      assert power_save_sets() == [:set, :set]
+    end
+  end
 end
