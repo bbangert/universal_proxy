@@ -88,6 +88,24 @@ defmodule UniversalProxy.HaLow.ServerTest do
 
     defp reply("dmesg", []), do: {get(:dmesg), 0}
 
+    # `:power_save_reply`: `:hang` never answers (the job deadline ends it).
+    defp reply("iw", ["dev", _if, "set", "power_save", "off"]) do
+      case get(:power_save_reply) do
+        nil ->
+          {"", 0}
+
+        :hang ->
+          receive do
+            :never -> {"", 0}
+          end
+
+        reply ->
+          reply
+      end
+    end
+
+    defp reply("iw", ["dev", _if, "get", "power_save"]), do: {"Power save: off\n", 0}
+
     defp reply("iw", ["phy", "phy0", "reg", "get"]) do
       case get(:regdom) do
         nil -> {"command failed: No such file or directory (-2)\n", 237}
@@ -397,13 +415,15 @@ defmodule UniversalProxy.HaLow.ServerTest do
 
     # hostapd stops before the bridge goes; the uplink gets its saved config
     # back; the station is addressed once wpa_supplicant runs.
-    assert await_events(6) == [
+    assert await_events(8) == [
              {:daemon_stopped, :ap},
              {:net, {:deconfigure, "br0", [persist: false]}},
              {:net,
               {:configure, "eth0", FakeNet.get(ctx.net, ["interface", "eth0", "config"]),
                [persist: false]}},
              {:cmd, "iw", ["phy", "phy0", "reg", "get"]},
+             {:cmd, "iw", ["dev", "wlan1", "set", "power_save", "off"]},
+             {:cmd, "iw", ["dev", "wlan1", "get", "power_save"]},
              {:daemon_started, :client},
              {:net, {:configure, "wlan1", @station_off, [persist: false]}}
            ]
@@ -1290,6 +1310,76 @@ defmodule UniversalProxy.HaLow.ServerTest do
     end
   end
 
+  describe "client power save" do
+    defp power_save_cmds(events),
+      do: for({:cmd, "iw", ["dev", _, _, "power_save" | _]} = e <- events, do: e)
+
+    test "switched off on the netdev before the supplicant starts", ctx do
+      {_server, _pid} = running_client(ctx)
+
+      assert [
+               {:cmd, "iw", ["dev", "wlan1", "set", "power_save", "off"]},
+               {:cmd, "iw", ["dev", "wlan1", "get", "power_save"]},
+               {:daemon_started, :client}
+             ] =
+               Enum.filter(
+                 Fake.events(),
+                 &(match?({:cmd, "iw", ["dev" | _]}, &1) or &1 == {:daemon_started, :client})
+               )
+    end
+
+    test "never run for an AP", ctx do
+      {_server, _pid} = running_ap(ctx)
+      assert power_save_cmds(Fake.events()) == []
+    end
+
+    test "a failed command is one warning and the supplicant starts anyway", ctx do
+      Fake.put(:power_save_reply, {"command failed: Operation not supported (-95)\n", 161})
+
+      log =
+        capture_log(fn ->
+          {_server, _pid} = running_client(ctx)
+          await_state(&(&1.daemon == :running))
+        end)
+
+      assert [_] = String.split(log, "power save on wlan1 not confirmed off") |> tl()
+      assert log =~ "Operation not supported"
+      # A set that failed is not read back.
+      assert [{:cmd, "iw", ["dev", "wlan1", "set", "power_save", "off"]}] =
+               power_save_cmds(Fake.events())
+    end
+
+    test "a command that never answers is cut off by the job deadline", ctx do
+      Fake.put(:power_save_reply, :hang)
+
+      log =
+        capture_log(fn ->
+          {_server, _pid} = running_client(ctx, job_timeout_ms: 200)
+          await_state(&(&1.daemon == :running))
+        end)
+
+      assert log =~ "power save on wlan1 not confirmed off: :timeout"
+    end
+
+    test "re-issued before every supplicant restart", ctx do
+      {_server, pid} = running_client(ctx)
+      Fake.put(:log, [])
+
+      capture_log(fn ->
+        Process.exit(pid, :kill)
+        assert_receive {:daemon_pid, :client, _}, @wait
+      end)
+
+      assert [
+               {:cmd, "iw", ["dev", "wlan1", "set", "power_save", "off"]},
+               {:cmd, "iw", ["dev", "wlan1", "get", "power_save"]}
+             ] = power_save_cmds(Fake.events())
+
+      assert Enum.find_index(Fake.events(), &match?({:cmd, "iw", ["dev" | _]}, &1)) <
+               Enum.find_index(Fake.events(), &(&1 == {:daemon_started, :client}))
+    end
+  end
+
   describe "client addressing" do
     defp running_client(ctx, opts \\ []) do
       add_adapter(ctx.sys)
@@ -1387,13 +1477,16 @@ defmodule UniversalProxy.HaLow.ServerTest do
       :ok = Server.check_now(server)
       assert_receive {:daemon_pid, :client, _}, @wait
 
-      assert await_events(8) == [
+      assert await_events(10) == [
                {:net, {:deconfigure, "wlan1", [persist: false]}},
                {:daemon_stopped, :client},
                {:cmd, "rmmod", ["morse"]},
                {:cmd, "modprobe", ["morse", "country=US"]},
                {:cmd, "dmesg", []},
                {:cmd, "iw", ["phy", "phy0", "reg", "get"]},
+               # Power save is switched off on the new netdev before the start.
+               {:cmd, "iw", ["dev", "wlan1", "set", "power_save", "off"]},
+               {:cmd, "iw", ["dev", "wlan1", "get", "power_save"]},
                {:daemon_started, :client},
                {:net, {:configure, "wlan1", @station_off, [persist: false]}}
              ]

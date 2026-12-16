@@ -53,7 +53,10 @@ defmodule UniversalProxy.HaLow.Server do
        `{mode, ifname, rendered settings}` (the AP's `bridge` included); a
        running daemon with another fingerprint is stopped and the new one
        started under `HaLow.DaemonSupervisor`, then monitored. The AP
-       daemon starts only while `network` is `:bridged`.
+       daemon starts only while `network` is `:bridged`. Every client
+       start is preceded by a job that switches mac80211 power save off
+       on the netdev (`UniversalProxy.HaLow.PowerSave`); it failing is one
+       warning, and the supplicant starts regardless.
 
   ## Network shape
 
@@ -205,7 +208,8 @@ defmodule UniversalProxy.HaLow.Server do
     * `:probe` (module, default `Probe`) and `:probe_opts` (`sys_root:`).
     * `:runner` — the `Runner` for `modprobe`/`rmmod`/`dmesg`/`iw`;
       `:kmod_opts` extra `Kmod` options; `:dmesg` the binary;
-      `:regdom_opts` extra `Regdom` options.
+      `:regdom_opts` extra `Regdom` options (its `:iw` is also
+      `PowerSave`'s).
     * `:daemon_fun` — `(mode, config, opts -> {:ok, child_spec} |
       {:error, term})`; default renders via `Hostapd`/`Supplicant`.
       `:daemon_opts` are passed through (`:run_dir`, `:bin_dirs`, ...).
@@ -242,6 +246,7 @@ defmodule UniversalProxy.HaLow.Server do
     Hostapd,
     Kmod,
     Network,
+    PowerSave,
     Probe,
     Regdom,
     Runner,
@@ -382,7 +387,10 @@ defmodule UniversalProxy.HaLow.Server do
             netdev_timer: nil,
             netdev_attempts: 0,
             netdev_error?: false,
-            failsafe: :unchecked,
+            # Kernel-side checks around the netdev: failsafe (once per module
+            # load), and the netdev power save was last switched off on (for
+            # the next client start, which consumes it).
+            checks: %{failsafe: :unchecked, power_save: nil},
             network: :none,
             # Network-shape bookkeeping: the cached WifiPolicy mode, what is
             # applied (bridge; client station `{ifname, method}` and its
@@ -935,9 +943,12 @@ defmodule UniversalProxy.HaLow.Server do
     state =
       if scan.module_loaded?,
         do: state,
-        else: put_regdom(%{state | failsafe: :unchecked}, ok?: false)
+        else: put_regdom(put_checks(state, failsafe: :unchecked), ok?: false)
 
-    state = if scan.netdev != state.scan.netdev, do: put_regdom(state, ok?: false), else: state
+    state =
+      if scan.netdev != state.scan.netdev,
+        do: put_regdom(put_checks(state, power_save: nil), ok?: false),
+        else: state
 
     %{state | scan: scan}
   end
@@ -948,6 +959,7 @@ defmodule UniversalProxy.HaLow.Server do
     |> cancel_backoff()
     |> cancel_netdev()
     |> put_regdom(ok?: false)
+    |> put_checks(power_save: nil)
     |> Map.merge(%{daemon: :stopped, fast_failures: 0})
   end
 
@@ -1252,7 +1264,7 @@ defmodule UniversalProxy.HaLow.Server do
     state = %{cancel_netdev(state) | netdev_attempts: 0, netdev_error?: false}
 
     cond do
-      state.failsafe == :unchecked ->
+      state.checks.failsafe == :unchecked ->
         start_job(state, :dmesg)
 
       # A running client keeps its station through the check: report it.
@@ -1298,9 +1310,13 @@ defmodule UniversalProxy.HaLow.Server do
       state.backoff_timer != nil ->
         stop_daemon(state)
 
+      settings.mode == :client and state.checks.power_save != ifname ->
+        state |> stop_daemon() |> start_job({:power_save, ifname})
+
       true ->
         state
         |> stop_daemon()
+        |> put_checks(power_save: nil)
         |> start_daemon(settings.mode, config, ifname, fp)
     end
   end
@@ -1534,6 +1550,7 @@ defmodule UniversalProxy.HaLow.Server do
     runner = Runner.resolve(kmod_opts)
     dmesg = state.dmesg
     regdom_opts = Keyword.merge([runner: runner], state.regdom.opts)
+    power_save_opts = [runner: runner] ++ Keyword.take(state.regdom.opts, [:iw])
     net_opts = state.network_opts
 
     case kind do
@@ -1541,6 +1558,7 @@ defmodule UniversalProxy.HaLow.Server do
       {:reload, country} -> fn -> {:module, Kmod.reload(country, kmod_opts)} end
       :dmesg -> fn -> {:dmesg, run_dmesg(runner, dmesg)} end
       {:regdom, phy, country} -> fn -> {:regdom, Regdom.check(phy, country, regdom_opts)} end
+      {:power_save, ifname} -> fn -> {:power_save, PowerSave.disable(ifname, power_save_opts)} end
       {:net, op} -> net_job_fun(op, net_opts)
     end
   end
@@ -1571,6 +1589,7 @@ defmodule UniversalProxy.HaLow.Server do
   defp job_tag({:reload, _}), do: :module
   defp job_tag(:dmesg), do: :dmesg
   defp job_tag({:regdom, _, _}), do: :regdom
+  defp job_tag({:power_save, _}), do: :power_save
   defp job_tag({:net, _}), do: :net
 
   defp finish_job(%{job: job} = state, result) do
@@ -1605,17 +1624,17 @@ defmodule UniversalProxy.HaLow.Server do
   defp apply_result(state, :dmesg, {:dmesg, {:ok, log}}) do
     case Probe.parse_failsafe(log) do
       :ok ->
-        %{state | failsafe: false}
+        put_checks(state, failsafe: false)
 
       {:failsafe, reason} ->
         Logger.warning("HaLow: chip is in failsafe mode (#{inspect(reason)})")
-        %{state | failsafe: true}
+        put_checks(state, failsafe: true)
     end
   end
 
   defp apply_result(state, :dmesg, {:dmesg, {:error, reason}}) do
     Logger.warning("HaLow: dmesg failed (#{inspect(reason)}); failsafe state unknown")
-    %{state | failsafe: false}
+    put_checks(state, failsafe: false)
   end
 
   defp apply_result(state, {:regdom, _phy, _country}, {:regdom, :ok}),
@@ -1657,6 +1676,15 @@ defmodule UniversalProxy.HaLow.Server do
     put_regdom(state, ok?: true)
   end
 
+  # Best effort: the supplicant starts either way.
+  defp apply_result(state, {:power_save, ifname}, {:power_save, result}) do
+    with {:error, reason} <- result,
+         do:
+           Logger.warning("HaLow: power save on #{ifname} not confirmed off: #{inspect(reason)}")
+
+    put_checks(state, power_save: ifname)
+  end
+
   defp apply_result(state, {:net, op}, {:net, :ok}), do: net_done(state, op)
 
   # A failed enable is rolled back, not retried (`Network.enable_bridge/1`
@@ -1684,7 +1712,7 @@ defmodule UniversalProxy.HaLow.Server do
   # Superseded by a settings change; what the module did still happened.
   defp apply_stale(state, _kind, {:module, :ok}) do
     Logger.info("HaLow: morse module loaded (superseded)")
-    put_regdom(%{state | failsafe: :unchecked}, ok?: false)
+    put_regdom(put_checks(state, failsafe: :unchecked, power_save: nil), ok?: false)
   end
 
   defp apply_stale(state, _kind, {:module, {:error, reason}}) do
@@ -1758,9 +1786,8 @@ defmodule UniversalProxy.HaLow.Server do
   defp module_loaded(state, _kind) do
     put_regdom(
       %{
-        state
-        | failsafe: :unchecked,
-          module_loads: state.module_loads + 1,
+        put_checks(state, failsafe: :unchecked, power_save: nil)
+        | module_loads: state.module_loads + 1,
           netdev_attempts: 0,
           netdev_error?: false
       },
@@ -1851,6 +1878,9 @@ defmodule UniversalProxy.HaLow.Server do
     do: %{state | regdom: Map.merge(state.regdom, Map.new(changes))}
 
   defp put_net(state, changes), do: %{state | net: Map.merge(state.net, Map.new(changes))}
+
+  defp put_checks(state, changes),
+    do: %{state | checks: Map.merge(state.checks, Map.new(changes))}
 
   defp cancel_net_retry(%{net: %{retry_timer: nil}} = state), do: state
 
@@ -2270,7 +2300,7 @@ defmodule UniversalProxy.HaLow.Server do
       ifname: netdev && netdev.ifname,
       mac: netdev && netdev.mac,
       module: if(state.scan.module_loaded?, do: {:loaded, state.scan.country}, else: :unloaded),
-      failsafe?: state.failsafe == true,
+      failsafe?: state.checks.failsafe == true,
       mode: view.mode,
       daemon: state.daemon,
       regdom_flapping?: state.regdom.flap.flapping?,

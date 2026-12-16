@@ -65,6 +65,8 @@ defmodule UniversalProxy.HaLow.ServerFixture do
 
     defp reply("dmesg", []), do: {get(:dmesg) || "", 0}
     defp reply("iw", ["phy", _phy, "reg", "get"]), do: {"phy#0\ncountry US: DFS-invalid\n\n", 0}
+    defp reply("iw", ["dev", _if, "set", "power_save", "off"]), do: {"", 0}
+    defp reply("iw", ["dev", _if, "get", "power_save"]), do: {"Power save: off\n", 0}
     defp reply(_name, _args), do: {"Failed to connect to daemon\n", 255}
   end
 
