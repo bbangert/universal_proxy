@@ -148,12 +148,28 @@ defmodule UniversalProxy.Audio.Store do
           name: String.t() | nil
         }
 
+  @typedoc """
+  What `put_home_assistant_pairing/2` accepts: a `t:home_assistant_pairing/0`,
+  where a missing `kind` means `:output` and a missing `name` means `nil`.
+  """
+  @type home_assistant_pairing_params :: %{
+          required(:key) => output_key(),
+          required(:client_id) => String.t() | nil,
+          optional(:kind) => :output | :input,
+          optional(:name) => String.t() | nil
+        }
+
   @doc """
   The persisted Home Assistant pairing selection: `{:ok, nil}` when none is
   set (a malformed row is logged and reads as none), `{:error, reason}` when
   DETS can't be read. Kept in the same table as the output rows, under a
   non-tuple key that `get_all/1` skips. A row written before inputs could be
   selected (no `kind`, no `name`) reads as an output selection.
+
+  An input's row stores its key as `input_key`, not `key`: firmware from
+  before inputs could be selected reads any row with a `key` as an output
+  selection, so after a rollback it would report the output that shares the
+  input's key. Without `key` it reads the row as malformed, which is none.
   """
   @spec get_home_assistant_pairing(GenServer.server()) ::
           {:ok, home_assistant_pairing() | nil} | {:error, term()}
@@ -163,9 +179,10 @@ defmodule UniversalProxy.Audio.Store do
 
   @doc """
   Persist the Home Assistant pairing selection; `nil` clears it. Returns
-  `{:error, reason}` if DETS rejects the write.
+  `{:error, reason}` if DETS rejects the write; raises `ArgumentError` for a
+  malformed selection.
   """
-  @spec put_home_assistant_pairing(GenServer.server(), home_assistant_pairing() | nil) ::
+  @spec put_home_assistant_pairing(GenServer.server(), home_assistant_pairing_params() | nil) ::
           :ok | {:error, term()}
   def put_home_assistant_pairing(server \\ __MODULE__, selection)
 
@@ -174,8 +191,14 @@ defmodule UniversalProxy.Audio.Store do
 
   def put_home_assistant_pairing(server, selection) when is_map(selection) do
     case normalize_home_assistant_pairing(selection) do
-      {:ok, selection} -> GenServer.call(server, {:put_home_assistant_pairing, selection})
-      :error -> raise ArgumentError, "malformed Home Assistant pairing selection"
+      {:ok, selection} ->
+        GenServer.call(
+          server,
+          {:put_home_assistant_pairing, home_assistant_pairing_row(selection)}
+        )
+
+      :error ->
+        raise ArgumentError, "malformed Home Assistant pairing selection"
     end
   end
 
@@ -258,7 +281,7 @@ defmodule UniversalProxy.Audio.Store do
           {:error, reason}
 
         [{_, row}] ->
-          case normalize_home_assistant_pairing(row) do
+          case read_home_assistant_pairing_row(row) do
             {:ok, selection} ->
               {:ok, selection}
 
@@ -413,6 +436,21 @@ defmodule UniversalProxy.Audio.Store do
   defp generate_client_id do
     :crypto.strong_rand_bytes(16) |> Base.encode16(case: :lower)
   end
+
+  # See `get_home_assistant_pairing/1` for why an input's key is renamed.
+  defp home_assistant_pairing_row(%{kind: :input, key: key} = selection),
+    do: selection |> Map.delete(:key) |> Map.put(:input_key, key)
+
+  defp home_assistant_pairing_row(selection), do: selection
+
+  defp read_home_assistant_pairing_row(%{kind: :input, input_key: key} = row)
+       when not is_map_key(row, :key),
+       do:
+         row |> Map.delete(:input_key) |> Map.put(:key, key) |> normalize_home_assistant_pairing()
+
+  # An input row with a `key` would read as an output on older firmware.
+  defp read_home_assistant_pairing_row(%{kind: :input}), do: :error
+  defp read_home_assistant_pairing_row(row), do: normalize_home_assistant_pairing(row)
 
   # A row without `kind` was written when only outputs could be selected.
   defp normalize_home_assistant_pairing(%{key: {slot_sub, _, _} = key, client_id: id} = row)

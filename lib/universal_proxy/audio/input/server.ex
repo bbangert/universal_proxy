@@ -175,11 +175,13 @@ defmodule UniversalProxy.Audio.Input.Server do
 
   @doc """
   Look up a single input by key. Returns `{:ok, merged_map}` if the input is
-  currently present, `:error` otherwise.
+  currently present, `:error` otherwise. Exits if the server doesn't
+  answer within `timeout`.
   """
-  @spec get_input(GenServer.server(), key()) :: {:ok, map()} | :error
-  def get_input(server \\ __MODULE__, {slot_sub, _vid, _pid} = key) when is_binary(slot_sub) do
-    GenServer.call(server, {:get_input, key})
+  @spec get_input(GenServer.server(), key(), timeout()) :: {:ok, map()} | :error
+  def get_input(server \\ __MODULE__, {slot_sub, _vid, _pid} = key, timeout \\ 5_000)
+      when is_binary(slot_sub) do
+    GenServer.call(server, {:get_input, key}, timeout)
   end
 
   @doc """

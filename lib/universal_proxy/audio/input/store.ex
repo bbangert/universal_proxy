@@ -168,6 +168,36 @@ defmodule UniversalProxy.Audio.Input.Store do
   end
 
   @doc """
+  The Sendspin `client_id` of `key`'s static keypair (see `client_id/1`),
+  which is generated and persisted first exactly as
+  `ensure_client_keypair/2` does: when none exists yet, or the stored one is
+  malformed (logged as a warning; a new keypair is a new client id). Only
+  the id leaves this process, so callers outside the input subsystem never
+  hold the private key.
+
+  Returns `{:ok, client_id}` or `{:error, reason}` if DETS rejects the
+  write; exits if `server` doesn't answer within `timeout`.
+  """
+  @spec ensure_client_id(GenServer.server(), input_key(), timeout()) ::
+          {:ok, String.t()} | {:error, term()}
+  def ensure_client_id(server \\ __MODULE__, {slot_sub, _vid, _pid} = key, timeout \\ 5_000)
+      when is_binary(slot_sub) do
+    GenServer.call(server, {:ensure_client_id, key}, timeout)
+  end
+
+  @doc """
+  The Sendspin `client_id` of `key`'s stored keypair, without generating
+  one: `:error` when there is none or it is malformed (`ensure_client_id/3`
+  replaces it). Exits if `server` doesn't answer within `timeout`.
+  """
+  @spec fetch_client_id(GenServer.server(), input_key(), timeout()) ::
+          {:ok, String.t()} | :error
+  def fetch_client_id(server \\ __MODULE__, {slot_sub, _vid, _pid} = key, timeout \\ 5_000)
+      when is_binary(slot_sub) do
+    GenServer.call(server, {:fetch_client_id, key}, timeout)
+  end
+
+  @doc """
   Get the persisted pairing PSK for `key`, minting and persisting a fresh
   32-byte CSPRNG one if none exists yet. Stable across calls and restarts.
 
@@ -402,34 +432,27 @@ defmodule UniversalProxy.Audio.Input.Store do
   end
 
   def handle_call({:ensure_keypair, key}, _from, state) do
-    existing = lookup(state.table, key)
+    {:reply, ensure_keypair(state.table, key), state}
+  end
 
-    case existing[:client_keypair] do
-      # Both halves must be exactly 32 bytes (X25519). A malformed row
-      # (e.g. a truncated priv from some earlier bug) falls through to
-      # the regenerate-and-persist branch below instead of being
-      # returned forever — otherwise ensure_client_keypair/2 could
-      # never heal a bad record and every later Noise setup using it
-      # would fail.
-      {<<_::256>>, <<_::256>>} = keypair ->
-        {:reply, {:ok, keypair}, state}
+  def handle_call({:fetch_client_id, key}, _from, state) do
+    reply =
+      case lookup(state.table, key)[:client_keypair] do
+        {<<pub::binary-size(32)>>, <<_::256>>} -> {:ok, client_id(pub)}
+        _missing_or_malformed -> :error
+      end
 
-      _ ->
-        keypair = Noise.generate_static_keypair()
-        merged = merge_defaults(existing, %{client_keypair: keypair}, key)
+    {:reply, reply, state}
+  end
 
-        with :ok <- :dets.insert(state.table, {key, merged}),
-             :ok <- :dets.sync(state.table) do
-          {:reply, {:ok, keypair}, state}
-        else
-          {:error, reason} ->
-            Logger.error(
-              "Audio input store keypair generation failed for #{inspect(key)}: #{inspect(reason)}"
-            )
+  def handle_call({:ensure_client_id, key}, _from, state) do
+    reply =
+      case ensure_keypair(state.table, key) do
+        {:ok, {pub, _priv}} -> {:ok, client_id(pub)}
+        {:error, _reason} = error -> error
+      end
 
-            {:reply, {:error, reason}, state}
-        end
-    end
+    {:reply, reply, state}
   end
 
   @impl true
@@ -448,6 +471,46 @@ defmodule UniversalProxy.Audio.Input.Store do
   end
 
   # -- Private --
+
+  defp ensure_keypair(table, key) do
+    existing = lookup(table, key)
+
+    case existing[:client_keypair] do
+      # Both halves must be exactly 32 bytes (X25519). A malformed row
+      # (e.g. a truncated priv from some earlier bug) falls through to
+      # the regenerate-and-persist branch below instead of being
+      # returned forever — otherwise ensure_client_keypair/2 could
+      # never heal a bad record and every later Noise setup using it
+      # would fail.
+      {<<_::256>>, <<_::256>>} = keypair ->
+        {:ok, keypair}
+
+      stored ->
+        unless is_nil(stored), do: warn_malformed_keypair(key)
+        keypair = Noise.generate_static_keypair()
+        merged = merge_defaults(existing, %{client_keypair: keypair}, key)
+
+        with :ok <- :dets.insert(table, {key, merged}),
+             :ok <- :dets.sync(table) do
+          {:ok, keypair}
+        else
+          {:error, reason} = error ->
+            Logger.error(
+              "Audio input store keypair generation failed for #{inspect(key)}: #{inspect(reason)}"
+            )
+
+            error
+        end
+    end
+  end
+
+  # Never inspect the row: it may hold half a private key.
+  defp warn_malformed_keypair(key) do
+    Logger.warning(
+      "Audio input store: replacing a malformed client keypair for #{inspect(key)} " <>
+        "(a new Sendspin client id)"
+    )
+  end
 
   defp lookup(table, key) do
     case :dets.lookup(table, key) do

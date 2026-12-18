@@ -1345,7 +1345,10 @@ defmodule UniversalProxyWeb.AudioLiveTest do
 
     defp target(kind, key, name \\ nil), do: %{kind: kind, key: key, name: name}
 
+    # The selection changes on the server, which broadcasts it.
     defp broadcast_selection(target) do
+      Application.put_env(:universal_proxy, :ha_pairing_selected, target)
+
       Phoenix.PubSub.broadcast(
         @pubsub,
         UniversalProxy.Audio.HomeAssistantPairing.topic(),
@@ -1488,6 +1491,98 @@ defmodule UniversalProxyWeb.AudioLiveTest do
       {:ok, view, _html} = live(conn, "/audio")
 
       assert has_element?(view, "#ha-pairing-stale-input", "1-1.2 isn't connected")
+      refute has_element?(view, "#ha-pairing-stale-output")
+    end
+
+    test "a stale output selection without a name is shown by its slot", %{conn: conn} do
+      Application.put_env(
+        :universal_proxy,
+        :ha_pairing_selected,
+        target(:output, {"1-1.3", 1, 2})
+      )
+
+      {:ok, view, _html} = live(conn, "/audio")
+
+      assert has_element?(view, "#ha-pairing-stale-output", "1-1.3 isn't connected")
+      refute has_element?(view, "#ha-pairing-stale-input")
+    end
+
+    test "a selected input that isn't present can be cleared", %{conn: conn} do
+      gone = {"1-1.2", 1, 2}
+      Application.put_env(:universal_proxy, :ha_pairing_selected, target(:input, gone, "Mic"))
+      view = mount_with_outputs(conn)
+
+      view |> element("#ha-pairing-clear-input") |> render_click()
+      assert_received :clear
+
+      broadcast_selection(nil)
+      refute has_element?(view, "#ha-pairing-stale-input")
+    end
+
+    test "a failed clear flashes an error and keeps the notice", %{conn: conn} do
+      gone = {"1-1.2", 1, 2}
+      Application.put_env(:universal_proxy, :ha_pairing_selected, target(:input, gone, "Mic"))
+      Application.put_env(:universal_proxy, :ha_pairing_result, {:error, :unavailable})
+      view = mount_with_outputs(conn)
+
+      html = view |> element("#ha-pairing-clear-input") |> render_click()
+      assert_received :clear
+      assert html =~ "Home Assistant pairing change failed"
+      assert has_element?(view, "#ha-pairing-stale-input", "Mic isn't connected")
+    end
+
+    test "a Clear for a selection another page has replaced clears nothing", %{conn: conn} do
+      gone = {"1-1.2", 1, 2}
+      Application.put_env(:universal_proxy, :ha_pairing_selected, target(:input, gone, "Mic"))
+      view = mount_with_outputs(conn)
+
+      # Selected elsewhere; this page hasn't had the broadcast yet.
+      Application.put_env(:universal_proxy, :ha_pairing_selected, target(:output, @hp_key))
+
+      view |> element("#ha-pairing-clear-input") |> render_click()
+      refute_received :clear
+      refute has_element?(view, "#ha-pairing-stale-input")
+      assert checked?(view, @hp_key)
+    end
+
+    test "a toggle acts on the current selection, not the page's copy", %{conn: conn} do
+      Application.put_env(:universal_proxy, :ha_pairing_selected, target(:output, @hp_key))
+      view = mount_with_outputs(conn)
+      assert checked?(view, @hp_key)
+
+      # Cleared elsewhere; this page hasn't had the broadcast yet.
+      Application.put_env(:universal_proxy, :ha_pairing_selected, nil)
+
+      view |> element("#ha-pairing-#{encode(@hp_key)}") |> render_click()
+      assert_received {:select, :output, @hp_key}
+      refute_received :clear
+
+      # And the reverse: selected elsewhere, so a click on this page clears it.
+      Application.put_env(:universal_proxy, :ha_pairing_selected, target(:output, @usb_key))
+      view |> element("#ha-pairing-#{encode(@usb_key)}") |> render_click()
+      assert_received :clear
+      refute_received {:select, _, _}
+    end
+
+    test "an input selection isn't shown as away until the inputs have loaded", %{conn: conn} do
+      gone = {"1-1.2", 1, 2}
+      Application.put_env(:universal_proxy, :ha_pairing_selected, target(:input, gone, "Mic"))
+
+      root = UniversalProxy.Supervisor
+      inputs = UniversalProxy.Audio.Input.Supervisor
+      :ok = Supervisor.terminate_child(root, inputs)
+      on_exit(fn -> Supervisor.restart_child(root, inputs) end)
+
+      {:ok, view, _html} = live(conn, "/audio")
+      refute has_element?(view, "#ha-pairing-stale-input")
+
+      # Still down: asked again later, and still not shown.
+      send(view.pid, :load_inputs)
+      refute has_element?(view, "#ha-pairing-stale-input")
+
+      {:ok, _pid} = Supervisor.restart_child(root, inputs)
+      send(view.pid, :load_inputs)
+      assert has_element?(view, "#ha-pairing-stale-input", "Mic isn't connected")
     end
 
     test "a failed change flashes an error and keeps the selection", %{conn: conn} do
@@ -1517,6 +1612,28 @@ defmodule UniversalProxyWeb.AudioLiveTest do
       render_hook(view, "clear_ha_pairing", %{})
       refute_received {:select, _, _}
       refute_received :clear
+    end
+
+    test "an event for a client the page doesn't show leaves a selection alone",
+         %{conn: conn} do
+      Application.put_env(:universal_proxy, :ha_pairing_selected, target(:output, @hp_key))
+      view = mount_with_outputs(conn)
+
+      for params <- [
+            %{"id" => encode({"Gone", nil, nil}), "kind" => "output"},
+            %{"id" => "not-a-key", "kind" => "output"},
+            %{"id" => encode(@hp_key), "kind" => "input"},
+            %{"id" => encode(@hp_key), "kind" => "speaker"},
+            %{"id" => encode(@hp_key)}
+          ] do
+        render_hook(view, "toggle_ha_pairing", params)
+        render_hook(view, "clear_ha_pairing", params)
+      end
+
+      render_hook(view, "clear_ha_pairing", %{})
+      refute_received {:select, _, _}
+      refute_received :clear
+      assert checked?(view, @hp_key)
     end
   end
 end

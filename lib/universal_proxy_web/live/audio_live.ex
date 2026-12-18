@@ -142,14 +142,23 @@ defmodule UniversalProxyWeb.AudioLive do
   # TXT wire format and also have no business in a user-facing name.
   @friendly_name_max 64
 
+  # How often a page mounted while the input subsystem was down asks again.
+  @inputs_retry_ms 1_000
+
   @impl true
   def mount(_params, _session, socket) do
     outputs = Audio.list_outputs()
     # Synchronous GenServer read, same reasoning as `Audio.list_outputs/0`
     # above: this is a cheap in-memory lookup, not a DB query, so it needs
-    # no `assign_async` — and `Audio.Input.list_inputs/0` already degrades
-    # to `[]` (via `catch :exit`) when the input subtree is down.
-    inputs = Input.list_inputs()
+    # no `assign_async` — and `Audio.Input.fetch_inputs/0` degrades to
+    # `:error` (via `catch :exit`) when the input subtree is down or still
+    # starting; it is asked again until it answers (`:load_inputs`).
+    {inputs, inputs_loaded?} =
+      case Input.fetch_inputs() do
+        {:ok, inputs} -> {inputs, true}
+        :error -> {[], false}
+      end
+
     milkdrop? = MilkDropUI.enabled?()
 
     if connected?(socket) do
@@ -163,6 +172,8 @@ defmodule UniversalProxyWeb.AudioLive do
       Phoenix.PubSub.subscribe(UniversalProxy.PubSub, "sendspin:input_state")
       Phoenix.PubSub.subscribe(UniversalProxy.PubSub, Cec.topic())
       Phoenix.PubSub.subscribe(UniversalProxy.PubSub, HomeAssistantPairing.topic())
+
+      unless inputs_loaded?, do: Process.send_after(self(), :load_inputs, @inputs_retry_ms)
 
       if milkdrop? do
         Phoenix.PubSub.subscribe(UniversalProxy.PubSub, MilkDrop.settings_topic())
@@ -220,7 +231,10 @@ defmodule UniversalProxyWeb.AudioLive do
      |> assign(:ha_pairing, encode_selection(audio_facade().home_assistant_pairing()))
      # Audio inputs (capture cards), keyed by the same base64-encoded
      # `{slot_sub, vid, pid}` id the outputs map above uses.
-     |> assign(:inputs, build_inputs_map(inputs))}
+     |> assign(:inputs, build_inputs_map(inputs))
+     # Whether the input subsystem has answered `fetch_inputs/0`: until it
+     # has, an absent input is not known to be unplugged.
+     |> assign(:inputs_loaded?, inputs_loaded?)}
   end
 
   @impl true
@@ -494,13 +508,18 @@ defmodule UniversalProxyWeb.AudioLive do
     {:noreply, update(socket, :input_pairing_tokens, &Map.delete(&1, id))}
   end
 
-  # The view's selection is updated by the broadcast, not here, so every
-  # open page shows the same one. Only a shown card can be toggled.
+  # The view's selection is updated by the broadcast, so every open page
+  # shows the same one; select vs. clear is decided from the current one,
+  # not this page's copy (another page may have changed it). Only a shown
+  # card can be toggled.
   def handle_event("toggle_ha_pairing", %{"id" => id} = params, socket) do
     with {:ok, kind} <- ha_pairing_kind(params),
          true <- Map.has_key?(cards_of(socket, kind), id),
          {:ok, key} <- decode_key(id) do
-      if ha_selected?(socket.assigns.ha_pairing, kind, id),
+      current = current_ha_pairing()
+      socket = assign(socket, :ha_pairing, current)
+
+      if ha_selected?(current, kind, id),
         do: ha_pairing_result(socket, key, audio_facade().clear_home_assistant_pairing()),
         else:
           ha_pairing_result(socket, key, audio_facade().select_home_assistant_pairing(kind, key))
@@ -509,9 +528,22 @@ defmodule UniversalProxyWeb.AudioLive do
     end
   end
 
-  # The selection may be of a client that isn't shown (the stale notice).
-  def handle_event("clear_ha_pairing", _params, %{assigns: %{ha_pairing: %{key: key}}} = socket),
-    do: ha_pairing_result(socket, key, audio_facade().clear_home_assistant_pairing())
+  # The stale notice's Clear, for a client that isn't shown: only while it
+  # is still the one selected, so a click on a notice another page has
+  # since replaced clears nothing (the page shows the current selection).
+  def handle_event("clear_ha_pairing", %{"id" => id} = params, socket) do
+    with {:ok, kind} <- ha_pairing_kind(params),
+         %{key: key} = current <- current_ha_pairing(),
+         true <- ha_selected?(current, kind, id) do
+      ha_pairing_result(
+        assign(socket, :ha_pairing, current),
+        key,
+        audio_facade().clear_home_assistant_pairing()
+      )
+    else
+      _ -> {:noreply, assign(socket, :ha_pairing, current_ha_pairing())}
+    end
+  end
 
   def handle_event("clear_ha_pairing", _params, socket), do: {:noreply, socket}
 
@@ -605,6 +637,22 @@ defmodule UniversalProxyWeb.AudioLive do
 
   def handle_info({:home_assistant_pairing, target}, socket) do
     {:noreply, assign(socket, :ha_pairing, encode_selection(target))}
+  end
+
+  # Mounted while the input subsystem was down or starting. Cards added by
+  # `input_added` meanwhile are newer than the list.
+  def handle_info(:load_inputs, socket) do
+    case Input.fetch_inputs() do
+      {:ok, inputs} ->
+        {:noreply,
+         socket
+         |> update(:inputs, &Map.merge(build_inputs_map(inputs), &1))
+         |> assign(:inputs_loaded?, true)}
+
+      :error ->
+        Process.send_after(self(), :load_inputs, @inputs_retry_ms)
+        {:noreply, socket}
+    end
   end
 
   def handle_info({:sendspin_input_added, input}, socket) do
@@ -711,7 +759,10 @@ defmodule UniversalProxyWeb.AudioLive do
       <section aria-label="Audio inputs" class="mt-10">
         <.input_header count={map_size(@inputs)} />
 
-        <.ha_pairing_stale selection={stale_ha_pairing(@ha_pairing, :input, @inputs)} />
+        <.ha_pairing_stale
+          :if={@inputs_loaded?}
+          selection={stale_ha_pairing(@ha_pairing, :input, @inputs)}
+        />
 
         <.input_empty_state :if={map_size(@inputs) == 0} />
 
@@ -911,6 +962,8 @@ defmodule UniversalProxyWeb.AudioLive do
           >
             Home Assistant hands this input's pairing token to Music Assistant
             (encrypted API connections only). One output or input at a time.
+            Home Assistant can keep using the token after this is turned off:
+            Regenerate it in the pairing details to revoke it.
           </div>
         </div>
       </div>
@@ -1471,6 +1524,8 @@ defmodule UniversalProxyWeb.AudioLive do
       <button
         type="button"
         phx-click="clear_ha_pairing"
+        phx-value-kind={@selection.kind}
+        phx-value-id={@selection.id}
         id={"ha-pairing-clear-#{@selection.kind}"}
         class="text-accent text-[11px] cursor-pointer bg-transparent border-none p-0"
       >
@@ -2070,6 +2125,8 @@ defmodule UniversalProxyWeb.AudioLive do
        do: %{kind: kind, key: key, id: encode_key(key), name: Map.get(target, :name)}
 
   defp encode_selection(_none), do: nil
+
+  defp current_ha_pairing, do: encode_selection(audio_facade().home_assistant_pairing())
 
   defp ha_selected?(%{kind: kind, id: id}, kind, id), do: true
   defp ha_selected?(_selection, _kind, _id), do: false

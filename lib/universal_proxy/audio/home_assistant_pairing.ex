@@ -32,13 +32,24 @@ defmodule UniversalProxy.Audio.HomeAssistantPairing do
   HA reads the `client_id` only when it connects, so a new one for the
   selected client also disconnects the clients. An output's comes from its
   player (`"sendspin:state"`: its first `listening`, or a new keypair); an
-  input's is derived from the static keypair in `Audio.Input.Store`, which
-  is generated when the input is selected if it doesn't exist yet, and is
-  read again whenever the input appears (`"sendspin:input_added"`), so it
-  doesn't depend on the source being connected. The cached `client_id`
-  survives unplugs and reboots, so HA keeps seeing the same id while the
-  client is away or starting; the token request answers `:not_ready`
-  meanwhile.
+  input's is derived from the static keypair in `Audio.Input.Store`
+  (`Input.Store.ensure_client_id/3`, so the private key never leaves the
+  input subsystem), which is generated when the input is selected or caught
+  up with no id cached, if it doesn't exist yet. Whenever the input appears
+  (`"sendspin:input_added"`) the id is read again, without generating
+  anything when one is cached (`Input.Store.fetch_client_id/3`): a keypair
+  the source or a token request has replaced since (a malformed one is) is
+  picked up there, and HA reconnected. So it doesn't depend on the source
+  being connected. The cached `client_id` survives unplugs and reboots, so
+  HA keeps seeing the same id while the client is away or starting; the
+  token request answers `:not_ready` meanwhile.
+
+  Espex connection processes read `selection/1` (through the adapter), so
+  the input-side calls made from this loop (on select, at load and on
+  `"sendspin:input_added"`) wait at most `:call_timeout` each; one that
+  doesn't answer in time counts as the input subsystem being down: select
+  answers `{:error, :unavailable}`, and otherwise the cached values are kept
+  until the next `"sendspin:input_added"`.
 
   ## Unplugged clients
 
@@ -64,6 +75,7 @@ defmodule UniversalProxy.Audio.HomeAssistantPairing do
   @state_topic "sendspin:state"
   @input_added_topic "sendspin:input_added"
   @default_retry_ms 1_000
+  @default_call_timeout 1_000
   @max_retry_ms 30_000
 
   @type kind :: :output | :input
@@ -88,7 +100,8 @@ defmodule UniversalProxy.Audio.HomeAssistantPairing do
             espex_mon: nil,
             timer: nil,
             retry_ms: @default_retry_ms,
-            backoff_ms: @default_retry_ms
+            backoff_ms: @default_retry_ms,
+            call_timeout: @default_call_timeout
 
   # -- Client API --
 
@@ -98,7 +111,8 @@ defmodule UniversalProxy.Audio.HomeAssistantPairing do
   `Audio.Server` to use), `:input_server` and `:input_store` (the
   `Audio.Input.Server` and `Audio.Input.Store`), `:pubsub`,
   `:espex_server`, `:adapter` (the module wired as `:sendspin`),
-  `:retry_ms`, and the Espex seams `:update_adapters` (`(server, changes)
+  `:retry_ms`, `:call_timeout` (for each call into the input subsystem,
+  default #{@default_call_timeout} ms), and the Espex seams `:update_adapters` (`(server, changes)
   -> :ok | {:error, _}`) and `:disconnect_clients` (`(server) -> :ok`).
   """
   def start_link(opts \\ []) do
@@ -174,7 +188,8 @@ defmodule UniversalProxy.Audio.HomeAssistantPairing do
       update_adapters: Keyword.get(opts, :update_adapters, &Espex.update_adapters/2),
       disconnect_clients: Keyword.get(opts, :disconnect_clients, &Espex.disconnect_clients/1),
       retry_ms: Keyword.get(opts, :retry_ms, @default_retry_ms),
-      backoff_ms: Keyword.get(opts, :retry_ms, @default_retry_ms)
+      backoff_ms: Keyword.get(opts, :retry_ms, @default_retry_ms),
+      call_timeout: Keyword.get(opts, :call_timeout, @default_call_timeout)
     }
 
     Phoenix.PubSub.subscribe(t.pubsub, @state_topic)
@@ -221,16 +236,15 @@ defmodule UniversalProxy.Audio.HomeAssistantPairing do
   def handle_info({:sendspin_state, key, payload}, %{selection: %{kind: :output, key: key}} = t),
     do: {:noreply, observe(t, client_id_of(payload), name_of(payload))}
 
-  # The input is present again (or its row changed): its keypair is read
-  # now, since it is not generated until something needs it.
+  # The input is present again (or its row changed).
   def handle_info(
         {:sendspin_input_added, %{key: key} = input},
-        %{selection: %{kind: :input, key: key}} = t
+        %{selection: %{kind: :input, key: key} = selection} = t
       ) do
     id =
-      case input_client_id(t, key) do
+      case seen_input_client_id(t, key, selection.client_id) do
         {:ok, id} -> id
-        {:error, _reason} -> nil
+        _unknown -> nil
       end
 
     {:noreply, observe(t, id, name_of(input))}
@@ -292,6 +306,11 @@ defmodule UniversalProxy.Audio.HomeAssistantPairing do
         t
 
       seen.client_id != selection.client_id ->
+        Logger.info(
+          "Home Assistant Sendspin pairing: #{seen.kind} #{inspect(seen.key)} has a new " <>
+            "client id; reconnecting Home Assistant"
+        )
+
         t = learn(t, seen)
         if seen.name != selection.name, do: broadcast(t, seen)
         # An :update already pending reconnects once it has been applied.
@@ -445,7 +464,7 @@ defmodule UniversalProxy.Audio.HomeAssistantPairing do
   end
 
   defp get_input(t, key) do
-    case Input.Server.get_input(t.input_server, key) do
+    case Input.Server.get_input(t.input_server, key, t.call_timeout) do
       {:ok, input} -> {:ok, input}
       :error -> {:error, :not_found}
     end
@@ -453,13 +472,24 @@ defmodule UniversalProxy.Audio.HomeAssistantPairing do
     :exit, _reason -> {:error, :unavailable}
   end
 
-  # Generates the keypair on first use, as the source itself would. Only
-  # asked for a present input, so no row is made up for an absent one.
+  # Generates the keypair on first use (or replaces a malformed one), as the
+  # source itself would. Only asked for a present input, so no row is made
+  # up for an absent one.
   defp input_client_id(t, key) do
-    case Input.Store.ensure_client_keypair(t.input_store, key) do
-      {:ok, {pub, _priv}} -> {:ok, Input.Store.client_id(pub)}
+    case Input.Store.ensure_client_id(t.input_store, key, t.call_timeout) do
+      {:ok, id} -> {:ok, id}
       {:error, _reason} -> {:error, :unavailable}
     end
+  catch
+    :exit, _reason -> {:error, :unavailable}
+  end
+
+  # With an id cached, an event only reads the keypair: it never rewrites
+  # it, and a missing or malformed one keeps the cached id.
+  defp seen_input_client_id(t, key, nil), do: input_client_id(t, key)
+
+  defp seen_input_client_id(t, key, _cached) do
+    Input.Store.fetch_client_id(t.input_store, key, t.call_timeout)
   catch
     :exit, _reason -> {:error, :unavailable}
   end

@@ -292,8 +292,10 @@ or later reads that player's or source's token over the encrypted ESPHome API
 connection and Music Assistant 2.10.9 or later, connected to Home Assistant with
 an administrator account, pairs it automatically. The choice is kept while the
 device is unplugged and applies again when it returns; until then the Audio tab
-says it isn't connected and offers **Clear**. A device plugged into a different
-USB port counts as a new one, so turn the option on again there. On an HDMI output with a CEC receiver,
+says it isn't connected and offers **Clear**. A device is identified by its
+USB port and model: one plugged into a different port counts as a new one, so
+turn the option on again there, and another device of the same model plugged
+into the same port inherits the choice. On an HDMI output with a CEC receiver,
 **Auto-wake receiver on playback** sends One Touch Play when a stream starts,
 and **Control receiver volume** makes the output's volume and mute follow the
 receiver's, up to a **Max volume**.
@@ -313,9 +315,11 @@ pairs it with a PIN:
 The input card also has a pairing token, but Music Assistant's setup offers
 token entry only for devices without a PIN method, so it can't be pasted in
 the Music Assistant UI; **Pair through Home Assistant** (above) hands it over
-instead, with no PIN. The card's details list the servers the input is
-paired with, with **Unpair**, **Unpair all** and **Regenerate** (a new pairing
-token).
+instead, with no PIN. Selecting an input that way lets Home Assistant read a
+standing pairing token, which keeps working after the option is turned off:
+use **Regenerate** to revoke it. The card's details list the servers the input
+is paired with, with **Unpair**, **Unpair all** and **Regenerate** (a new
+pairing token).
 
 The web UI is plain HTTP with no login: anyone who can open it can reveal a
 pairing token, and a revealed token crosses the network in the clear. Holding

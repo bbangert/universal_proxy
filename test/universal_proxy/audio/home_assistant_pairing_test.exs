@@ -4,6 +4,9 @@ defmodule UniversalProxy.Audio.HomeAssistantPairingTest do
 
   alias UniversalProxy.Audio.{HomeAssistantPairing, Store}
   alias UniversalProxy.Audio.Input
+  alias UniversalProxy.ESPHome.Sendspin
+
+  import ExUnit.CaptureLog
 
   @table :ha_pairing_test_store
   @input_table :ha_pairing_test_input_store
@@ -155,6 +158,18 @@ defmodule UniversalProxy.Audio.HomeAssistantPairingTest do
   defp script(results, call, replies), do: Agent.update(results, &Map.put(&1, call, replies))
 
   defp sync(pid), do: :sys.get_state(pid)
+
+  # Captures every level: the test config logs only warnings and up.
+  defp capture_all(fun) do
+    level = Logger.level()
+    Logger.configure(level: :debug)
+
+    try do
+      capture_log(fun)
+    after
+      Logger.configure(level: level)
+    end
+  end
 
   # Drops the messages of a setup step.
   defp drain do
@@ -622,13 +637,23 @@ defmodule UniversalProxy.Audio.HomeAssistantPairingTest do
       refute_received {:home_assistant_pairing, _}
       refute_received {:disconnect_clients, _}
 
-      # And the output replaces the input again.
+      # And the output replaces the input again, with its own client id and
+      # name, not the input's.
+      :ok =
+        AudioServerStub.set(ctx.audio, %{
+          @usb_key => %{key: @usb_key, sendspin_client_id: "player-id", friendly_name: "DAC"}
+        })
+
       assert :ok = HomeAssistantPairing.select(pid, :output, @usb_key)
-      assert {:ok, %{kind: :output, key: @usb_key}} = HomeAssistantPairing.selection(pid)
-      assert_received {:home_assistant_pairing, %{kind: :output, key: @usb_key}}
+
+      assert HomeAssistantPairing.selection(pid) ==
+               {:ok, %{kind: :output, key: @usb_key, client_id: "player-id", name: "DAC"}}
+
+      assert_received {:home_assistant_pairing, target}
+      assert target == %{kind: :output, key: @usb_key, name: "DAC"}
     end
 
-    test "stays selected while unplugged and applies again when it returns", ctx do
+    test "stays selected while unplugged, keeping its cached client id", ctx do
       {pid, _} = start_pairing!(ctx)
       :ok = HomeAssistantPairing.select(pid, :input, @usb_key)
       id = input_client_id(ctx)
@@ -642,9 +667,14 @@ defmodule UniversalProxy.Audio.HomeAssistantPairingTest do
 
       assert_received {:update_adapters, _espex, [sendspin: UniversalProxy.ESPHome.Sendspin]}
       assert_received {:disconnect_clients, :espex_test}
+    end
+
+    test "back under its same identity with a new name: HA isn't disconnected", ctx do
+      {pid, _} = start_pairing!(ctx)
+      :ok = HomeAssistantPairing.select(pid, :input, @usb_key)
+      id = input_client_id(ctx)
       drain()
 
-      # Back, under its same identity (and a new name): HA isn't disconnected.
       :ok = AudioServerStub.set(ctx.input, %{@usb_key => %{key: @usb_key, friendly_name: "Mic"}})
       input_added("Mic")
       sync(pid)
@@ -653,17 +683,32 @@ defmodule UniversalProxy.Audio.HomeAssistantPairingTest do
       assert {:ok, %{name: "Mic"}} = Store.get_home_assistant_pairing(ctx.store)
       assert_received {:home_assistant_pairing, %{kind: :input, key: @usb_key, name: "Mic"}}
       refute_received {:disconnect_clients, _}
+      refute_received {:update_adapters, _, _}
+    end
 
-      # Back with a new identity: HA re-reads the new client id.
+    test "back with a new identity: HA re-reads the new client id", ctx do
+      {pid, _} = start_pairing!(ctx)
+      :ok = HomeAssistantPairing.select(pid, :input, @usb_key)
+      id = input_client_id(ctx)
+      drain()
+
+      # The source made a new keypair before the input was announced.
       :ok = Input.Store.delete_config(ctx.input_store, @usb_key)
-      input_added("Mic")
-      sync(pid)
-
       new_id = input_client_id(ctx)
       assert new_id != id
+
+      log =
+        capture_all(fn ->
+          input_added("Line in")
+          sync(pid)
+        end)
+
       assert {:ok, %{client_id: ^new_id}} = HomeAssistantPairing.selection(pid)
       assert_received {:disconnect_clients, :espex_test}
       refute_received {:update_adapters, _, _}
+      # Unchanged name: nothing to show.
+      refute_received {:home_assistant_pairing, _}
+      assert log =~ "has a new client id; reconnecting Home Assistant"
     end
 
     test "has its client id caught up at start", ctx do
@@ -700,6 +745,259 @@ defmodule UniversalProxy.Audio.HomeAssistantPairingTest do
 
       refute_received {:home_assistant_pairing, _}
       assert :error = Input.Store.get_config(ctx.input_store, @usb_key)
+    end
+
+    test "is broadcast without its client id", ctx do
+      {pid, _} = start_pairing!(ctx)
+      :ok = HomeAssistantPairing.select(pid, :input, @usb_key)
+
+      assert_received {:home_assistant_pairing, target}
+      assert target == %{kind: :input, key: @usb_key, name: "Line in"}
+    end
+
+    test "can't be selected while its Input.Store is down", ctx do
+      {pid, _} = start_pairing!(ctx)
+      :ok = stop_supervised(:input_store)
+
+      assert {:error, :unavailable} = HomeAssistantPairing.select(pid, :input, @usb_key)
+      assert HomeAssistantPairing.selection(pid) == {:ok, nil}
+      refute_received {:update_adapters, _, _}
+      refute_received {:home_assistant_pairing, _}
+    end
+
+    test "keeps its cached client id on input_added while its Input.Store is down", ctx do
+      {pid, _} = start_pairing!(ctx)
+      :ok = HomeAssistantPairing.select(pid, :input, @usb_key)
+      id = input_client_id(ctx)
+      drain()
+
+      :ok = stop_supervised(:input_store)
+      input_added("Mic")
+      sync(pid)
+
+      assert HomeAssistantPairing.selection(pid) ==
+               {:ok, %{kind: :input, key: @usb_key, client_id: id, name: "Mic"}}
+
+      assert_received {:home_assistant_pairing, %{name: "Mic"}}
+      refute_received {:disconnect_clients, _}
+    end
+
+    test "with its subsystem down at load gets its client id from a later input_added", ctx do
+      :ok =
+        Store.put_home_assistant_pairing(ctx.store, %{
+          kind: :input,
+          key: @usb_key,
+          client_id: nil,
+          name: nil
+        })
+
+      :ok = stop_supervised(:input_server)
+      {pid, _} = start_pairing!(ctx, drain: false)
+
+      # Loaded and applied anyway, with nothing learned.
+      assert HomeAssistantPairing.selection(pid) ==
+               {:ok, %{kind: :input, key: @usb_key, client_id: nil, name: nil}}
+
+      assert_received {:update_adapters, _espex, [sendspin: UniversalProxy.ESPHome.Sendspin]}
+      assert_received {:disconnect_clients, :espex_test}
+      drain()
+
+      input_added("Line in")
+      sync(pid)
+
+      id = input_client_id(ctx)
+
+      assert HomeAssistantPairing.selection(pid) ==
+               {:ok, %{kind: :input, key: @usb_key, client_id: id, name: "Line in"}}
+
+      assert Store.get_home_assistant_pairing(ctx.store) ==
+               {:ok, %{kind: :input, key: @usb_key, client_id: id, name: "Line in"}}
+
+      assert_received {:home_assistant_pairing, %{kind: :input, name: "Line in"}}
+      assert_received {:disconnect_clients, :espex_test}
+    end
+
+    test "an input server that doesn't answer in time is :unavailable, not a stall", ctx do
+      {pid, _} = start_pairing!(ctx, call_timeout: 50)
+      :ok = :sys.suspend(ctx.input)
+      on_exit(fn -> if Process.alive?(ctx.input), do: :sys.resume(ctx.input) end)
+
+      assert {:error, :unavailable} = HomeAssistantPairing.select(pid, :input, @usb_key)
+      # Espex's reads are answered meanwhile.
+      assert HomeAssistantPairing.selection(pid) == {:ok, nil}
+
+      :sys.resume(ctx.input)
+      assert :ok = HomeAssistantPairing.select(pid, :input, @usb_key)
+    end
+
+    test "a failed update or reconnect is retried with an input selected", ctx do
+      {pid, results} = start_pairing!(ctx)
+      script(results, :update_adapters, [:exit])
+      script(results, :disconnect_clients, [{:error, :busy}])
+
+      assert :ok = HomeAssistantPairing.select(pid, :input, @usb_key)
+
+      for _ <- 1..2,
+          do:
+            assert_receive(
+              {:update_adapters, _espex, [sendspin: UniversalProxy.ESPHome.Sendspin]},
+              500
+            )
+
+      for _ <- 1..2, do: assert_receive({:disconnect_clients, :espex_test}, 500)
+      assert %{pending: nil} = sync(pid)
+    end
+
+    test "a new client id seen on input_added is retried until HA is reconnected", ctx do
+      {pid, results} = start_pairing!(ctx)
+      :ok = HomeAssistantPairing.select(pid, :input, @usb_key)
+      drain()
+
+      :ok = Input.Store.delete_config(ctx.input_store, @usb_key)
+      new_id = input_client_id(ctx)
+      script(results, :disconnect_clients, [:exit])
+
+      input_added("Line in")
+
+      for _ <- 1..2, do: assert_receive({:disconnect_clients, :espex_test}, 500)
+      assert %{pending: nil, selection: %{client_id: ^new_id}} = sync(pid)
+      refute_received {:update_adapters, _, _}
+    end
+
+    test "a malformed keypair is not rewritten by input_added while an id is cached", ctx do
+      {pid, _} = start_pairing!(ctx)
+      :ok = HomeAssistantPairing.select(pid, :input, @usb_key)
+      id = input_client_id(ctx)
+      drain()
+
+      {pub, _priv} = UniversalProxy.Sendspin.Noise.generate_static_keypair()
+      bad = {pub, <<1, 2, 3>>}
+      :ok = Input.Store.save_config(ctx.input_store, @usb_key, %{client_keypair: bad})
+
+      input_added("Line in")
+      sync(pid)
+
+      assert {:ok, %{client_id: ^id}} = HomeAssistantPairing.selection(pid)
+      assert {:ok, %{client_keypair: ^bad}} = Input.Store.get_config(ctx.input_store, @usb_key)
+      refute_received {:disconnect_clients, _}
+
+      # Once the source (or a token request) has replaced it, the next
+      # input_added follows the new id.
+      capture_log(fn -> send(self(), {:new_id, input_client_id(ctx)}) end)
+      assert_received {:new_id, new_id}
+      input_added("Line in")
+      sync(pid)
+
+      assert {:ok, %{client_id: ^new_id}} = HomeAssistantPairing.selection(pid)
+      assert_received {:disconnect_clients, :espex_test}
+    end
+
+    test "with no id cached, a malformed keypair is replaced, logged, and HA follows", ctx do
+      {pub, priv} = UniversalProxy.Sendspin.Noise.generate_static_keypair()
+      bad = {pub, binary_part(priv, 0, 3)}
+      :ok = Input.Store.save_config(ctx.input_store, @usb_key, %{client_keypair: bad})
+
+      :ok =
+        Store.put_home_assistant_pairing(ctx.store, %{
+          kind: :input,
+          key: @usb_key,
+          client_id: nil,
+          name: nil
+        })
+
+      log = capture_all(fn -> send(self(), {:started, start_pairing!(ctx, drain: false)}) end)
+      assert_received {:started, {pid, _results}}
+
+      {:ok, %{client_keypair: {new_pub, new_priv}}} =
+        Input.Store.get_config(ctx.input_store, @usb_key)
+
+      assert new_pub != pub
+      new_id = Input.Store.client_id(new_pub)
+      assert {:ok, %{client_id: ^new_id}} = HomeAssistantPairing.selection(pid)
+      assert_received {:disconnect_clients, :espex_test}
+
+      assert log =~ "replacing a malformed client keypair"
+
+      refute log =~ inspect(binary_part(priv, 0, 3))
+
+      for secret <- [priv, new_priv],
+          form <- [inspect(secret), Base.encode64(secret), Base.url_encode64(secret)],
+          do: refute(log =~ form)
+    end
+  end
+
+  test "an output's rename is followed without reconnecting HA", ctx do
+    {pid, _} = start_pairing!(ctx)
+    :ok = HomeAssistantPairing.select(pid, :output, @key)
+    drain()
+
+    Phoenix.PubSub.broadcast(
+      @pubsub,
+      "sendspin:state",
+      {:sendspin_state, @key, %{friendly_name: "Kitchen"}}
+    )
+
+    sync(pid)
+
+    assert HomeAssistantPairing.selection(pid) ==
+             {:ok, %{kind: :output, key: @key, client_id: "hp-id", name: "Kitchen"}}
+
+    assert {:ok, %{name: "Kitchen"}} = Store.get_home_assistant_pairing(ctx.store)
+    assert_received {:home_assistant_pairing, target}
+    assert target == %{kind: :output, key: @key, name: "Kitchen"}
+    refute_received {:disconnect_clients, _}
+  end
+
+  describe "secrets" do
+    defmodule InputTokenFacade do
+      @moduledoc false
+      # `Audio.Input.pairing_token/1` against the test's Input.Store.
+      def pairing_token(key) do
+        Input.Store.pairing_token(
+          Application.get_env(:universal_proxy, :ha_pairing_input_store),
+          key
+        )
+      end
+    end
+
+    setup ctx do
+      Application.put_env(:universal_proxy, :ha_pairing_input_store, ctx.input_store)
+      on_exit(fn -> Application.delete_env(:universal_proxy, :ha_pairing_input_store) end)
+    end
+
+    test "the token and the pairing PSK never reach the log", ctx do
+      log =
+        capture_all(fn ->
+          {pid, _} = start_pairing!(ctx)
+          :ok = HomeAssistantPairing.select(pid, :input, @usb_key)
+          assert {:ok, _token} = Sendspin.input_pairing_token(@usb_key, InputTokenFacade)
+          :ok = HomeAssistantPairing.clear(pid)
+          :ok = HomeAssistantPairing.select(pid, :output, @key)
+          :ok = HomeAssistantPairing.clear(pid)
+        end)
+
+      {:ok, token} = Input.Store.pairing_token(ctx.input_store, @usb_key)
+      {:ok, psk} = Input.Store.ensure_pairing_psk(ctx.input_store, @usb_key)
+      {:ok, %{client_keypair: {_pub, priv}}} = Input.Store.get_config(ctx.input_store, @usb_key)
+
+      assert log =~ "Home Assistant Sendspin pairing: reporting input"
+      refute log =~ token
+
+      for secret <- [psk, priv],
+          form <- [inspect(secret), Base.encode64(secret), Base.url_encode64(secret)],
+          do: refute(log =~ form)
+    end
+
+    test "a token request that fails logs nothing of it either", ctx do
+      {:ok, token} = Input.Store.pairing_token(ctx.input_store, @usb_key)
+      :ok = stop_supervised(:input_store)
+
+      log =
+        capture_all(fn ->
+          assert :not_ready = Sendspin.input_pairing_token(@usb_key, InputTokenFacade)
+        end)
+
+      refute log =~ token
     end
   end
 end

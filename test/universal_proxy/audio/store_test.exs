@@ -303,7 +303,14 @@ defmodule UniversalProxy.Audio.StoreTest do
     test "a malformed row reads as none, and is logged", %{server: server} do
       table = :sys.get_state(server).table
 
-      for row <- [:garbage, %{kind: :speaker, key: @key, client_id: nil}] do
+      for row <- [
+            :garbage,
+            %{kind: :speaker, key: @key, client_id: nil},
+            %{kind: :output, key: @key, client_id: nil, name: 5},
+            %{kind: :output, key: @key},
+            # Only the `input_key` form is an input row (see below).
+            %{kind: :input, key: @key, client_id: nil, name: nil}
+          ] do
         :ok = :dets.insert(table, {:home_assistant_pairing, row})
 
         log =
@@ -313,6 +320,87 @@ defmodule UniversalProxy.Audio.StoreTest do
 
         assert log =~ "malformed Home Assistant pairing row"
       end
+    end
+
+    test "a malformed selection is refused on put", %{server: server} do
+      for selection <- [
+            %{key: @key, kind: :bogus, client_id: nil},
+            %{key: @key, kind: :output, client_id: 5},
+            %{key: @key, kind: :output, client_id: nil, name: 5},
+            %{kind: :output, client_id: nil}
+          ] do
+        assert_raise ArgumentError, ~r/malformed/, fn ->
+          Store.put_home_assistant_pairing(server, selection)
+        end
+      end
+
+      assert Store.get_home_assistant_pairing(server) == {:ok, nil}
+    end
+
+    test "a put without kind or name is an output with no name", %{server: server} do
+      :ok = Store.put_home_assistant_pairing(server, %{key: @key, client_id: "abc"})
+
+      assert Store.get_home_assistant_pairing(server) ==
+               {:ok, %{kind: :output, key: @key, client_id: "abc", name: nil}}
+    end
+
+    # What the loader of firmware from before inputs could be selected does
+    # with the row (`main` before this change): any map with a `key` and a
+    # `client_id` is an output selection, anything else none.
+    defp legacy_read(table) do
+      case :dets.lookup(table, :home_assistant_pairing) do
+        [{_, %{key: {slot_sub, _, _}, client_id: id} = selection}]
+        when is_binary(slot_sub) and (is_binary(id) or is_nil(id)) ->
+          {:ok, selection}
+
+        [] ->
+          {:ok, nil}
+
+        [_malformed] ->
+          {:ok, nil}
+      end
+    end
+
+    test "an input selection reads as none on older firmware, an output as itself",
+         %{server: server} do
+      table = :sys.get_state(server).table
+
+      :ok =
+        Store.put_home_assistant_pairing(server, %{
+          kind: :input,
+          key: @usb_key,
+          client_id: "in",
+          name: "Line in"
+        })
+
+      assert legacy_read(table) == {:ok, nil}
+
+      :ok =
+        Store.put_home_assistant_pairing(server, %{
+          kind: :output,
+          key: @usb_key,
+          client_id: "out",
+          name: nil
+        })
+
+      assert {:ok, %{key: @usb_key, client_id: "out"}} = legacy_read(table)
+    end
+
+    test "a row written by older firmware after a rollback is read again", %{server: server} do
+      :ok =
+        Store.put_home_assistant_pairing(server, %{
+          kind: :input,
+          key: @usb_key,
+          client_id: "in",
+          name: nil
+        })
+
+      # The older firmware selected an output, writing its own shape.
+      table = :sys.get_state(server).table
+      :ok = :dets.insert(table, {:home_assistant_pairing, %{key: @key, client_id: "out"}})
+
+      assert Store.get_home_assistant_pairing(server) ==
+               {:ok, %{kind: :output, key: @key, client_id: "out", name: nil}}
     end
 
     test "a read error is an error, not no selection", %{server: server, dets_path: path} do

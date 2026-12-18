@@ -48,15 +48,15 @@ defmodule UniversalProxy.ESPHome.Sendspin do
   @impl true
   def pairing_token do
     case selection() do
-      {:ok, %{kind: :input, key: key}} -> input_pairing_token(key, Input)
-      {:ok, %{kind: :output, key: key}} -> pairing_token(key, Audio)
+      {:ok, %{kind: :input, key: key}} -> input_pairing_token(key, input_facade())
+      {:ok, %{kind: :output, key: key}} -> pairing_token(key, audio_facade())
       {:ok, nil} -> :disabled
       :error -> :not_ready
     end
   end
 
   @doc false
-  @spec client_id(HomeAssistantPairing.selection() | nil) :: String.t() | nil
+  @spec client_id(map() | nil) :: String.t() | nil
   def client_id(%{client_id: id}) when is_binary(id), do: id
   def client_id(_selection), do: nil
 
@@ -100,6 +100,10 @@ defmodule UniversalProxy.ESPHome.Sendspin do
   catch
     :exit, _reason -> :error
   end
+
+  # Test seams, like `UniversalProxyWeb.AudioLive`'s `:audio_facade`.
+  defp audio_facade, do: Application.get_env(:universal_proxy, :sendspin_audio_facade, Audio)
+  defp input_facade, do: Application.get_env(:universal_proxy, :sendspin_input_facade, Input)
 
   # Down, or the selection not loaded yet: unknown, not empty.
   defp selection do
