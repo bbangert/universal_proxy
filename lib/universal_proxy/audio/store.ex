@@ -134,17 +134,42 @@ defmodule UniversalProxy.Audio.Store do
   end
 
   @typedoc """
-  The output reported to Home Assistant for Sendspin auto-pairing (see
-  `UniversalProxy.Audio.HomeAssistantPairing`): its key and the last
-  Sendspin `client_id` seen for it (`nil` until its player has listened).
+  The Sendspin client reported to Home Assistant for auto-pairing (see
+  `UniversalProxy.Audio.HomeAssistantPairing`): an audio output's player or
+  an audio input's source (`kind`; an output and an input of one device
+  share a key), its key, the last Sendspin `client_id` seen for it (`nil`
+  until known) and its name when last seen (`nil` until then), shown while
+  it is away.
   """
-  @type home_assistant_pairing :: %{key: output_key(), client_id: String.t() | nil}
+  @type home_assistant_pairing :: %{
+          kind: :output | :input,
+          key: output_key(),
+          client_id: String.t() | nil,
+          name: String.t() | nil
+        }
+
+  @typedoc """
+  What `put_home_assistant_pairing/2` accepts: a `t:home_assistant_pairing/0`,
+  where a missing `kind` means `:output` and a missing `name` means `nil`.
+  """
+  @type home_assistant_pairing_params :: %{
+          required(:key) => output_key(),
+          required(:client_id) => String.t() | nil,
+          optional(:kind) => :output | :input,
+          optional(:name) => String.t() | nil
+        }
 
   @doc """
   The persisted Home Assistant pairing selection: `{:ok, nil}` when none is
   set (a malformed row is logged and reads as none), `{:error, reason}` when
   DETS can't be read. Kept in the same table as the output rows, under a
-  non-tuple key that `get_all/1` skips.
+  non-tuple key that `get_all/1` skips. A row written before inputs could be
+  selected (no `kind`, no `name`) reads as an output selection.
+
+  An input's row stores its key as `input_key`, not `key`: firmware from
+  before inputs could be selected reads any row with a `key` as an output
+  selection, so after a rollback it would report the output that shares the
+  input's key. Without `key` it reads the row as malformed, which is none.
   """
   @spec get_home_assistant_pairing(GenServer.server()) ::
           {:ok, home_assistant_pairing() | nil} | {:error, term()}
@@ -154,18 +179,27 @@ defmodule UniversalProxy.Audio.Store do
 
   @doc """
   Persist the Home Assistant pairing selection; `nil` clears it. Returns
-  `{:error, reason}` if DETS rejects the write.
+  `{:error, reason}` if DETS rejects the write; raises `ArgumentError` for a
+  malformed selection.
   """
-  @spec put_home_assistant_pairing(GenServer.server(), home_assistant_pairing() | nil) ::
+  @spec put_home_assistant_pairing(GenServer.server(), home_assistant_pairing_params() | nil) ::
           :ok | {:error, term()}
   def put_home_assistant_pairing(server \\ __MODULE__, selection)
 
   def put_home_assistant_pairing(server, nil),
     do: GenServer.call(server, {:put_home_assistant_pairing, nil})
 
-  def put_home_assistant_pairing(server, %{key: {slot_sub, _, _}, client_id: id} = selection)
-      when is_binary(slot_sub) and (is_binary(id) or is_nil(id)) do
-    GenServer.call(server, {:put_home_assistant_pairing, Map.take(selection, [:key, :client_id])})
+  def put_home_assistant_pairing(server, selection) when is_map(selection) do
+    case normalize_home_assistant_pairing(selection) do
+      {:ok, selection} ->
+        GenServer.call(
+          server,
+          {:put_home_assistant_pairing, home_assistant_pairing_row(selection)}
+        )
+
+      :error ->
+        raise ArgumentError, "malformed Home Assistant pairing selection"
+    end
   end
 
   # -- Server Callbacks --
@@ -239,10 +273,6 @@ defmodule UniversalProxy.Audio.Store do
   def handle_call(:get_home_assistant_pairing, _from, state) do
     result =
       case :dets.lookup(state.table, @home_assistant_pairing) do
-        [{_, %{key: {slot_sub, _, _}, client_id: id} = selection}]
-        when is_binary(slot_sub) and (is_binary(id) or is_nil(id)) ->
-          {:ok, selection}
-
         [] ->
           {:ok, nil}
 
@@ -250,9 +280,15 @@ defmodule UniversalProxy.Audio.Store do
           Logger.error("Audio store Home Assistant pairing read failed: #{inspect(reason)}")
           {:error, reason}
 
-        [_malformed] ->
-          Logger.warning("Audio store: ignoring a malformed Home Assistant pairing row")
-          {:ok, nil}
+        [{_, row}] ->
+          case read_home_assistant_pairing_row(row) do
+            {:ok, selection} ->
+              {:ok, selection}
+
+            :error ->
+              Logger.warning("Audio store: ignoring a malformed Home Assistant pairing row")
+              {:ok, nil}
+          end
       end
 
     {:reply, result, state}
@@ -400,6 +436,34 @@ defmodule UniversalProxy.Audio.Store do
   defp generate_client_id do
     :crypto.strong_rand_bytes(16) |> Base.encode16(case: :lower)
   end
+
+  # See `get_home_assistant_pairing/1` for why an input's key is renamed.
+  defp home_assistant_pairing_row(%{kind: :input, key: key} = selection),
+    do: selection |> Map.delete(:key) |> Map.put(:input_key, key)
+
+  defp home_assistant_pairing_row(selection), do: selection
+
+  defp read_home_assistant_pairing_row(%{kind: :input, input_key: key} = row)
+       when not is_map_key(row, :key),
+       do:
+         row |> Map.delete(:input_key) |> Map.put(:key, key) |> normalize_home_assistant_pairing()
+
+  # An input row with a `key` would read as an output on older firmware.
+  defp read_home_assistant_pairing_row(%{kind: :input}), do: :error
+  defp read_home_assistant_pairing_row(row), do: normalize_home_assistant_pairing(row)
+
+  # A row without `kind` was written when only outputs could be selected.
+  defp normalize_home_assistant_pairing(%{key: {slot_sub, _, _} = key, client_id: id} = row)
+       when is_binary(slot_sub) and (is_binary(id) or is_nil(id)) do
+    kind = Map.get(row, :kind, :output)
+    name = Map.get(row, :name)
+
+    if kind in [:output, :input] and (is_binary(name) or is_nil(name)),
+      do: {:ok, %{kind: kind, key: key, client_id: id, name: name}},
+      else: :error
+  end
+
+  defp normalize_home_assistant_pairing(_row), do: :error
 
   defp dets_path do
     if File.dir?("/data") do

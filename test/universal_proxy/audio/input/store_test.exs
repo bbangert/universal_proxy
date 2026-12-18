@@ -174,14 +174,121 @@ defmodule UniversalProxy.Audio.Input.StoreTest do
       :ok = Store.save_config(server, @key, %{client_keypair: bad_keypair})
       {:ok, %{client_keypair: ^bad_keypair}} = Store.get_config(server, @key)
 
-      {:ok, {new_pub, new_priv}} = Store.ensure_client_keypair(server, @key)
+      ExUnit.CaptureLog.capture_log(fn ->
+        send(self(), {:keypair, Store.ensure_client_keypair(server, @key)})
+      end)
 
+      assert_received {:keypair, {:ok, {new_pub, new_priv}}}
       assert byte_size(new_pub) == 32
       assert byte_size(new_priv) == 32
       assert {new_pub, new_priv} != bad_keypair
 
       {:ok, cfg} = Store.get_config(server, @key)
       assert cfg.client_keypair == {new_pub, new_priv}
+    end
+  end
+
+  describe "ensure_client_id/3 and fetch_client_id/3" do
+    test "fetch makes nothing; ensure makes the keypair and answers only its id",
+         %{server: server} do
+      assert :error = Store.fetch_client_id(server, @key)
+      assert :error = Store.get_config(server, @key)
+
+      assert {:ok, id} = Store.ensure_client_id(server, @key)
+      assert is_binary(id)
+
+      {:ok, %{client_keypair: {pub, _priv}}} = Store.get_config(server, @key)
+      assert id == Store.client_id(pub)
+      assert Store.ensure_client_id(server, @key) == {:ok, id}
+      assert Store.fetch_client_id(server, @key) == {:ok, id}
+    end
+
+    test "a malformed keypair: fetch leaves it, ensure replaces it and logs no key material",
+         %{server: server} do
+      {pub, priv} = Noise.generate_static_keypair()
+      bad = {pub, binary_part(priv, 0, 3)}
+      :ok = Store.save_config(server, @key, %{client_keypair: bad})
+
+      assert :error = Store.fetch_client_id(server, @key)
+      assert {:ok, %{client_keypair: ^bad}} = Store.get_config(server, @key)
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert {:ok, id} = Store.ensure_client_id(server, @key)
+          send(self(), {:id, id})
+        end)
+
+      assert_received {:id, id}
+      {:ok, %{client_keypair: {new_pub, new_priv}}} = Store.get_config(server, @key)
+      assert id == Store.client_id(new_pub)
+      assert id != Store.client_id(pub)
+      assert log =~ "replacing a malformed client keypair"
+      refute log =~ inspect(binary_part(priv, 0, 3))
+
+      for secret <- [pub, priv, new_priv],
+          form <- [inspect(secret), Base.encode64(secret), Base.url_encode64(secret)],
+          do: refute(log =~ form)
+    end
+
+    test "a first keypair is made without a warning", %{server: server} do
+      log =
+        ExUnit.CaptureLog.capture_log(fn -> {:ok, _} = Store.ensure_client_id(server, @key) end)
+
+      refute log =~ "malformed"
+    end
+  end
+
+  describe "the client id broadcast" do
+    @pubsub :audio_input_store_test_pubsub
+
+    setup %{dets_path: path} do
+      start_supervised!({Phoenix.PubSub, name: @pubsub})
+      :ok = stop_supervised(UniversalProxy.Audio.Input.Store)
+
+      server =
+        start_supervised!(
+          {Store, name: nil, table: @table, dets_path: path, pubsub: @pubsub},
+          id: :broadcasting
+        )
+
+      Phoenix.PubSub.subscribe(@pubsub, Store.client_id_topic())
+      {:ok, server: server}
+    end
+
+    test "announces a first keypair's id, and nothing on a read", %{server: server} do
+      {:ok, id} = Store.ensure_client_id(server, @key)
+      assert_received {:sendspin_input_client_id, payload}
+      assert payload == %{key: @key, client_id: id}
+
+      {:ok, ^id} = Store.ensure_client_id(server, @key)
+      {:ok, _keypair} = Store.ensure_client_keypair(server, @key)
+      {:ok, _token} = Store.pairing_token(server, @key)
+      {:ok, ^id} = Store.fetch_client_id(server, @key)
+      refute_received {:sendspin_input_client_id, _}
+    end
+
+    test "a token request announces the keypair it makes", %{server: server} do
+      {:ok, _token} = Store.pairing_token(server, @usb_key)
+      {:ok, id} = Store.fetch_client_id(server, @usb_key)
+      assert_received {:sendspin_input_client_id, %{key: @usb_key, client_id: ^id}}
+    end
+
+    test "announces the replacement of a malformed keypair, with no key material",
+         %{server: server} do
+      {pub, priv} = Noise.generate_static_keypair()
+      :ok = Store.save_config(server, @key, %{client_keypair: {pub, binary_part(priv, 0, 3)}})
+      refute_received {:sendspin_input_client_id, _}
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:ok, {new_pub, new_priv}} = Store.ensure_client_keypair(server, @key)
+        send(self(), {:new, new_pub, new_priv})
+      end)
+
+      assert_received {:new, new_pub, _new_priv}
+      new_id = Store.client_id(new_pub)
+      assert new_id != Store.client_id(pub)
+      assert_received {:sendspin_input_client_id, payload}
+      assert payload == %{key: @key, client_id: new_id}
     end
   end
 

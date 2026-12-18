@@ -32,6 +32,11 @@ defmodule UniversalProxy.Audio.Input.Server do
       "sendspin:input_removed"  {:sendspin_input_removed, %{key: key}}
       "sendspin:input_state"    {:input_state, key, state_map}
 
+  A fourth, `"sendspin:input_client_id"` (`{:sendspin_input_client_id,
+  %{key: key, client_id: id}}`), is owned by `Audio.Input.Store`: it fires
+  whenever a keypair is generated and persisted for an input, by whichever
+  caller.
+
   `input_map` is what `list_inputs/1` returns for a single entry: enumerate
   info merged with the *non-secret* half of the persisted config (the name,
   and a `pairings` summary of `%{server_id, paired_at}` per paired server,
@@ -175,11 +180,13 @@ defmodule UniversalProxy.Audio.Input.Server do
 
   @doc """
   Look up a single input by key. Returns `{:ok, merged_map}` if the input is
-  currently present, `:error` otherwise.
+  currently present, `:error` otherwise. Exits if the server doesn't
+  answer within `timeout`.
   """
-  @spec get_input(GenServer.server(), key()) :: {:ok, map()} | :error
-  def get_input(server \\ __MODULE__, {slot_sub, _vid, _pid} = key) when is_binary(slot_sub) do
-    GenServer.call(server, {:get_input, key})
+  @spec get_input(GenServer.server(), key(), timeout()) :: {:ok, map()} | :error
+  def get_input(server \\ __MODULE__, {slot_sub, _vid, _pid} = key, timeout \\ 5_000)
+      when is_binary(slot_sub) do
+    GenServer.call(server, {:get_input, key}, timeout)
   end
 
   @doc """

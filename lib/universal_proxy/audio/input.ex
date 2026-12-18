@@ -44,6 +44,18 @@ defmodule UniversalProxy.Audio.Input do
   end
 
   @doc """
+  Like `list_inputs/0`, but tells an empty list from an input subtree that
+  isn't running (yet): `{:ok, inputs}` once the server answers, which is
+  after its first enumeration, or `:error`.
+  """
+  @spec fetch_inputs() :: {:ok, [map()]} | :error
+  def fetch_inputs do
+    {:ok, Server.list_inputs()}
+  catch
+    :exit, _ -> :error
+  end
+
+  @doc """
   Look up a single input. Returns `{:ok, merged_map}` if present, `:error`
   otherwise — including when the input subtree isn't running.
   """

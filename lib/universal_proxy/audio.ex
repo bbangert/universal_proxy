@@ -197,40 +197,59 @@ defmodule UniversalProxy.Audio do
   end
 
   @doc """
-  The output reported to Home Assistant for Sendspin auto-pairing, or
-  `nil` when none is (or the audio subsystem is down). See
+  The output or input reported to Home Assistant for Sendspin
+  auto-pairing (`%{kind, key, name}`, present or not), or `nil` when none
+  is (or the audio subsystem is down). See
   `UniversalProxy.Audio.HomeAssistantPairing`.
   """
-  @spec home_assistant_pairing() :: key() | nil
+  @spec home_assistant_pairing() :: HomeAssistantPairing.target() | nil
   def home_assistant_pairing do
     case HomeAssistantPairing.selection() do
-      {:ok, %{key: key}} -> key
-      _none_or_unavailable -> nil
+      {:ok, selection} -> HomeAssistantPairing.target(selection)
+      _unavailable -> nil
     end
   catch
     :exit, _ -> nil
   end
 
   @doc """
-  Report the output `key` to Home Assistant for Sendspin auto-pairing,
-  replacing any other. `{:error, :not_found}` when the output isn't
-  present, `{:error, :unavailable}` while the audio subsystem is down.
+  Report the output or input (`kind`) `key` to Home Assistant for Sendspin
+  auto-pairing, replacing any other of either kind. `{:error, :not_found}`
+  when it isn't present, `{:error, :unavailable}` while the audio
+  subsystem is down.
   """
-  @spec select_home_assistant_pairing(key()) ::
+  @spec select_home_assistant_pairing(HomeAssistantPairing.kind(), key()) ::
           :ok | {:error, :not_found | :unavailable | term()}
-  def select_home_assistant_pairing({_, _, _} = key) do
-    HomeAssistantPairing.select(key)
+  def select_home_assistant_pairing(kind, {_, _, _} = key) when kind in [:output, :input] do
+    HomeAssistantPairing.select(kind, key)
   catch
     :exit, _ -> {:error, :unavailable}
   end
 
   @doc """
-  Stop reporting any output to Home Assistant. `{:error, :unavailable}`
-  while the audio subsystem is down.
+  Report the output or input (`kind`) `key` to Home Assistant unless it is
+  the one reported, and stop reporting it if it is, decided against the
+  current selection (see `HomeAssistantPairing.toggle/3`): `{:ok,
+  :selected}` or `{:ok, :cleared}`. `{:error, :unavailable}` while the audio
+  subsystem is down.
   """
-  @spec clear_home_assistant_pairing() :: :ok | {:error, :unavailable | term()}
-  def clear_home_assistant_pairing do
-    HomeAssistantPairing.clear()
+  @spec toggle_home_assistant_pairing(HomeAssistantPairing.kind(), key()) ::
+          {:ok, :selected | :cleared} | {:error, :not_found | :unavailable | term()}
+  def toggle_home_assistant_pairing(kind, {_, _, _} = key) when kind in [:output, :input] do
+    HomeAssistantPairing.toggle(kind, key)
+  catch
+    :exit, _ -> {:error, :unavailable}
+  end
+
+  @doc """
+  Stop reporting the output or input (`kind`) `key` to Home Assistant, if
+  it is still the one reported: `{:error, :not_selected}` (nothing changed)
+  otherwise, `{:error, :unavailable}` while the audio subsystem is down.
+  """
+  @spec clear_home_assistant_pairing(HomeAssistantPairing.kind(), key()) ::
+          :ok | {:error, :not_selected | :unavailable | term()}
+  def clear_home_assistant_pairing(kind, {_, _, _} = key) when kind in [:output, :input] do
+    HomeAssistantPairing.clear(kind, key)
   catch
     :exit, _ -> {:error, :unavailable}
   end
