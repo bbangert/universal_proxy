@@ -57,10 +57,22 @@ defmodule UniversalProxy.Audio.Input.Store do
 
   The file holds private key material, so it is kept owner-only (`0600`).
 
+  ## Client id changes
+
+  Whenever a keypair is generated and persisted for a key (the first one, or
+  one replacing a missing or malformed row, from whichever caller: a token
+  request, the source's handshake, `ensure_client_id/3`), its public
+  `client_id` is broadcast:
+
+      "sendspin:input_client_id"  {:sendspin_input_client_id, %{key: key, client_id: id}}
+
+  Only the key and the id: never key material. A read of an existing keypair
+  broadcasts nothing.
+
   The DETS file lives on the writable data partition on Nerves
   (`/data/audio_inputs.dets`) and in `_build/` on the host for
-  development. Tests can override via the `:dets_path`, `:table`, and
-  `:name` options to `start_link/1`.
+  development. Tests can override via the `:dets_path`, `:table`, `:name`
+  and `:pubsub` (default `UniversalProxy.PubSub`) options to `start_link/1`.
   """
 
   use GenServer
@@ -73,6 +85,8 @@ defmodule UniversalProxy.Audio.Input.Store do
   alias UniversalProxy.Sendspin.PairingToken
 
   @default_table :audio_inputs
+  @pubsub UniversalProxy.PubSub
+  @client_id_topic "sendspin:input_client_id"
 
   @type slot_sub :: String.t()
   @type vendor_id :: non_neg_integer() | nil
@@ -102,6 +116,10 @@ defmodule UniversalProxy.Audio.Input.Store do
   @legacy_pairing_keys [:psk, :psk_id, :psk_category, :server_id, :paired_at]
 
   # -- Client API --
+
+  @doc "The PubSub topic a newly persisted keypair's `client_id` is broadcast on."
+  @spec client_id_topic() :: String.t()
+  def client_id_topic, do: @client_id_topic
 
   def start_link(opts \\ []) do
     gen_opts =
@@ -327,7 +345,7 @@ defmodule UniversalProxy.Audio.Input.Store do
       {:ok, table} ->
         restrict_permissions(path)
         Logger.info("Audio input store opened at #{path}")
-        {:ok, %{table: table}}
+        {:ok, %{table: table, pubsub: Keyword.get(opts, :pubsub, @pubsub)}}
 
       {:error, reason} ->
         Logger.error("Audio input store failed to open #{path}: #{inspect(reason)}")
@@ -432,7 +450,7 @@ defmodule UniversalProxy.Audio.Input.Store do
   end
 
   def handle_call({:ensure_keypair, key}, _from, state) do
-    {:reply, ensure_keypair(state.table, key), state}
+    {:reply, ensure_keypair(state, key), state}
   end
 
   def handle_call({:fetch_client_id, key}, _from, state) do
@@ -447,7 +465,7 @@ defmodule UniversalProxy.Audio.Input.Store do
 
   def handle_call({:ensure_client_id, key}, _from, state) do
     reply =
-      case ensure_keypair(state.table, key) do
+      case ensure_keypair(state, key) do
         {:ok, {pub, _priv}} -> {:ok, client_id(pub)}
         {:error, _reason} = error -> error
       end
@@ -472,7 +490,7 @@ defmodule UniversalProxy.Audio.Input.Store do
 
   # -- Private --
 
-  defp ensure_keypair(table, key) do
+  defp ensure_keypair(%{table: table} = state, key) do
     existing = lookup(table, key)
 
     case existing[:client_keypair] do
@@ -492,6 +510,7 @@ defmodule UniversalProxy.Audio.Input.Store do
 
         with :ok <- :dets.insert(table, {key, merged}),
              :ok <- :dets.sync(table) do
+          broadcast_client_id(state, key, keypair)
           {:ok, keypair}
         else
           {:error, reason} = error ->
@@ -502,6 +521,18 @@ defmodule UniversalProxy.Audio.Input.Store do
             error
         end
     end
+  end
+
+  # Only the public half's id is broadcast. A PubSub that isn't running
+  # (its registry raises) doesn't fail the write that has been made.
+  defp broadcast_client_id(state, key, {pub, _priv}) do
+    Phoenix.PubSub.broadcast(
+      state.pubsub,
+      @client_id_topic,
+      {:sendspin_input_client_id, %{key: key, client_id: client_id(pub)}}
+    )
+  rescue
+    ArgumentError -> :ok
   end
 
   # Never inspect the row: it may hold half a private key.

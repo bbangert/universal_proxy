@@ -508,40 +508,28 @@ defmodule UniversalProxyWeb.AudioLive do
     {:noreply, update(socket, :input_pairing_tokens, &Map.delete(&1, id))}
   end
 
-  # The view's selection is updated by the broadcast, so every open page
-  # shows the same one; select vs. clear is decided from the current one,
-  # not this page's copy (another page may have changed it). Only a shown
-  # card can be toggled.
+  # Select vs. clear is decided by the selection's owner against the current
+  # selection, not this page's copy (another page may have changed it); the
+  # view then shows the current one. Only a shown card can be toggled.
   def handle_event("toggle_ha_pairing", %{"id" => id} = params, socket) do
     with {:ok, kind} <- ha_pairing_kind(params),
          true <- Map.has_key?(cards_of(socket, kind), id),
          {:ok, key} <- decode_key(id) do
-      current = current_ha_pairing()
-      socket = assign(socket, :ha_pairing, current)
-
-      if ha_selected?(current, kind, id),
-        do: ha_pairing_result(socket, key, audio_facade().clear_home_assistant_pairing()),
-        else:
-          ha_pairing_result(socket, key, audio_facade().select_home_assistant_pairing(kind, key))
+      ha_pairing_result(socket, key, audio_facade().toggle_home_assistant_pairing(kind, key))
     else
       _ -> {:noreply, socket}
     end
   end
 
-  # The stale notice's Clear, for a client that isn't shown: only while it
-  # is still the one selected, so a click on a notice another page has
-  # since replaced clears nothing (the page shows the current selection).
+  # The stale notice's Clear, for a client that isn't shown: it clears only
+  # while that client is still the one selected, so a click on a notice
+  # another page has since replaced clears nothing.
   def handle_event("clear_ha_pairing", %{"id" => id} = params, socket) do
     with {:ok, kind} <- ha_pairing_kind(params),
-         %{key: key} = current <- current_ha_pairing(),
-         true <- ha_selected?(current, kind, id) do
-      ha_pairing_result(
-        assign(socket, :ha_pairing, current),
-        key,
-        audio_facade().clear_home_assistant_pairing()
-      )
+         {:ok, key} <- decode_key(id) do
+      ha_pairing_result(socket, key, audio_facade().clear_home_assistant_pairing(kind, key))
     else
-      _ -> {:noreply, assign(socket, :ha_pairing, current_ha_pairing())}
+      _ -> {:noreply, socket}
     end
   end
 
@@ -2146,14 +2134,25 @@ defmodule UniversalProxyWeb.AudioLive do
   defp cards_of(socket, :output), do: socket.assigns.outputs
   defp cards_of(socket, :input), do: socket.assigns.inputs
 
-  defp ha_pairing_result(socket, _key, :ok), do: {:noreply, socket}
+  # Shows the selection as it now is (the broadcast follows); a Clear whose
+  # client is no longer selected changed nothing and isn't an error.
+  defp ha_pairing_result(socket, key, result) do
+    socket = assign(socket, :ha_pairing, current_ha_pairing())
 
-  defp ha_pairing_result(socket, key, {:error, reason}) do
-    Logger.warning(
-      "Audio Home Assistant pairing change failed for #{inspect(key)}: #{inspect(reason)}"
-    )
+    case result do
+      {:error, :not_selected} ->
+        {:noreply, socket}
 
-    {:noreply, put_flash(socket, :error, "Home Assistant pairing change failed")}
+      {:error, reason} ->
+        Logger.warning(
+          "Audio Home Assistant pairing change failed for #{inspect(key)}: #{inspect(reason)}"
+        )
+
+        {:noreply, put_flash(socket, :error, "Home Assistant pairing change failed")}
+
+      _ok ->
+        {:noreply, socket}
+    end
   end
 
   # Strip control chars + trim + cap length. Used both in the modal's

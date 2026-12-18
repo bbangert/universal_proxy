@@ -32,6 +32,11 @@ defmodule UniversalProxy.Audio.Input.Server do
       "sendspin:input_removed"  {:sendspin_input_removed, %{key: key}}
       "sendspin:input_state"    {:input_state, key, state_map}
 
+  A fourth, `"sendspin:input_client_id"` (`{:sendspin_input_client_id,
+  %{key: key, client_id: id}}`), is owned by `Audio.Input.Store`: it fires
+  whenever a keypair is generated and persisted for an input, by whichever
+  caller.
+
   `input_map` is what `list_inputs/1` returns for a single entry: enumerate
   info merged with the *non-secret* half of the persisted config (the name,
   and a `pairings` summary of `%{server_id, paired_at}` per paired server,

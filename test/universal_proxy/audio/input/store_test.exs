@@ -238,6 +238,60 @@ defmodule UniversalProxy.Audio.Input.StoreTest do
     end
   end
 
+  describe "the client id broadcast" do
+    @pubsub :audio_input_store_test_pubsub
+
+    setup %{dets_path: path} do
+      start_supervised!({Phoenix.PubSub, name: @pubsub})
+      :ok = stop_supervised(UniversalProxy.Audio.Input.Store)
+
+      server =
+        start_supervised!(
+          {Store, name: nil, table: @table, dets_path: path, pubsub: @pubsub},
+          id: :broadcasting
+        )
+
+      Phoenix.PubSub.subscribe(@pubsub, Store.client_id_topic())
+      {:ok, server: server}
+    end
+
+    test "announces a first keypair's id, and nothing on a read", %{server: server} do
+      {:ok, id} = Store.ensure_client_id(server, @key)
+      assert_received {:sendspin_input_client_id, payload}
+      assert payload == %{key: @key, client_id: id}
+
+      {:ok, ^id} = Store.ensure_client_id(server, @key)
+      {:ok, _keypair} = Store.ensure_client_keypair(server, @key)
+      {:ok, _token} = Store.pairing_token(server, @key)
+      {:ok, ^id} = Store.fetch_client_id(server, @key)
+      refute_received {:sendspin_input_client_id, _}
+    end
+
+    test "a token request announces the keypair it makes", %{server: server} do
+      {:ok, _token} = Store.pairing_token(server, @usb_key)
+      {:ok, id} = Store.fetch_client_id(server, @usb_key)
+      assert_received {:sendspin_input_client_id, %{key: @usb_key, client_id: ^id}}
+    end
+
+    test "announces the replacement of a malformed keypair, with no key material",
+         %{server: server} do
+      {pub, priv} = Noise.generate_static_keypair()
+      :ok = Store.save_config(server, @key, %{client_keypair: {pub, binary_part(priv, 0, 3)}})
+      refute_received {:sendspin_input_client_id, _}
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:ok, {new_pub, new_priv}} = Store.ensure_client_keypair(server, @key)
+        send(self(), {:new, new_pub, new_priv})
+      end)
+
+      assert_received {:new, new_pub, _new_priv}
+      new_id = Store.client_id(new_pub)
+      assert new_id != Store.client_id(pub)
+      assert_received {:sendspin_input_client_id, payload}
+      assert payload == %{key: @key, client_id: new_id}
+    end
+  end
+
   describe "ensure_pairing_psk/2 and pairing_token/2" do
     test "mints a 32-byte pairing PSK once and keeps it", %{server: server} do
       {:ok, psk} = Store.ensure_pairing_psk(server, @key)

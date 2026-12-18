@@ -26,8 +26,12 @@ defmodule UniversalProxy.Audio.HomeAssistantPairing do
   and it monitors `Espex.Server`, which restarts with the adapters Espex was
   started with, to apply it again to each replacement. A selection that
   can't be loaded (the Store down) is not an empty one: the load is retried,
-  nothing is applied, and `selection/1`, `select/3` and `clear/1` answer
-  `{:error, :unavailable}` until it works.
+  nothing is applied, and `selection/1`, `select/3`, `toggle/3` and `clear/3`
+  answer `{:error, :unavailable}` until it works.
+
+  `toggle/3` and `clear/3` name the client they act on and decide in this
+  process, against the current selection, so a page acting on a selection
+  another page has since replaced never clears that other one.
 
   HA reads the `client_id` only when it connects, so a new one for the
   selected client also disconnects the clients. An output's comes from its
@@ -35,14 +39,16 @@ defmodule UniversalProxy.Audio.HomeAssistantPairing do
   input's is derived from the static keypair in `Audio.Input.Store`
   (`Input.Store.ensure_client_id/3`, so the private key never leaves the
   input subsystem), which is generated when the input is selected or caught
-  up with no id cached, if it doesn't exist yet. Whenever the input appears
-  (`"sendspin:input_added"`) the id is read again, without generating
-  anything when one is cached (`Input.Store.fetch_client_id/3`): a keypair
-  the source or a token request has replaced since (a malformed one is) is
-  picked up there, and HA reconnected. So it doesn't depend on the source
-  being connected. The cached `client_id` survives unplugs and reboots, so
-  HA keeps seeing the same id while the client is away or starting; the
-  token request answers `:not_ready` meanwhile.
+  up with no id cached, if it doesn't exist yet. A keypair generated later
+  by anyone (the source or a token request replacing a missing or malformed
+  one) is announced by `Input.Store` on `"sendspin:input_client_id"`, and
+  HA reconnected to the new id. Whenever the input appears
+  (`"sendspin:input_added"`) the id is also read again, without generating
+  anything when one is cached (`Input.Store.fetch_client_id/3`). So it
+  doesn't depend on the source being connected. The cached `client_id`
+  survives unplugs and reboots, so HA keeps seeing the same id while the
+  client is away or starting; the token request answers `:not_ready`
+  meanwhile.
 
   Espex connection processes read `selection/1` (through the adapter), so
   the input-side calls made from this loop (on select, on the catch-up
@@ -74,6 +80,7 @@ defmodule UniversalProxy.Audio.HomeAssistantPairing do
   @topic "sendspin:home_assistant_pairing"
   @state_topic "sendspin:state"
   @input_added_topic "sendspin:input_added"
+  @input_client_id_topic "sendspin:input_client_id"
   @default_retry_ms 1_000
   @default_call_timeout 1_000
   @max_retry_ms 30_000
@@ -162,11 +169,30 @@ defmodule UniversalProxy.Audio.HomeAssistantPairing do
   end
 
   @doc """
-  Clear the selection. `{:error, :unavailable}` until the persisted
-  selection has been loaded, `{:error, reason}` if DETS rejects the write.
+  Select the output or input (`kind`) `key` unless it is the one selected,
+  and clear the selection if it is, deciding against the current selection
+  rather than the caller's copy of it. `{:ok, :selected}` or
+  `{:ok, :cleared}`, otherwise the errors of `select/3` and `clear/3`.
   """
-  @spec clear(GenServer.server()) :: :ok | {:error, term()}
-  def clear(server \\ __MODULE__), do: GenServer.call(server, :clear)
+  @spec toggle(GenServer.server(), kind(), key()) ::
+          {:ok, :selected | :cleared} | {:error, :not_found | :unavailable | term()}
+  def toggle(server \\ __MODULE__, kind, {slot_sub, _vid, _pid} = key)
+      when kind in [:output, :input] and is_binary(slot_sub) do
+    GenServer.call(server, {:toggle, kind, key})
+  end
+
+  @doc """
+  Clear the selection if it is the output or input (`kind`) `key`:
+  `{:error, :not_selected}` (nothing changed) when another client or none
+  is selected, `{:error, :unavailable}` until the persisted selection has
+  been loaded, `{:error, reason}` if DETS rejects the write.
+  """
+  @spec clear(GenServer.server(), kind(), key()) ::
+          :ok | {:error, :not_selected | :unavailable | term()}
+  def clear(server \\ __MODULE__, kind, {slot_sub, _vid, _pid} = key)
+      when kind in [:output, :input] and is_binary(slot_sub) do
+    GenServer.call(server, {:clear, kind, key})
+  end
 
   @doc "The broadcast form of a selection."
   @spec target(selection() | nil) :: target() | nil
@@ -194,6 +220,7 @@ defmodule UniversalProxy.Audio.HomeAssistantPairing do
 
     Phoenix.PubSub.subscribe(t.pubsub, @state_topic)
     Phoenix.PubSub.subscribe(t.pubsub, @input_added_topic)
+    Phoenix.PubSub.subscribe(t.pubsub, @input_client_id_topic)
     {:ok, t, {:continue, :reconcile}}
   end
 
@@ -205,32 +232,23 @@ defmodule UniversalProxy.Audio.HomeAssistantPairing do
   def handle_continue(:reconcile, t), do: {:noreply, apply_pending(%{t | pending: :load})}
 
   @impl true
-  def handle_call(:selection, _from, %{loaded?: false} = t),
+  def handle_call(_request, _from, %{loaded?: false} = t),
     do: {:reply, {:error, :unavailable}, t}
 
   def handle_call(:selection, _from, t), do: {:reply, {:ok, t.selection}, t}
 
-  def handle_call({:select, _kind, _key}, _from, %{loaded?: false} = t),
-    do: {:reply, {:error, :unavailable}, t}
+  def handle_call({:select, kind, key}, _from, t), do: select_client(t, kind, key)
 
-  def handle_call(:clear, _from, %{loaded?: false} = t),
-    do: {:reply, {:error, :unavailable}, t}
+  def handle_call({:toggle, kind, key}, _from, %{selection: %{kind: kind, key: key}} = t),
+    do: t |> change(nil) |> tag_ok(:cleared)
 
-  def handle_call({:select, kind, key}, _from, %{selection: %{kind: kind, key: key}} = t),
-    do: {:reply, :ok, t}
+  def handle_call({:toggle, kind, key}, _from, t),
+    do: t |> select_client(kind, key) |> tag_ok(:selected)
 
-  def handle_call({:select, kind, key}, _from, t) do
-    case lookup(t, kind, key) do
-      {:ok, %{client_id: id, name: name}} ->
-        change(t, %{kind: kind, key: key, client_id: id, name: name})
+  def handle_call({:clear, kind, key}, _from, %{selection: %{kind: kind, key: key}} = t),
+    do: change(t, nil)
 
-      {:error, _reason} = error ->
-        {:reply, error, t}
-    end
-  end
-
-  def handle_call(:clear, _from, %{selection: nil} = t), do: {:reply, :ok, t}
-  def handle_call(:clear, _from, t), do: change(t, nil)
+  def handle_call({:clear, _kind, _key}, _from, t), do: {:reply, {:error, :not_selected}, t}
 
   @impl true
   def handle_info({:sendspin_state, key, payload}, %{selection: %{kind: :output, key: key}} = t),
@@ -249,6 +267,15 @@ defmodule UniversalProxy.Audio.HomeAssistantPairing do
 
     {:noreply, observe(t, id, name_of(input))}
   end
+
+  # A keypair the input subsystem has generated for the selected input
+  # (e.g. replacing a malformed one on a token request).
+  def handle_info(
+        {:sendspin_input_client_id, %{key: key, client_id: id}},
+        %{selection: %{kind: :input, key: key}} = t
+      )
+      when is_binary(id),
+      do: {:noreply, observe(t, id, nil)}
 
   # Catch up with a `client_id` or name that changed while this process was
   # down. A select or clear made since has read the client afresh.
@@ -277,6 +304,21 @@ defmodule UniversalProxy.Audio.HomeAssistantPairing do
   def handle_info(_msg, t), do: {:noreply, t}
 
   # -- Private --
+
+  defp select_client(%{selection: %{kind: kind, key: key}} = t, kind, key), do: {:reply, :ok, t}
+
+  defp select_client(t, kind, key) do
+    case lookup(t, kind, key) do
+      {:ok, %{client_id: id, name: name}} ->
+        change(t, %{kind: kind, key: key, client_id: id, name: name})
+
+      {:error, _reason} = error ->
+        {:reply, error, t}
+    end
+  end
+
+  defp tag_ok({:reply, :ok, t}, tag), do: {:reply, {:ok, tag}, t}
+  defp tag_ok(reply, _tag), do: reply
 
   defp change(t, selection) do
     case store_put(t, selection) do

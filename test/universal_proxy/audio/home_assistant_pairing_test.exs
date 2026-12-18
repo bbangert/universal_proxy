@@ -74,6 +74,7 @@ defmodule UniversalProxy.Audio.HomeAssistantPairingTest do
      audio: audio,
      input: input,
      input_store: input_store,
+     input_path: input_path,
      path: path,
      espex: register_espex!(:espex_test)}
   end
@@ -210,7 +211,8 @@ defmodule UniversalProxy.Audio.HomeAssistantPairingTest do
         {pid, _} = start_pairing!(ctx, drain: false)
 
         assert HomeAssistantPairing.selection(pid) == {:error, :unavailable}
-        assert {:error, :unavailable} = HomeAssistantPairing.clear(pid)
+        assert {:error, :unavailable} = HomeAssistantPairing.clear(pid, :output, @key)
+        assert {:error, :unavailable} = HomeAssistantPairing.toggle(pid, :output, @key)
         assert %{pending: :load, timer: timer} = sync(pid)
         assert is_reference(timer)
         refute_receive {:update_adapters, _, _}, 50
@@ -236,7 +238,7 @@ defmodule UniversalProxy.Audio.HomeAssistantPairingTest do
       assert HomeAssistantPairing.selection(pid) == {:error, :unavailable}
       refute HomeAssistantPairing.selected?(pid)
       assert {:error, :unavailable} = HomeAssistantPairing.select(pid, :output, @usb_key)
-      assert {:error, :unavailable} = HomeAssistantPairing.clear(pid)
+      assert {:error, :unavailable} = HomeAssistantPairing.clear(pid, :output, @key)
       refute_receive {:update_adapters, _, _}, 50
       refute_received {:disconnect_clients, _}
 
@@ -256,7 +258,7 @@ defmodule UniversalProxy.Audio.HomeAssistantPairingTest do
       assert HomeAssistantPairing.selection(pid) ==
                {:ok, %{kind: :output, key: @key, client_id: "hp-id", name: nil}}
 
-      assert :ok = HomeAssistantPairing.clear(pid)
+      assert :ok = HomeAssistantPairing.clear(pid, :output, @key)
     end
   end
 
@@ -327,7 +329,7 @@ defmodule UniversalProxy.Audio.HomeAssistantPairingTest do
     assert_received {:disconnect_clients, _}
     drain()
 
-    assert :ok = HomeAssistantPairing.clear(pid)
+    assert :ok = HomeAssistantPairing.clear(pid, :output, @key)
 
     assert HomeAssistantPairing.selection(pid) == {:ok, nil}
     assert Store.get_home_assistant_pairing(ctx.store) == {:ok, nil}
@@ -336,8 +338,79 @@ defmodule UniversalProxy.Audio.HomeAssistantPairingTest do
     assert_received {:disconnect_clients, :espex_test}
 
     # Already clear.
-    assert :ok = HomeAssistantPairing.clear(pid)
+    assert {:error, :not_selected} = HomeAssistantPairing.clear(pid, :output, @key)
     refute_received {:update_adapters, _, _}
+  end
+
+  describe "acting on a named client" do
+    test "a clear for a selection since replaced leaves the new one intact", ctx do
+      {pid, _} = start_pairing!(ctx)
+
+      # Page A shows the output selected; page B then selects the input.
+      :ok = HomeAssistantPairing.select(pid, :output, @key)
+      :ok = HomeAssistantPairing.select(pid, :input, @usb_key)
+      drain()
+
+      # A's Clear names the output it showed.
+      assert {:error, :not_selected} = HomeAssistantPairing.clear(pid, :output, @key)
+      # The output with the selected input's key is another client.
+      assert {:error, :not_selected} = HomeAssistantPairing.clear(pid, :output, @usb_key)
+
+      assert {:ok, %{kind: :input, key: @usb_key}} = HomeAssistantPairing.selection(pid)
+      assert {:ok, %{kind: :input, key: @usb_key}} = Store.get_home_assistant_pairing(ctx.store)
+      refute_received {:home_assistant_pairing, _}
+      refute_received {:update_adapters, _, _}
+      refute_received {:disconnect_clients, _}
+
+      assert :ok = HomeAssistantPairing.clear(pid, :input, @usb_key)
+      assert HomeAssistantPairing.selection(pid) == {:ok, nil}
+      assert {:error, :not_selected} = HomeAssistantPairing.clear(pid, :input, @usb_key)
+    end
+
+    test "a toggle selects an unselected client and clears the selected one", ctx do
+      {pid, _} = start_pairing!(ctx)
+
+      assert {:ok, :selected} = HomeAssistantPairing.toggle(pid, :output, @key)
+      assert {:ok, %{kind: :output, key: @key}} = HomeAssistantPairing.selection(pid)
+      assert_received {:home_assistant_pairing, %{kind: :output, key: @key}}
+      assert_received {:disconnect_clients, :espex_test}
+      drain()
+
+      assert {:ok, :cleared} = HomeAssistantPairing.toggle(pid, :output, @key)
+      assert HomeAssistantPairing.selection(pid) == {:ok, nil}
+      assert Store.get_home_assistant_pairing(ctx.store) == {:ok, nil}
+      assert_received {:home_assistant_pairing, nil}
+      assert_received {:update_adapters, _espex, [sendspin: nil]}
+    end
+
+    test "a toggle decides against the current selection, kind included", ctx do
+      {pid, _} = start_pairing!(ctx)
+
+      # Page A showed nothing selected, B has since selected the USB output:
+      # A's toggle of the input with the same key selects the input.
+      :ok = HomeAssistantPairing.select(pid, :output, @usb_key)
+      assert {:ok, :selected} = HomeAssistantPairing.toggle(pid, :input, @usb_key)
+      assert {:ok, %{kind: :input, key: @usb_key}} = HomeAssistantPairing.selection(pid)
+
+      # And the output's toggle selects the output, not clearing the input.
+      assert {:ok, :selected} = HomeAssistantPairing.toggle(pid, :output, @usb_key)
+      assert {:ok, %{kind: :output, key: @usb_key}} = HomeAssistantPairing.selection(pid)
+
+      # Another output's toggle replaces it.
+      assert {:ok, :selected} = HomeAssistantPairing.toggle(pid, :output, @key)
+      assert {:ok, %{kind: :output, key: @key}} = HomeAssistantPairing.selection(pid)
+    end
+
+    test "a toggle that can't select changes nothing", ctx do
+      {pid, _} = start_pairing!(ctx)
+      :ok = HomeAssistantPairing.select(pid, :output, @key)
+      drain()
+
+      assert {:error, :not_found} = HomeAssistantPairing.toggle(pid, :input, @key)
+      assert {:ok, %{kind: :output, key: @key}} = HomeAssistantPairing.selection(pid)
+      refute_received {:home_assistant_pairing, _}
+      refute_received {:update_adapters, _, _}
+    end
   end
 
   test "the selection survives a restart and is applied again, then HA reconnected", ctx do
@@ -449,7 +522,7 @@ defmodule UniversalProxy.Audio.HomeAssistantPairingTest do
         start_pairing!(ctx, espex_server: @espex, update_adapters: registered_update(self()))
 
       :ok = HomeAssistantPairing.select(pid, :output, @key)
-      :ok = HomeAssistantPairing.clear(pid)
+      :ok = HomeAssistantPairing.clear(pid, :output, @key)
       drain()
 
       kill_and_wait(first)
@@ -543,7 +616,7 @@ defmodule UniversalProxy.Audio.HomeAssistantPairingTest do
       script(results, :update_adapters, [:exit])
 
       :ok = HomeAssistantPairing.select(pid, :output, @key)
-      :ok = HomeAssistantPairing.clear(pid)
+      :ok = HomeAssistantPairing.clear(pid, :output, @key)
 
       assert_receive {:update_adapters, _, [sendspin: UniversalProxy.ESPHome.Sendspin]}
       assert_receive {:update_adapters, _, [sendspin: nil]}, 500
@@ -927,6 +1000,104 @@ defmodule UniversalProxy.Audio.HomeAssistantPairingTest do
     end
   end
 
+  describe "a keypair the input subsystem makes" do
+    # An Input.Store announcing on the test's PubSub.
+    setup ctx do
+      :ok = stop_supervised(:input_store)
+
+      input_store =
+        start_supervised!(
+          {Input.Store,
+           name: nil, table: @input_table, dets_path: ctx.input_path, pubsub: @pubsub},
+          id: :input_store
+        )
+
+      {:ok, input_store: input_store}
+    end
+
+    defp select_input!(ctx) do
+      {pid, _} = start_pairing!(ctx)
+      :ok = HomeAssistantPairing.select(pid, :input, @usb_key)
+      {:ok, id} = Input.Store.fetch_client_id(ctx.input_store, @usb_key)
+      # Its own keypair's announcement, already reflected.
+      sync(pid)
+      drain()
+      {pid, id}
+    end
+
+    test "selecting an input reconnects HA once, its own keypair's announcement aside",
+         ctx do
+      {pid, _} = start_pairing!(ctx)
+      :ok = HomeAssistantPairing.select(pid, :input, @usb_key)
+      assert_received {:disconnect_clients, :espex_test}
+      sync(pid)
+      refute_received {:disconnect_clients, _}
+    end
+
+    test "a token request replacing a malformed one: HA follows the new id", ctx do
+      {pid, id} = select_input!(ctx)
+
+      {pub, priv} = UniversalProxy.Sendspin.Noise.generate_static_keypair()
+      bad = {pub, binary_part(priv, 0, 3)}
+      :ok = Input.Store.save_config(ctx.input_store, @usb_key, %{client_keypair: bad})
+
+      log =
+        capture_all(fn ->
+          assert {:ok, _token} = Input.Store.pairing_token(ctx.input_store, @usb_key)
+          sync(pid)
+        end)
+
+      {:ok, new_id} = Input.Store.fetch_client_id(ctx.input_store, @usb_key)
+      assert new_id != id
+      selection = %{kind: :input, key: @usb_key, client_id: new_id, name: "Line in"}
+      assert HomeAssistantPairing.selection(pid) == {:ok, selection}
+      assert Store.get_home_assistant_pairing(ctx.store) == {:ok, selection}
+      assert_received {:disconnect_clients, :espex_test}
+      refute_received {:update_adapters, _, _}
+      refute_received {:home_assistant_pairing, _}
+      assert log =~ "has a new client id; reconnecting Home Assistant"
+    end
+
+    test "a token request making a missing one: HA follows the new id", ctx do
+      {pid, id} = select_input!(ctx)
+      :ok = Input.Store.delete_config(ctx.input_store, @usb_key)
+
+      assert {:ok, _token} = Input.Store.pairing_token(ctx.input_store, @usb_key)
+      sync(pid)
+
+      {:ok, new_id} = Input.Store.fetch_client_id(ctx.input_store, @usb_key)
+      assert new_id != id
+      assert {:ok, %{client_id: ^new_id}} = HomeAssistantPairing.selection(pid)
+      assert_received {:disconnect_clients, :espex_test}
+    end
+
+    test "another input's, or one for the output selected with its key, is ignored", ctx do
+      {pid, _} = start_pairing!(ctx)
+
+      :ok = HomeAssistantPairing.select(pid, :output, @usb_key)
+      drain()
+      assert {:ok, _token} = Input.Store.pairing_token(ctx.input_store, @usb_key)
+      sync(pid)
+
+      assert {:ok, %{kind: :output, key: @usb_key, client_id: nil}} =
+               HomeAssistantPairing.selection(pid)
+
+      refute_received {:disconnect_clients, _}
+
+      :ok = HomeAssistantPairing.select(pid, :input, @usb_key)
+      {:ok, id} = Input.Store.fetch_client_id(ctx.input_store, @usb_key)
+      sync(pid)
+      drain()
+
+      assert {:ok, _other} = Input.Store.ensure_client_id(ctx.input_store, @key)
+      sync(pid)
+
+      assert {:ok, %{kind: :input, client_id: ^id}} = HomeAssistantPairing.selection(pid)
+      refute_received {:disconnect_clients, _}
+      refute_received {:home_assistant_pairing, _}
+    end
+  end
+
   test "an output's rename is followed without reconnecting HA", ctx do
     {pid, _} = start_pairing!(ctx)
     :ok = HomeAssistantPairing.select(pid, :output, @key)
@@ -972,9 +1143,9 @@ defmodule UniversalProxy.Audio.HomeAssistantPairingTest do
           {pid, _} = start_pairing!(ctx)
           :ok = HomeAssistantPairing.select(pid, :input, @usb_key)
           assert {:ok, _token} = Sendspin.input_pairing_token(@usb_key, InputTokenFacade)
-          :ok = HomeAssistantPairing.clear(pid)
+          :ok = HomeAssistantPairing.clear(pid, :input, @usb_key)
           :ok = HomeAssistantPairing.select(pid, :output, @key)
-          :ok = HomeAssistantPairing.clear(pid)
+          :ok = HomeAssistantPairing.clear(pid, :output, @key)
         end)
 
       {:ok, token} = Input.Store.pairing_token(ctx.input_store, @usb_key)
