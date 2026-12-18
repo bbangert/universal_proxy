@@ -2912,7 +2912,7 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
       peer = Peer.command!(peer, "start")
       {_stream, peer} = Peer.await_json!(peer, "client-stream/start")
       assert_receive {:source_event, @key, :streaming}, 2_000
-      assert_received {:DOWN, ^mon, :process, ^cap1, _}
+      assert_receive {:DOWN, ^mon, :process, ^cap1, _}, 2_000
 
       cap2 = :sys.get_state(source).capture
       assert is_pid(cap2) and cap2 != cap1

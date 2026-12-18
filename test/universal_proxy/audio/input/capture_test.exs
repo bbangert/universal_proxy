@@ -10,6 +10,8 @@ defmodule UniversalProxy.Audio.Input.CaptureTest do
   # 20 ms @ 48 kHz/S16/stereo: matches Capture's private frame_duration_us/1
   # for @default_frame_bytes (3_840 * 1_000_000 / (48_000 * 2 * 2)).
   @frame_duration_us 20_000
+  # Upper bound for a message that includes fake-script (python) startup.
+  @await_ms 5_000
 
   # Writes a tiny Python script standing in for `arecord`: it emits
   # `chunks` (a list of byte counts) as successive stdout writes —
@@ -154,7 +156,7 @@ defmodule UniversalProxy.Audio.Input.CaptureTest do
       {:capture_exit, ^pid, status} ->
         {Enum.reverse(acc), status}
     after
-      2_000 -> flunk("timed out waiting for :capture_exit from #{inspect(pid)}")
+      @await_ms -> flunk("timed out waiting for :capture_exit from #{inspect(pid)}")
     end
   end
 
@@ -304,12 +306,12 @@ defmodule UniversalProxy.Audio.Input.CaptureTest do
 
     test "a normal exit is tagged with the capture's pid" do
       pid = start_capture!(arecord_path: write_fake_capture!([], 0))
-      assert_receive {:capture_exit, ^pid, 0}, 2_000
+      assert_receive {:capture_exit, ^pid, 0}, @await_ms
     end
 
     test "a non-zero exit is tagged with the capture's pid" do
       pid = start_capture!(arecord_path: write_fake_capture!([], 5))
-      assert_receive {:capture_exit, ^pid, 5}, 2_000
+      assert_receive {:capture_exit, ^pid, 5}, @await_ms
     end
 
     test "arecord stopped by a signal is reported with the capture's pid" do
@@ -317,27 +319,27 @@ defmodule UniversalProxy.Audio.Input.CaptureTest do
         start_capture!(arecord_path: write_fake_pcm!([pcm([1, 2])], hold: true), frame_bytes: 4)
 
       # The first frame proves arecord is up before it is signalled.
-      assert_receive {:capture_frame, _ts, _frame}, 2_000
+      assert_receive {:capture_frame, _ts, _frame}, @await_ms
 
       os_pid = :sys.get_state(pid).os_pid
       {_, 0} = System.cmd("kill", ["-TERM", Integer.to_string(os_pid)])
 
       # 128 + SIGTERM (15).
-      assert_receive {:capture_exit, ^pid, 143}, 2_000
+      assert_receive {:capture_exit, ^pid, 143}, @await_ms
     end
 
     test "stop/1 sends no capture_exit" do
       pid =
         start_capture!(arecord_path: write_fake_pcm!([pcm([1, 2])], hold: true), frame_bytes: 4)
 
-      assert_receive {:capture_frame, _ts, _frame}, 2_000
+      assert_receive {:capture_frame, _ts, _frame}, @await_ms
       mon = Process.monitor(pid)
 
       :ok = Capture.stop(pid)
 
       # The capture's own messages to us precede its DOWN, so once DOWN is
       # here any capture_exit it sent would be too.
-      assert_receive {:DOWN, ^mon, :process, ^pid, :normal}, 2_000
+      assert_receive {:DOWN, ^mon, :process, ^pid, :normal}, @await_ms
       refute_received {:capture_exit, _, _}
     end
   end
@@ -399,25 +401,27 @@ defmodule UniversalProxy.Audio.Input.CaptureTest do
       floor = pcm([-32_768 | List.duplicate(0, silence)])
       pid = start_capture!(arecord_path: write_fake_pcm!([click <> floor]), peak: true)
 
-      assert_receive {:capture_frame, _, ^click, 1_234}, 2_000
-      assert_receive {:capture_frame, _, ^floor, 32_768}, 2_000
-      assert_receive {:capture_exit, ^pid, 0}, 2_000
+      assert_receive {:capture_frame, _, ^click, 1_234}, @await_ms
+      assert_receive {:capture_frame, _, ^floor, 32_768}, @await_ms
+      assert_receive {:capture_exit, ^pid, 0}, @await_ms
     end
 
-    test "a non-boolean :peak is rejected at start" do
-      Process.flag(:trap_exit, true)
+    for bad <- [1, nil, "true"] do
+      test "a non-boolean :peak (#{inspect(bad)}) is rejected at start" do
+        Process.flag(:trap_exit, true)
 
-      {result, _log} =
-        ExUnit.CaptureLog.with_log(fn ->
-          Capture.start_link(
-            alsa_device: "plughw:1,0",
-            subscriber: self(),
-            arecord_path: "/bin/true",
-            peak: 1
-          )
-        end)
+        {result, _log} =
+          ExUnit.CaptureLog.with_log(fn ->
+            Capture.start_link(
+              alsa_device: "plughw:1,0",
+              subscriber: self(),
+              arecord_path: "/bin/true",
+              peak: unquote(bad)
+            )
+          end)
 
-      assert {:error, {%ArgumentError{}, _stacktrace}} = result
+        assert {:error, {%ArgumentError{}, _stacktrace}} = result
+      end
     end
   end
 

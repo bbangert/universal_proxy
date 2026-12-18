@@ -51,9 +51,12 @@ defmodule UniversalProxy.Audio.Input.Capture do
 
   `capture_pid` is this process, so a subscriber that replaces its
   capture can tell a stale exit from the current one by pid. The exit
-  message is only sent when `arecord` exits on its own; a capture
-  stopped through `stop/1` or its supervisor sends none, and its exit
-  is visible only as the link/monitor signal.
+  message is sent when `arecord` exits on its own. Stopping the capture
+  (`stop/1` or its supervisor) sends none: `terminate/2` does not. But
+  if `arecord` had already exited and its port message was queued ahead
+  of the stop request, the exit is still reported. A subscriber must
+  therefore treat a `:capture_exit` from a pid it has stopped or
+  replaced as stale.
 
   `ts_us` is derived from a single `System.monotonic_time(:microsecond)`
   read per *port message arrival*, not one clock read per emitted
