@@ -3,8 +3,8 @@ defmodule UniversalProxy.Sendspin.Wire do
   Pure Sendspin message codecs: no process, no I/O, no crypto.
 
   Covers every wire layer a `source@v1` client touches, per Sendspin
-  1.0.0-rc1 (`Sendspin/spec` @ `1.0.0-rc1`, as implemented by aiosendspin
-  10.x):
+  1.0.0-rc2 (`Sendspin/spec` @ `1.0.0-rc2`, as implemented by aiosendspin
+  14.x):
 
     * The two cleartext JSON messages exchanged before Noise starts
       (`client/init`, `server/init`), plus the `prologue/2` helper that
@@ -15,7 +15,7 @@ defmodule UniversalProxy.Sendspin.Wire do
       Noise message 1 (`psk_id` + `psk_category`, `decode_noise_msg1_payload/1`).
     * Post-handshake plaintext framing: `wrap_json/1` / `unwrap_json/1`
       prefix/strip the type-`0` byte that marks a JSON body inside one Noise
-      transport plaintext (`messaging.md` "Binary Message ID Structure").
+      transport plaintext (`messaging.md` "Binary message type structure").
     * The source-role binary audio frame: type byte `12` (`0x0C`) + **big-endian
       signed** int64 microsecond timestamp + raw audio bytes. Only the
       timestamp prefix is big-endian; PCM sample payloads are little-endian.
@@ -66,11 +66,23 @@ defmodule UniversalProxy.Sendspin.Wire do
   — so a malicious or buggy peer can't grow the atom table. A pairing
   `method` or `format` this module does not know decodes to
   `{:unknown, string}`: the spec answers it with `pair/abort`
-  (`method_not_supported`), not a protocol error.
+  (`method_not_supported`), not a protocol error. Likewise a source
+  `server/command` `command` we do not know decodes to `{:unknown, string}`,
+  which the client ignores.
+
+  ## Length limits
+
+  rc2 caps friendly-name style text in UTF-8 **bytes** (`name`,
+  `device_info` strings, the source input `name`: 64; `server/hello`
+  `languages`: 1-8 tags of at most 35). Encoders truncate our own text to the
+  cap on a codepoint boundary (`truncate_utf8/2`), so a long configured name
+  can never produce a non-compliant message; decoders treat an out-of-range
+  value from the peer as a protocol error (`messaging.md` "Out-of-range
+  values").
   """
 
   # Transport-mode binary message type byte (byte 0 of the Noise-decrypted
-  # plaintext). `messaging.md` "Binary Message ID Structure".
+  # plaintext). `messaging.md` "Binary message type structure".
   @json_body 0
   @fragment 1
   @source_audio_chunk 12
@@ -94,6 +106,12 @@ defmodule UniversalProxy.Sendspin.Wire do
   # (again, per connection) before it trips. Capping the fragment count
   # bounds that work independent of how small the attacker makes each one.
   @max_reassembled_fragments 4_096
+
+  # UTF-8 byte caps (`messaging.md` `server/hello` / `client/hello` /
+  # `client/state`, `roles/source/v1.md`).
+  @max_name_bytes 64
+  @max_languages 8
+  @max_language_tag_bytes 35
 
   @type device_info :: %{
           optional(:product_name) => String.t(),
@@ -123,10 +141,45 @@ defmodule UniversalProxy.Sendspin.Wire do
           name: String.t(),
           device_info: device_info() | nil,
           supported_roles: [String.t()],
-          source_v1_support: %{features: %{line_sense: boolean() | nil} | nil} | nil,
           supported_pair_methods: supported_pair_methods(),
           unpaired_access: %{enabled: boolean()}
         }
+
+  @type codec :: :pcm | :opus | :flac
+
+  @type server_hello :: %{
+          name: String.t(),
+          languages: [String.t()] | nil,
+          source_v1_support: %{supported_codecs: [codec()]} | nil
+        }
+
+  @type signal :: :present | :absent
+
+  @typedoc "Commands a source accepts besides `start`/`stop` (`roles/source/v1.md`)."
+  @type source_extra_command :: :set_name
+
+  @typedoc """
+  The `client/state` `source` object. `signal` is required; `nil`
+  `supported_commands` / `name` omit those fields.
+  """
+  @type client_state_source :: %{
+          required(:signal) => signal(),
+          optional(:supported_commands) => [source_extra_command()] | nil,
+          optional(:name) => String.t() | nil
+        }
+
+  @typedoc "The client-level `client/state` `client` object (`messaging.md` `client/state`)."
+  @type client_state_client :: %{supported_commands: [:set_name], name: String.t()}
+
+  @typedoc """
+  A source `server/command`. A command this module does not know decodes to
+  `{:unknown, string}`; the client ignores it (and an unlisted `set_name`).
+  """
+  @type source_command ::
+          %{command: :start}
+          | %{command: :stop, unsupported_format: boolean()}
+          | %{command: :set_name, name: String.t()}
+          | %{command: {:unknown, String.t()}}
 
   @type pairing_format :: :digits | :qr_code
 
@@ -155,7 +208,7 @@ defmodule UniversalProxy.Sendspin.Wire do
           | :unpaired
 
   @type client_stream_start :: %{
-          codec: :pcm | :opus | :flac,
+          codec: codec(),
           channels: pos_integer(),
           sample_rate: pos_integer(),
           bit_depth: pos_integer(),
@@ -323,16 +376,18 @@ defmodule UniversalProxy.Sendspin.Wire do
 
   @doc """
   Parse the generic envelope, returning the message type and its payload
-  object (defaulting to `%{}` if `payload` is absent, as for messages with no
-  fields such as `client-stream/end`).
+  object. `payload` is required even for messages with no fields (sent as
+  `{}`): a JSON body without a `type` string and a `payload` object is a
+  protocol error (`messaging.md` "Binary message type structure").
   """
   @spec decode_envelope(binary()) :: {:ok, String.t(), map()} | {:error, term()}
   def decode_envelope(text) when is_binary(text) do
     case Jason.decode(text) do
       {:ok, %{"type" => type} = message} when is_binary(type) ->
-        case Map.get(message, "payload", %{}) do
-          payload when is_map(payload) -> {:ok, type, payload}
-          _other -> {:error, :invalid_payload}
+        case Map.fetch(message, "payload") do
+          {:ok, payload} when is_map(payload) -> {:ok, type, payload}
+          {:ok, _other} -> {:error, :invalid_payload}
+          :error -> {:error, :missing_payload}
         end
 
       {:ok, _other} ->
@@ -357,6 +412,28 @@ defmodule UniversalProxy.Sendspin.Wire do
         nil -> {:unknown, type, payload}
         {tag, parser} -> tag_result(tag, parser.(payload))
       end
+    end
+  end
+
+  @doc """
+  Truncate `text` to at most `max_bytes` bytes of UTF-8 without splitting a
+  codepoint: the cut backs up over continuation bytes (`0b10xxxxxx`) to the
+  start of the codepoint that would straddle it.
+  """
+  @spec truncate_utf8(String.t(), non_neg_integer()) :: String.t()
+  def truncate_utf8(text, max_bytes)
+      when is_binary(text) and is_integer(max_bytes) and max_bytes >= 0 do
+    if byte_size(text) <= max_bytes,
+      do: text,
+      else: binary_part(text, 0, codepoint_cut(text, max_bytes))
+  end
+
+  defp codepoint_cut(_text, 0), do: 0
+
+  defp codepoint_cut(text, cut) do
+    case :binary.at(text, cut) do
+      byte when Bitwise.band(byte, 0b1100_0000) == 0b1000_0000 -> codepoint_cut(text, cut - 1)
+      _start -> cut
     end
   end
 
@@ -514,36 +591,104 @@ defmodule UniversalProxy.Sendspin.Wire do
 
   # -- server/hello --
 
-  @doc "Encode `server/hello` (server → client, first post-handshake message)."
-  @spec encode_server_hello(String.t()) :: binary()
-  def encode_server_hello(name) when is_binary(name) do
-    encode_message("server/hello", %{"name" => name})
+  @doc """
+  Encode `server/hello` (server → client, first post-handshake message).
+  `opts` may carry `:languages` and `:source_v1_support` (`%{supported_codecs:
+  [codec]}`); both are omitted when absent.
+  """
+  @spec encode_server_hello(String.t(), %{
+          optional(:languages) => [String.t()],
+          optional(:source_v1_support) => %{supported_codecs: [codec()]}
+        }) :: binary()
+  def encode_server_hello(name, opts \\ %{}) when is_binary(name) and is_map(opts) do
+    source_support =
+      case Map.get(opts, :source_v1_support) do
+        nil -> nil
+        %{supported_codecs: codecs} -> %{"supported_codecs" => Enum.map(codecs, &encode_codec/1)}
+      end
+
+    payload =
+      %{"name" => name}
+      |> maybe_put("languages", Map.get(opts, :languages))
+      |> maybe_put("source@v1_support", source_support)
+
+    encode_message("server/hello", payload)
   end
 
-  @doc "Decode `server/hello`."
-  @spec decode_server_hello(binary()) :: {:ok, %{name: String.t()}} | {:error, term()}
+  @doc """
+  Decode `server/hello`. `name` and each `languages` tag are checked against
+  their UTF-8 byte caps and `languages` against its 1-8 count; out of range is
+  a protocol error. `source@v1_support.supported_codecs` must be a non-empty
+  string list; codecs we do not recognize are dropped, as a source must.
+  """
+  @spec decode_server_hello(binary()) :: {:ok, server_hello()} | {:error, term()}
   def decode_server_hello(text),
     do: decode_as(text, "server/hello", &parse_server_hello_payload/1)
+
+  defp parse_server_hello_payload(payload) do
+    with {:ok, name} <- fetch_string(payload, "name"),
+         :ok <- check_bytes("name", name, @max_name_bytes),
+         {:ok, languages} <- parse_optional_languages(payload),
+         {:ok, source_support} <- parse_optional_server_source_support(payload) do
+      {:ok, %{name: name, languages: languages, source_v1_support: source_support}}
+    end
+  end
+
+  defp parse_optional_languages(payload) do
+    case parse_optional_string_list(payload, "languages") do
+      {:ok, nil} ->
+        {:ok, nil}
+
+      {:ok, tags} when tags == [] or length(tags) > @max_languages ->
+        {:error, {:out_of_range, "languages"}}
+
+      {:ok, tags} ->
+        if Enum.all?(tags, &(byte_size(&1) <= @max_language_tag_bytes)),
+          do: {:ok, tags},
+          else: {:error, {:out_of_range, "languages"}}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp parse_optional_server_source_support(payload) do
+    case Map.get(payload, "source@v1_support") do
+      nil ->
+        {:ok, nil}
+
+      support when is_map(support) ->
+        case fetch_string_list(support, "supported_codecs") do
+          {:ok, [_ | _] = codecs} ->
+            {:ok,
+             %{supported_codecs: for(c <- codecs, {:ok, codec} <- [decode_codec(c)], do: codec)}}
+
+          {:ok, []} ->
+            {:error, {:invalid_field, "source@v1_support.supported_codecs"}}
+
+          {:error, _} = error ->
+            error
+        end
+
+      _other ->
+        {:error, {:invalid_field, "source@v1_support"}}
+    end
+  end
 
   # -- client/hello --
 
   @doc """
-  Encode `client/hello`. `source_v1_support` is required (as `%{features:
-  ...}` or `%{}`) whenever `"source@v1"` is in `supported_roles` — a server
-  MUST NOT activate a role listed without its support object (`messaging.md`
-  `client/hello`).
+  Encode `client/hello`. rc2 defines no `source@v1` support object (the codec
+  list moved to `server/hello`). `name` and every `device_info` string are
+  truncated to their 64-byte UTF-8 cap.
   """
   @spec encode_client_hello(client_hello()) :: binary()
   def encode_client_hello(fields) when is_map(fields) do
     payload =
       %{}
-      |> Map.put("name", Map.fetch!(fields, :name))
+      |> Map.put("name", fields |> Map.fetch!(:name) |> truncate_utf8(@max_name_bytes))
       |> maybe_put("device_info", fields |> Map.get(:device_info) |> encode_device_info())
       |> Map.put("supported_roles", Map.fetch!(fields, :supported_roles))
-      |> maybe_put(
-        "source@v1_support",
-        fields |> Map.get(:source_v1_support) |> encode_source_v1_support()
-      )
       |> Map.put(
         "supported_pair_methods",
         fields |> Map.fetch!(:supported_pair_methods) |> encode_supported_pair_methods()
@@ -564,7 +709,6 @@ defmodule UniversalProxy.Sendspin.Wire do
     with {:ok, name} <- fetch_string(payload, "name"),
          {:ok, device_info} <- parse_optional_device_info(payload),
          {:ok, supported_roles} <- fetch_string_list(payload, "supported_roles"),
-         {:ok, source_v1_support} <- parse_optional_source_v1_support(payload),
          {:ok, pair_methods_raw} <- fetch_map(payload, "supported_pair_methods"),
          {:ok, pair_methods} <- parse_supported_pair_methods(pair_methods_raw),
          {:ok, unpaired_access_raw} <- fetch_map(payload, "unpaired_access"),
@@ -574,7 +718,6 @@ defmodule UniversalProxy.Sendspin.Wire do
          name: name,
          device_info: device_info,
          supported_roles: supported_roles,
-         source_v1_support: source_v1_support,
          supported_pair_methods: pair_methods,
          unpaired_access: %{enabled: unpaired_enabled}
        }}
@@ -584,11 +727,11 @@ defmodule UniversalProxy.Sendspin.Wire do
   defp encode_device_info(nil), do: nil
 
   defp encode_device_info(info) when is_map(info) do
-    %{}
-    |> maybe_put("product_name", Map.get(info, :product_name))
-    |> maybe_put("manufacturer", Map.get(info, :manufacturer))
-    |> maybe_put("software_version", Map.get(info, :software_version))
-    |> maybe_put("mac_address", Map.get(info, :mac_address))
+    for key <- [:product_name, :manufacturer, :software_version, :mac_address],
+        value = Map.get(info, key),
+        not is_nil(value),
+        into: %{},
+        do: {Atom.to_string(key), truncate_utf8(value, @max_name_bytes)}
   end
 
   defp parse_optional_device_info(payload) do
@@ -606,42 +749,6 @@ defmodule UniversalProxy.Sendspin.Wire do
 
       _other ->
         {:error, {:invalid_field, "device_info"}}
-    end
-  end
-
-  defp encode_source_v1_support(nil), do: nil
-
-  defp encode_source_v1_support(support) when is_map(support) do
-    %{} |> maybe_put("features", support |> Map.get(:features) |> encode_source_features())
-  end
-
-  defp encode_source_features(nil), do: nil
-
-  defp encode_source_features(features) when is_map(features) do
-    %{} |> maybe_put("line_sense", Map.get(features, :line_sense))
-  end
-
-  defp parse_optional_source_v1_support(payload) do
-    case Map.get(payload, "source@v1_support") do
-      nil ->
-        {:ok, nil}
-
-      support when is_map(support) ->
-        case parse_optional_source_features(support) do
-          {:ok, features} -> {:ok, %{features: features}}
-          {:error, _} = error -> error
-        end
-
-      _other ->
-        {:error, {:invalid_field, "source@v1_support"}}
-    end
-  end
-
-  defp parse_optional_source_features(support) do
-    case Map.get(support, "features") do
-      nil -> {:ok, nil}
-      features when is_map(features) -> {:ok, %{line_sense: Map.get(features, "line_sense")}}
-      _other -> {:error, {:invalid_field, "source@v1_support.features"}}
     end
   end
 
@@ -833,41 +940,91 @@ defmodule UniversalProxy.Sendspin.Wire do
 
   @doc """
   Encode `client/state`. `source` is `nil` to omit the object entirely (no
-  active `source` role), or `%{signal: nil | :present | :absent}` —
-  `signal: nil` sends `"source": {}` (line-sensing not reported), distinct
-  from omitting `source` altogether. rc1 carries full state only: every
-  message with a role object carries that object's complete state, and the
-  update an activation requires MUST include it (`messaging.md`
-  `client/state`).
+  active `source` role), otherwise a `t:client_state_source/0` whose
+  `signal` is required. `client` is the optional client-level object, sent
+  only by a client that supports a client-level command. Full state only:
+  every message with an object carries its complete state, and the update an
+  activation requires MUST include the role's object (`messaging.md`
+  `client/state`). Names are truncated to their 64-byte UTF-8 cap.
   """
-  @spec encode_client_state(boolean(), %{signal: :present | :absent | nil} | nil) :: binary()
-  def encode_client_state(available, source \\ nil) when is_boolean(available) do
+  @spec encode_client_state(boolean(), client_state_source() | nil, client_state_client() | nil) ::
+          binary()
+  def encode_client_state(available, source \\ nil, client \\ nil) when is_boolean(available) do
     payload =
-      %{"available" => available} |> maybe_put("source", encode_client_state_source(source))
+      %{"available" => available}
+      |> maybe_put("client", encode_client_state_client(client))
+      |> maybe_put("source", encode_client_state_source(source))
 
     encode_message("client/state", payload)
   end
 
-  @doc "Decode `client/state`."
+  @doc """
+  Decode `client/state`. A `source` object must carry `signal`; unknown
+  `supported_commands` entries are dropped, as a server must ignore them.
+  """
   @spec decode_client_state(binary()) ::
-          {:ok, %{available: boolean(), source: %{signal: :present | :absent | nil} | nil}}
+          {:ok,
+           %{
+             available: boolean(),
+             client: client_state_client() | nil,
+             source: client_state_source() | nil
+           }}
           | {:error, term()}
   def decode_client_state(text),
     do: decode_as(text, "client/state", &parse_client_state_payload/1)
 
+  defp encode_client_state_client(nil), do: nil
+
+  defp encode_client_state_client(%{supported_commands: commands, name: name}) do
+    %{
+      "supported_commands" => Enum.map(commands, &encode_extra_command/1),
+      "name" => truncate_utf8(name, @max_name_bytes)
+    }
+  end
+
   defp encode_client_state_source(nil), do: nil
 
-  defp encode_client_state_source(%{signal: signal}) do
-    %{} |> maybe_put("signal", signal && encode_signal(signal))
+  defp encode_client_state_source(%{signal: signal} = source) do
+    commands = Map.get(source, :supported_commands)
+    name = Map.get(source, :name)
+
+    %{"signal" => encode_signal(signal)}
+    |> maybe_put("supported_commands", encode_source_commands(commands))
+    |> maybe_put("name", name && truncate_utf8(name, @max_name_bytes))
   end
+
+  # The source object's list is absent, not empty, when it accepts none.
+  defp encode_source_commands(nil), do: nil
+  defp encode_source_commands([]), do: nil
+  defp encode_source_commands(commands), do: Enum.map(commands, &encode_extra_command/1)
 
   defp encode_signal(:present), do: "present"
   defp encode_signal(:absent), do: "absent"
 
+  defp encode_extra_command(:set_name), do: "set_name"
+
   defp parse_client_state_payload(payload) do
     with {:ok, available} <- fetch_boolean(payload, "available"),
+         {:ok, client} <- parse_optional_client_state_client(payload),
          {:ok, source} <- parse_optional_client_state_source(payload) do
-      {:ok, %{available: available, source: source}}
+      {:ok, %{available: available, client: client, source: source}}
+    end
+  end
+
+  defp parse_optional_client_state_client(payload) do
+    case Map.get(payload, "client") do
+      nil ->
+        {:ok, nil}
+
+      client when is_map(client) ->
+        with {:ok, commands} <- fetch_string_list(client, "supported_commands"),
+             {:ok, name} <- fetch_string(client, "name"),
+             :ok <- check_bytes("client.name", name, @max_name_bytes) do
+          {:ok, %{supported_commands: decode_extra_commands(commands), name: name}}
+        end
+
+      _other ->
+        {:error, {:invalid_field, "client"}}
     end
   end
 
@@ -877,11 +1034,15 @@ defmodule UniversalProxy.Sendspin.Wire do
         {:ok, nil}
 
       source when is_map(source) ->
-        case Map.get(source, "signal") do
-          nil -> {:ok, %{signal: nil}}
-          "present" -> {:ok, %{signal: :present}}
-          "absent" -> {:ok, %{signal: :absent}}
-          other -> {:error, {:invalid_field, {"source.signal", other}}}
+        with {:ok, signal} <- parse_signal(source),
+             {:ok, commands} <- parse_optional_string_list(source, "supported_commands"),
+             {:ok, name} <- parse_optional_source_name(source) do
+          {:ok,
+           %{
+             signal: signal,
+             supported_commands: commands && decode_extra_commands(commands),
+             name: name
+           }}
         end
 
       _other ->
@@ -889,33 +1050,65 @@ defmodule UniversalProxy.Sendspin.Wire do
     end
   end
 
+  defp parse_signal(source) do
+    case Map.fetch(source, "signal") do
+      {:ok, "present"} -> {:ok, :present}
+      {:ok, "absent"} -> {:ok, :absent}
+      {:ok, other} -> {:error, {:invalid_field, {"source.signal", other}}}
+      :error -> {:error, {:missing_field, "source.signal"}}
+    end
+  end
+
+  defp parse_optional_source_name(map) do
+    case Map.get(map, "name") do
+      nil ->
+        {:ok, nil}
+
+      name when is_binary(name) ->
+        with :ok <- check_bytes("source.name", name, @max_name_bytes), do: {:ok, name}
+
+      _other ->
+        {:error, {:invalid_field, "source.name"}}
+    end
+  end
+
+  defp decode_extra_commands(commands),
+    do: for("set_name" <- commands, do: :set_name)
+
   # -- server/command (source object) --
 
   @doc """
   Encode `server/command`. `source` is `nil` to omit the object (no command
-  for the source role in this message). Per ground truth §7 the source
-  command object is exactly `{"command": "start" | "stop"}` — there is no
-  `mute` for a source (that's a player-role concept).
+  for the source role in this message), otherwise a `t:source_command/0`
+  (`unsupported_format` is sent only when `true`).
   """
-  @spec encode_server_command(%{command: :start | :stop} | nil) :: binary()
+  @spec encode_server_command(source_command() | nil) :: binary()
   def encode_server_command(source \\ nil) do
     payload = %{} |> maybe_put("source", encode_server_command_source(source))
     encode_message("server/command", payload)
   end
 
-  @doc "Decode `server/command`."
+  @doc """
+  Decode `server/command`. A source `command` outside `start`/`stop`/
+  `set_name` decodes to `{:unknown, string}` — the client ignores it
+  (`roles/source/v1.md`: commands not in its `supported_commands` are
+  ignored), it is not a protocol error.
+  """
   @spec decode_server_command(binary()) ::
-          {:ok, %{source: %{command: :start | :stop} | nil}} | {:error, term()}
+          {:ok, %{source: source_command() | nil}} | {:error, term()}
   def decode_server_command(text),
     do: decode_as(text, "server/command", &parse_server_command_payload/1)
 
   defp encode_server_command_source(nil), do: nil
+  defp encode_server_command_source(%{command: :start}), do: %{"command" => "start"}
 
-  defp encode_server_command_source(%{command: command}),
-    do: %{"command" => encode_command(command)}
+  defp encode_server_command_source(%{command: :stop} = command) do
+    flag = if Map.get(command, :unsupported_format), do: true
+    maybe_put(%{"command" => "stop"}, "unsupported_format", flag)
+  end
 
-  defp encode_command(:start), do: "start"
-  defp encode_command(:stop), do: "stop"
+  defp encode_server_command_source(%{command: :set_name, name: name}),
+    do: %{"command" => "set_name", "name" => name}
 
   defp parse_server_command_payload(payload) do
     with {:ok, source} <- parse_optional_server_command_source(payload) do
@@ -926,10 +1119,33 @@ defmodule UniversalProxy.Sendspin.Wire do
   defp parse_optional_server_command_source(payload) do
     case Map.get(payload, "source") do
       nil -> {:ok, nil}
-      %{"command" => "start"} -> {:ok, %{command: :start}}
-      %{"command" => "stop"} -> {:ok, %{command: :stop}}
-      %{"command" => other} -> {:error, {:invalid_field, {"source.command", other}}}
+      source when is_map(source) -> parse_source_command(source)
       _other -> {:error, {:invalid_field, "source"}}
+    end
+  end
+
+  defp parse_source_command(source) do
+    case fetch_string(source, "command") do
+      {:ok, "start"} ->
+        {:ok, %{command: :start}}
+
+      {:ok, "stop"} ->
+        case Map.get(source, "unsupported_format", false) do
+          flag when is_boolean(flag) -> {:ok, %{command: :stop, unsupported_format: flag}}
+          _other -> {:error, {:invalid_field, "source.unsupported_format"}}
+        end
+
+      {:ok, "set_name"} ->
+        with {:ok, name} <- fetch_string(source, "name"),
+             :ok <- check_bytes("source.name", name, @max_name_bytes) do
+          {:ok, %{command: :set_name, name: name}}
+        end
+
+      {:ok, other} ->
+        {:ok, %{command: {:unknown, other}}}
+
+      {:error, _} = error ->
+        error
     end
   end
 
@@ -959,14 +1175,30 @@ defmodule UniversalProxy.Sendspin.Wire do
   def decode_client_stream_start(text),
     do: decode_as(text, "client-stream/start", &parse_client_stream_start_payload/1)
 
-  @doc "Encode `client-stream/end` (no payload fields)."
-  @spec encode_client_stream_end() :: binary()
-  def encode_client_stream_end, do: encode_message("client-stream/end", %{})
+  @doc """
+  Encode `client-stream/end`. `roles` is a non-empty list of role names
+  (e.g. `["source"]`), or `nil` to omit it, which ends every open
+  client-to-server stream.
+  """
+  @spec encode_client_stream_end([String.t(), ...] | nil) :: binary()
+  def encode_client_stream_end(roles \\ nil)
+      when is_nil(roles) or (is_list(roles) and roles != []) do
+    encode_message("client-stream/end", maybe_put(%{}, "roles", roles))
+  end
 
-  @doc "Decode `client-stream/end`."
-  @spec decode_client_stream_end(binary()) :: {:ok, %{}} | {:error, term()}
+  @doc "Decode `client-stream/end`; `roles` is `nil` when omitted."
+  @spec decode_client_stream_end(binary()) ::
+          {:ok, %{roles: [String.t(), ...] | nil}} | {:error, term()}
   def decode_client_stream_end(text),
-    do: decode_as(text, "client-stream/end", &parse_empty_payload/1)
+    do: decode_as(text, "client-stream/end", &parse_client_stream_end_payload/1)
+
+  defp parse_client_stream_end_payload(payload) do
+    case parse_optional_string_list(payload, "roles") do
+      {:ok, []} -> {:error, {:invalid_field, "roles"}}
+      {:ok, roles} -> {:ok, %{roles: roles}}
+      {:error, _} = error -> error
+    end
+  end
 
   defp encode_codec_header(nil), do: nil
   defp encode_codec_header(data) when is_binary(data), do: base64_std_encode(data)
@@ -1321,10 +1553,6 @@ defmodule UniversalProxy.Sendspin.Wire do
     end
   end
 
-  defp parse_server_hello_payload(payload) do
-    with {:ok, name} <- fetch_string(payload, "name"), do: {:ok, %{name: name}}
-  end
-
   # -- Generic dispatch table (used by decode_message/1) --
 
   defp type_tag_and_parser("client/init"), do: {:client_init, &parse_client_init_payload/1}
@@ -1349,7 +1577,8 @@ defmodule UniversalProxy.Sendspin.Wire do
   defp type_tag_and_parser("client-stream/start"),
     do: {:client_stream_start, &parse_client_stream_start_payload/1}
 
-  defp type_tag_and_parser("client-stream/end"), do: {:client_stream_end, &parse_empty_payload/1}
+  defp type_tag_and_parser("client-stream/end"),
+    do: {:client_stream_end, &parse_client_stream_end_payload/1}
 
   defp type_tag_and_parser("client/pair-pending"),
     do: {:client_pair_pending, &parse_client_pair_pending_payload/1}
@@ -1464,6 +1693,10 @@ defmodule UniversalProxy.Sendspin.Wire do
       _other ->
         {:error, {:invalid_field, key}}
     end
+  end
+
+  defp check_bytes(field, text, max) do
+    if byte_size(text) <= max, do: :ok, else: {:error, {:out_of_range, field}}
   end
 
   defp maybe_put(map, _key, nil), do: map

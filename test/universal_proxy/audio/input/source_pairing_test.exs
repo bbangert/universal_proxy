@@ -83,7 +83,7 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
     peer = Peer.activate!(peer)
     assert_receive {:source_event, @key, :activated}, 2_000
     {initial, peer} = Peer.await_client_state!(peer, false)
-    assert initial == %{"available" => false, "source" => %{}}
+    assert initial == %{"available" => false, "source" => %{"signal" => "present"}}
     {available, peer} = Peer.await_client_state!(peer, true)
     assert available["available"] == true
     assert Source.status(source) == :ready

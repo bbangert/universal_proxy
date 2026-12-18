@@ -264,8 +264,9 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
       # rc1: no trust_level; supported_pair_methods is an object that always
       # offers pairing_psk, beside the dynamic code shown on the Audio tab.
       refute Map.has_key?(hello, "trust_level")
-      # Formats live in client-stream/start, never in hello.
-      assert hello["source@v1_support"] == %{"features" => %{"line_sense" => false}}
+      # rc2: no source@v1_support in client/hello (aiosendspin 14 strict mode
+      # rejects it); formats live in client-stream/start.
+      refute Map.has_key?(hello, "source@v1_support")
       assert hello["unpaired_access"] == %{"enabled" => false}
 
       assert hello["supported_pair_methods"] == %{
@@ -281,10 +282,10 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
       # Full state only: the activation's required update carries the source
       # object, and so does every later one.
       {initial, peer} = Peer.await_client_state!(peer, false)
-      assert initial == %{"available" => false, "source" => %{}}
+      assert initial == %{"available" => false, "source" => %{"signal" => "present"}}
 
       {available, peer} = Peer.await_client_state!(peer, true)
-      assert available == %{"available" => true, "source" => %{}}
+      assert available == %{"available" => true, "source" => %{"signal" => "present"}}
       assert Source.status(source) == :ready
 
       # Nothing streams until the server asks (source@v1 defaults to stopped).
@@ -442,6 +443,25 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
       {_ts, payload, _peer} = Peer.await_audio!(peer)
       assert byte_size(payload) == @frame_bytes
       assert Source.status(source) == :streaming
+    end
+
+    test "set_name and unknown source commands are ignored, not a protocol error", ctx do
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx)
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+
+      peer = connect_available!(port, psk: psk)
+
+      peer =
+        Peer.send_message!(peer, "server/command", %{
+          "source" => %{"command" => "set_name", "name" => "Record player"}
+        })
+
+      _peer = Peer.send_message!(peer, "server/command", %{"source" => %{"command" => "rewind"}})
+
+      refute_receive {:source_event, @key, :disconnected}, 300
+      refute_received {:source_event, @key, {:error, _}}
+      assert Source.status(source) == :ready
     end
 
     test "a start with no arecord binary parks the FSM in :degraded", ctx do
