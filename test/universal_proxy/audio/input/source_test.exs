@@ -204,6 +204,160 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
     challenger
   end
 
+  # A valid `group/update` `group_id`, as aiosendspin 14 makes them
+  # (`secrets.token_urlsafe(32)`).
+  @group_id Base.url_encode64(:binary.copy(<<0xFB>>, 32), padding: false)
+
+  defp group_update(group_id) do
+    %{"playback_state" => "stopped", "group_id" => group_id, "group_name" => "Kitchen"}
+  end
+
+  # Connect with a long-term PSK and stop after the hellos: a provisional
+  # connection that has not had its first `server/activate`.
+  defp bring_up!(ctx, opts \\ []) do
+    psk = pair!(ctx)
+
+    {source, port} =
+      start_source!(ctx, Keyword.put_new(opts, :time_reply_timeout_ms, @no_reply_timeout))
+
+    assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+
+    peer = port |> Peer.connect!(psk: psk) |> Peer.handshake!() |> Peer.hello!()
+    {_hello, peer} = Peer.await_json!(peer, "client/hello")
+    {source, peer}
+  end
+
+  # `bring_up!/2`, then a first `server/activate` that activates no role.
+  defp activated_idle!(ctx) do
+    {source, peer} = bring_up!(ctx)
+
+    peer =
+      peer
+      |> Peer.activate!(roles: [], activities: [])
+      |> Peer.barrier!(source)
+      |> Peer.assert_no_stray!(["client/time"])
+
+    assert %{conn: %{activated: true}} = :sys.get_state(source)
+    {source, peer}
+  end
+
+  # One valid message of every client-to-server type `Wire` recognizes, and
+  # the cleartext-only `server/init`: none may reach the source in transport
+  # mode.
+  @misdirected_tags [
+    :client_init,
+    :client_hello,
+    :client_time,
+    :client_state,
+    :client_stream_start,
+    :client_stream_end,
+    :client_command,
+    :client_leave,
+    :client_goodbye,
+    :client_pair_pending,
+    :client_pair_init,
+    :client_pair_retry,
+    :client_pair_auth,
+    :client_pair_confirm,
+    :client_pair_finalize,
+    :server_init
+  ]
+
+  defp misdirected_message(tag) do
+    id = Base.url_encode64(:binary.copy(<<1>>, 32), padding: false)
+    bytes = :binary.copy(<<7>>, 32)
+
+    json =
+      case tag do
+        :client_init ->
+          Wire.encode_client_init(id, 1, "25519_ChaChaPoly_SHA256")
+
+        :client_hello ->
+          Wire.encode_client_hello(%{
+            name: "x",
+            supported_roles: ["source@v1"],
+            supported_pair_methods: %{},
+            unpaired_access: %{enabled: false}
+          })
+
+        :client_time ->
+          Wire.encode_client_time(1)
+
+        :client_state ->
+          Wire.encode_client_state(true)
+
+        :client_stream_start ->
+          Wire.encode_client_stream_start(%{
+            codec: :pcm,
+            channels: 2,
+            sample_rate: 48_000,
+            bit_depth: 16
+          })
+
+        :client_stream_end ->
+          Wire.encode_client_stream_end()
+
+        :client_command ->
+          Wire.encode_message("client/command", %{"controller" => %{"command" => "play"}})
+
+        :client_leave ->
+          Wire.encode_message("client/leave", %{})
+
+        :client_goodbye ->
+          Wire.encode_client_goodbye(:shutdown)
+
+        :client_pair_pending ->
+          Wire.encode_client_pair_pending(0)
+
+        :client_pair_init ->
+          Wire.encode_client_pair_init(0)
+
+        :client_pair_retry ->
+          Wire.encode_client_pair_retry()
+
+        :client_pair_auth ->
+          Wire.encode_client_pair_auth(bytes)
+
+        :client_pair_confirm ->
+          Wire.encode_client_pair_confirm(bytes)
+
+        :client_pair_finalize ->
+          {:ok, json} = Wire.encode_client_pair_finalize(%{long_term_psk: bytes})
+          json
+
+        :server_init ->
+          Wire.encode_server_init(id, 1)
+      end
+
+    # The message is recognized, so the rule it breaks is direction or
+    # sequencing, not an unknown type.
+    assert {:ok, {^tag, _payload}} = Wire.decode_message(json)
+    json
+  end
+
+  # Request a websocket upgrade carrying `headers`; returns the status.
+  defp upgrade_status(port, headers) do
+    {:ok, conn} =
+      Mint.HTTP.connect(:http, "127.0.0.1", port, mode: :passive, protocols: [:http1])
+
+    {:ok, conn, ref} = Mint.WebSocket.upgrade(:ws, conn, Source.default_path(), headers)
+    {:ok, conn, responses} = Mint.HTTP.recv(conn, 0, 2_000)
+    {:ok, _conn} = Mint.HTTP.close(conn)
+    Enum.find_value(responses, fn response -> match_status(response, ref) end)
+  end
+
+  defp match_status({:status, ref, status}, ref), do: status
+  defp match_status(_response, _ref), do: nil
+
+  # A protocol error: reported, the connection closed, and the source back to
+  # listening.
+  defp assert_protocol_close!(peer, source, reason) do
+    assert_receive {:source_event, @key, {:error, ^reason}}, 2_000
+    assert_receive {:source_event, @key, :disconnected}, 2_000
+    assert Peer.closed?(peer, 2_000)
+    assert Source.status(source) == :listening
+  end
+
   # An active role's `server/command` object is validated: a malformed one
   # closes the connection as a protocol error.
   defp assert_malformed_command_fails!(peer, source) do
@@ -316,6 +470,32 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
       {:ok, _conn, responses} = Mint.HTTP.recv(conn, 0, 2_000)
 
       assert Enum.any?(responses, &match?({:status, ^ref, 404}, &1))
+    end
+
+    # `connection.md`: the client MUST reject an upgrade carrying `Origin`,
+    # whatever the header name's case and even with an empty value.
+    for {label, header} <- [
+          {"an Origin header", {"origin", "http://192.168.1.20"}},
+          {"a capitalised Origin header", {"Origin", "http://192.168.1.20"}},
+          {"an empty Origin header", {"origin", ""}}
+        ] do
+      test "refuses a websocket upgrade that carries #{label}", ctx do
+        {source, port} = start_source!(ctx)
+        assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+
+        assert upgrade_status(port, [unquote(Macro.escape(header))]) == 403
+        assert Source.status(source) == :listening
+        refute_received {:source_event, @key, :connected}
+      end
+    end
+
+    test "accepts a websocket upgrade without an Origin header", ctx do
+      {_source, port} = start_source!(ctx)
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+
+      assert upgrade_status(port, []) == 101
+      assert_receive {:source_event, @key, :connected}, 2_000
+      assert_receive {:source_event, @key, :disconnected}, 2_000
     end
 
     test "stopping the source frees the port", ctx do
@@ -2116,6 +2296,512 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
       {goodbye, _peer} = Peer.await_json!(peer, "client/goodbye")
       assert goodbye == %{"reason" => "unauthorized"}
       assert_receive {:source_event, @key, :disconnected}, 2_000
+    end
+  end
+
+  # `messaging.md` "Communication": the server's first message after the
+  # handshake is `server/hello`, it sends nothing else until the first
+  # `server/activate`, and the direction and sequencing rules of a recognized
+  # message hold even where an unknown one would be ignored. The rule to
+  # ignore an unknown type applies only after the first `server/activate`.
+  describe "transport sequencing" do
+    for tag <- @misdirected_tags do
+      test "#{tag} from the server before the first activation is a protocol error", ctx do
+        {source, peer} = bring_up!(ctx)
+        peer = Peer.send_json!(peer, misdirected_message(unquote(tag)))
+
+        assert_protocol_close!(
+          peer,
+          source,
+          {:unexpected_message, unquote(tag), :awaiting_activate}
+        )
+      end
+
+      test "#{tag} from the server after the first activation is a protocol error", ctx do
+        {source, peer} = activated_idle!(ctx)
+        peer = Peer.send_json!(peer, misdirected_message(unquote(tag)))
+
+        assert_protocol_close!(
+          peer,
+          source,
+          {:unexpected_message, unquote(tag), :awaiting_activate}
+        )
+      end
+    end
+
+    test "anything but server/hello first is a protocol error", ctx do
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx)
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+
+      peer = port |> Peer.connect!(psk: psk) |> Peer.handshake!() |> Peer.activate!()
+
+      assert_protocol_close!(
+        peer,
+        source,
+        {:unexpected_message, :server_activate, :awaiting_server_hello}
+      )
+    end
+
+    test "a client message while awaiting server/hello is a protocol error", ctx do
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx)
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+
+      peer = port |> Peer.connect!(psk: psk) |> Peer.handshake!()
+      peer = Peer.send_json!(peer, misdirected_message(:client_state))
+
+      assert_protocol_close!(
+        peer,
+        source,
+        {:unexpected_message, :client_state, :awaiting_server_hello}
+      )
+    end
+
+    test "a second server/hello before the first activation is a protocol error", ctx do
+      {source, peer} = bring_up!(ctx)
+      peer = Peer.hello!(peer)
+
+      assert_protocol_close!(
+        peer,
+        source,
+        {:unexpected_message, :server_hello, :awaiting_activate}
+      )
+    end
+
+    test "a second server/hello after the first activation is a protocol error", ctx do
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx, time_reply_timeout_ms: @no_reply_timeout)
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+
+      peer = port |> connect_available!(psk: psk) |> Peer.hello!()
+
+      assert_protocol_close!(peer, source, {:unexpected_message, :server_hello, :ready})
+    end
+
+    for {type, tag, json} <- [
+          {"server/command", :server_command, quote(do: Wire.encode_server_command())},
+          {"server/time", :server_time, quote(do: Wire.encode_server_time(1, 2, 3))},
+          {"group/update", :group_update,
+           quote(do: Wire.encode_group_update("stopped", @group_id, "Kitchen"))}
+        ] do
+      test "#{type} before the first activation is a protocol error", ctx do
+        {source, peer} = bring_up!(ctx)
+        peer = Peer.send_json!(peer, unquote(json))
+
+        assert_protocol_close!(
+          peer,
+          source,
+          {:unexpected_message, unquote(tag), :awaiting_activate}
+        )
+      end
+    end
+
+    test "an unknown message type before the first activation is a protocol error", ctx do
+      {source, peer} = bring_up!(ctx)
+      peer = Peer.send_message!(peer, "future/thing", %{})
+
+      assert_protocol_close!(
+        peer,
+        source,
+        {:unexpected_message, "future/thing", :awaiting_activate}
+      )
+    end
+
+    test "an unknown message type before server/hello is a protocol error", ctx do
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx)
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+
+      peer = port |> Peer.connect!(psk: psk) |> Peer.handshake!()
+      peer = Peer.send_message!(peer, "future/thing", %{})
+
+      assert_protocol_close!(
+        peer,
+        source,
+        {:unexpected_message, "future/thing", :awaiting_server_hello}
+      )
+    end
+
+    test "an unknown binary type before the first activation is a protocol error", ctx do
+      {source, peer} = bring_up!(ctx)
+      peer = Peer.send_plaintext!(peer, <<200, 1, 2, 3>>)
+
+      assert_protocol_close!(peer, source, {:unexpected_binary, 200, :awaiting_activate})
+    end
+
+    test "source audio from the server before the first activation is a protocol error", ctx do
+      {source, peer} = bring_up!(ctx)
+      peer = Peer.send_plaintext!(peer, Wire.encode_audio_frame(1, <<0, 0>>))
+
+      assert_protocol_close!(
+        peer,
+        source,
+        {:unexpected_binary, :source_audio, :awaiting_activate}
+      )
+    end
+
+    test "source audio from the server after the first activation is a protocol error", ctx do
+      {source, peer} = activated_idle!(ctx)
+      peer = Peer.send_plaintext!(peer, Wire.encode_audio_frame(1, <<0, 0>>))
+
+      assert_protocol_close!(
+        peer,
+        source,
+        {:unexpected_binary, :source_audio, :awaiting_activate}
+      )
+    end
+
+    @tag :python3
+    test "source audio from the server while streaming is a protocol error", ctx do
+      arecord = write_fake_arecord!()
+      psk = pair!(ctx)
+
+      {source, port} =
+        start_source!(ctx,
+          capture_opts: [arecord_path: arecord],
+          time_reply_timeout_ms: @no_reply_timeout
+        )
+
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+
+      peer = port |> connect_available!(psk: psk) |> Peer.command!("start")
+      {_stream, peer} = Peer.await_json!(peer, "client-stream/start")
+      assert_receive {:source_event, @key, :streaming}, 2_000
+
+      peer = Peer.send_plaintext!(peer, Wire.encode_audio_frame(1, <<0, 0>>))
+
+      assert_protocol_close!(peer, source, {:unexpected_binary, :source_audio, :streaming})
+    end
+
+    # Player audio (4), artwork (8), the source block's reserved 13, and
+    # visualizer data (16) flow server-to-client for roles this client does
+    # not hold, so it does not implement them.
+    test "binary types the client does not implement are ignored after activation", ctx do
+      {source, peer} = activated_idle!(ctx)
+
+      peer =
+        Enum.reduce([4, 8, 13, 16], peer, fn type, peer ->
+          Peer.send_plaintext!(peer, <<type, 1, 2, 3, 4, 5, 6, 7, 8, 9>>)
+        end)
+
+      _peer = peer |> Peer.barrier!(source) |> Peer.assert_no_stray!(["client/time"])
+
+      refute_received {:source_event, @key, {:error, _}}
+      refute_received {:source_event, @key, :disconnected}
+      assert Source.status(source) == :awaiting_activate
+    end
+
+    test "unknown message and binary types after the first activation are ignored", ctx do
+      {source, peer} = activated_idle!(ctx)
+
+      _peer =
+        peer
+        |> Peer.send_message!("future/thing", %{"x" => 1})
+        |> Peer.send_plaintext!(<<200, 1, 2, 3>>)
+        |> Peer.barrier!(source)
+        |> Peer.assert_no_stray!(["client/time"])
+
+      refute_received {:source_event, @key, {:error, _}}
+      refute_received {:source_event, @key, :disconnected}
+      assert Source.status(source) == :awaiting_activate
+    end
+
+    test "hello, activate, then ordinary server messages keep the connection up", ctx do
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx, time_reply_timeout_ms: @no_reply_timeout)
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+
+      peer = connect_available!(port, psk: psk)
+      assert_receive {:source_event, @key, :activated}, 2_000
+
+      peer =
+        peer
+        |> Peer.send_message!("group/update", group_update(@group_id))
+        |> Peer.set_activities!(["playback"])
+        |> Peer.send_json!(Wire.encode_server_command())
+        |> Peer.barrier!(source)
+        |> Peer.assert_no_stray!()
+
+      refute_received {:source_event, @key, {:error, _}}
+      refute_received {:source_event, @key, :disconnected}
+      assert Source.status(source) == :ready
+      # A receive that only times out is not a close.
+      refute Peer.closed?(peer, 50)
+    end
+  end
+
+  # `messaging.md` `group/update`: a core message every client handles, whose
+  # `group_id` MUST be 43 base64url characters or the client closes.
+  describe "group/update" do
+    test "a valid one is accepted and changes nothing", ctx do
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx, time_reply_timeout_ms: @no_reply_timeout)
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+
+      peer = connect_available!(port, psk: psk)
+
+      _peer =
+        peer
+        |> Peer.send_message!("group/update", group_update(@group_id))
+        |> Peer.barrier!(source)
+        |> Peer.assert_no_stray!()
+
+      refute_received {:source_event, @key, {:error, _}}
+      refute_received {:source_event, @key, :disconnected}
+      assert Source.status(source) == :ready
+    end
+
+    test "a group_id that is not 43 base64url characters closes the connection", ctx do
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx, time_reply_timeout_ms: @no_reply_timeout)
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+
+      peer = connect_available!(port, psk: psk)
+      uuid = "550e8400-e29b-41d4-a716-446655440000"
+      peer = Peer.send_message!(peer, "group/update", group_update(uuid))
+
+      assert_protocol_close!(peer, source, {:invalid_field, "group_id"})
+    end
+
+    @tag :python3
+    test "is accepted while streaming", ctx do
+      arecord = write_fake_arecord!()
+      psk = pair!(ctx)
+
+      {source, port} =
+        start_source!(ctx,
+          capture_opts: [arecord_path: arecord],
+          time_reply_timeout_ms: @no_reply_timeout
+        )
+
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+
+      peer = connect_available!(port, psk: psk) |> Peer.command!("start")
+      {_stream, peer} = Peer.await_json!(peer, "client-stream/start")
+      assert_receive {:source_event, @key, :streaming}, 2_000
+
+      _peer =
+        peer
+        |> Peer.send_message!("group/update", group_update(@group_id))
+        |> Peer.barrier!(source)
+        |> Peer.assert_no_stray!()
+
+      refute_received {:source_event, @key, {:error, _}}
+      refute_received {:source_event, @key, :disconnected}
+      assert Source.status(source) == :streaming
+    end
+
+    test "is validated and otherwise ignored while degraded", ctx do
+      psk = pair!(ctx)
+
+      {source, port} =
+        start_source!(ctx,
+          capture_opts: [arecord_path: "/tmp/definitely-not-arecord"],
+          time_reply_timeout_ms: @no_reply_timeout
+        )
+
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+
+      peer = connect_available!(port, psk: psk) |> Peer.command!("start")
+      {_decline, peer} = Peer.await_json!(peer, "client-stream/end")
+      assert_receive {:source_event, @key, {:capture_missing, _path}}, 2_000
+      assert Source.status(source) == :degraded
+
+      peer =
+        peer
+        |> Peer.send_message!("group/update", group_update(@group_id))
+        |> Peer.barrier!(source)
+        |> Peer.assert_no_stray!()
+
+      refute_received {:source_event, @key, {:error, _}}
+      assert Source.status(source) == :degraded
+
+      peer = Peer.send_message!(peer, "group/update", group_update(""))
+      assert_protocol_close!(peer, source, {:invalid_field, "group_id"})
+    end
+
+    test "is validated even when no role is active", ctx do
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx, time_reply_timeout_ms: @no_reply_timeout)
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+
+      peer = port |> Peer.connect!(psk: psk) |> Peer.handshake!() |> Peer.hello!()
+      {_hello, peer} = Peer.await_json!(peer, "client/hello")
+      peer = Peer.activate!(peer, roles: [], activities: [])
+      long_name = String.duplicate("a", 65)
+
+      peer =
+        Peer.send_message!(peer, "group/update", %{
+          group_update(@group_id)
+          | "group_name" => long_name
+        })
+
+      assert_protocol_close!(peer, source, {:out_of_range, "group_name"})
+    end
+  end
+
+  # `connection.md` "Multiple servers": a provisional connection that has not
+  # sent `server/activate` within 30 seconds is dropped. The tests deliver the
+  # armed timer's message themselves rather than wait for it.
+  describe "bring-up timeout" do
+    test "is armed for 30 s from the accept", ctx do
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx)
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+
+      _peer = Peer.connect!(port, psk: psk)
+      assert_receive {:source_event, @key, :connected}, 2_000
+      %{conn: %{bring_up: {timer, _gen}}} = :sys.get_state(source)
+      left = Process.read_timer(timer)
+      assert left > 29_000 and left <= 30_000
+    end
+
+    test "drops a connection without an error and goes back to listening", ctx do
+      {source, peer} = bring_up!(ctx)
+      %{conn: %{bring_up: {_timer, gen}}} = :sys.get_state(source)
+
+      log =
+        capture_log(fn ->
+          send(source, {:bring_up_timeout, gen})
+          assert_receive {:source_event, @key, :disconnected}, 2_000
+        end)
+
+      refute log =~ "connection failed"
+      refute_received {:source_event, @key, {:error, _}}
+      assert Peer.closed?(peer, 2_000)
+      assert Source.status(source) == :listening
+      assert %{conn: %{bring_up: nil}} = :sys.get_state(source)
+
+      # The listener takes the server's redial.
+      port = Source.port(source)
+      _peer = Peer.connect!(port)
+      assert_receive {:source_event, @key, :connected}, 2_000
+    end
+
+    test "the first server/activate disarms it", ctx do
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx, time_reply_timeout_ms: @no_reply_timeout)
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+
+      peer = Peer.connect!(port, psk: psk)
+      assert_receive {:source_event, @key, :connected}, 2_000
+      %{conn: %{bring_up: {timer, gen}}} = :sys.get_state(source)
+
+      peer = Peer.handshake!(peer) |> Peer.hello!()
+      {_hello, peer} = Peer.await_json!(peer, "client/hello")
+      peer = peer |> Peer.activate!(roles: [], activities: []) |> Peer.barrier!(source)
+
+      assert %{conn: %{bring_up: nil, activated: true}} = :sys.get_state(source)
+      assert Process.read_timer(timer) == false
+
+      # The timer's message, had it already been queued, is now stale.
+      send(source, {:bring_up_timeout, gen})
+      _peer = peer |> Peer.barrier!(source) |> Peer.assert_no_stray!(["client/time"])
+
+      refute_received {:source_event, @key, {:error, _}}
+      refute_received {:source_event, @key, :disconnected}
+      assert Source.status(source) == :awaiting_activate
+    end
+
+    test "teardown cancels it", ctx do
+      {source, peer} = bring_up!(ctx)
+      %{conn: %{bring_up: {timer, _gen}}} = :sys.get_state(source)
+
+      :ok = Peer.close!(peer)
+      assert_receive {:source_event, @key, :disconnected}, 2_000
+
+      assert %{conn: %{bring_up: nil}} = :sys.get_state(source)
+      assert Process.read_timer(timer) == false
+    end
+
+    test "a timeout left over from an earlier connection is ignored", ctx do
+      {source, peer} = bring_up!(ctx)
+      %{conn: %{bring_up: {_timer, old_gen}}} = :sys.get_state(source)
+
+      :ok = Peer.close!(peer)
+      assert_receive {:source_event, @key, :disconnected}, 2_000
+
+      psk = peer.psk
+      peer = source |> Source.port() |> Peer.connect!(psk: psk) |> Peer.handshake!()
+      %{conn: %{bring_up: {_timer, gen} = armed}} = :sys.get_state(source)
+      assert gen != old_gen
+
+      send(source, {:bring_up_timeout, old_gen})
+      _peer = peer |> Peer.barrier!(source) |> Peer.assert_no_stray!()
+
+      refute_received {:source_event, @key, {:error, _}}
+      refute_received {:source_event, @key, :disconnected}
+      assert %{fsm: :awaiting_server_hello, conn: %{bring_up: ^armed}} = :sys.get_state(source)
+    end
+
+    # The client may send nothing but `client/goodbye` before the first
+    # `server/activate`, so a challenger cannot make the source probe a
+    # provisional incumbent; the incumbent's activation proves it alive and
+    # drops the challenger, as any inbound frame does.
+    test "a challenger before the first activation sends no liveness probe", ctx do
+      {source, peer} = bring_up!(ctx, incumbent_probe_ms: @no_reply_timeout)
+      %{conn: %{bring_up: armed}} = :sys.get_state(source)
+
+      challenger = open_challenger!(source)
+      ref = Process.monitor(challenger)
+      peer = peer |> Peer.barrier!(source, answer_time: false) |> Peer.assert_no_stray!()
+
+      assert %{
+               parked_socket: ^challenger,
+               liveness_timer: nil,
+               time_sync: %{burst: nil},
+               conn: %{activated: false, bring_up: ^armed}
+             } = :sys.get_state(source)
+
+      _peer =
+        peer
+        |> Peer.activate!(roles: [], activities: [])
+        |> Peer.barrier!(source)
+        |> Peer.assert_no_stray!(["client/time"])
+
+      assert_receive {:DOWN, ^ref, :process, ^challenger, _reason}, 2_000
+      refute_received {:source_event, @key, :disconnected}
+      refute_received {:source_event, @key, {:error, _}}
+
+      assert %{parked_socket: nil, liveness_timer: nil, conn: %{activated: true}} =
+               :sys.get_state(source)
+    end
+
+    # A challenger parked behind a provisional incumbent is not adopted, so it
+    # gets no timer of its own: the incumbent's stays armed, and when it fires
+    # the challenger takes the slot as a fresh connection.
+    test "a parked challenger arms no timer and is promoted when it fires", ctx do
+      {source, peer} = bring_up!(ctx, incumbent_probe_ms: @no_reply_timeout)
+      %{conn: %{bring_up: {_timer, gen} = armed}} = :sys.get_state(source)
+
+      challenger =
+        source
+        |> Source.port()
+        |> Peer.connect!(psk: peer.psk)
+        |> Peer.barrier!(source, answer_time: false)
+        |> Peer.assert_no_stray!()
+
+      assert %{parked_socket: parked, liveness_timer: nil, conn: %{bring_up: ^armed}} =
+               :sys.get_state(source)
+
+      assert is_pid(parked)
+      _peer = peer |> Peer.barrier!(source, answer_time: false) |> Peer.assert_no_stray!()
+
+      send(source, {:bring_up_timeout, gen})
+      assert_receive {:source_event, @key, :disconnected}, 2_000
+      assert_receive {:source_event, @key, :connected}, 2_000
+      refute_received {:source_event, @key, {:error, _}}
+      assert Peer.closed?(peer, 2_000)
+
+      assert %{socket: ^parked, parked_socket: nil, conn: %{bring_up: {_timer2, new_gen}}} =
+               :sys.get_state(source)
+
+      assert new_gen != gen
+
+      challenger = challenger |> Peer.handshake!() |> Peer.hello!()
+      {_hello, _challenger} = Peer.await_json!(challenger, "client/hello")
+      assert Source.status(source) == :awaiting_activate
     end
   end
 

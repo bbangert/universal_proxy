@@ -27,7 +27,8 @@ defmodule UniversalProxy.Sendspin.Wire do
     * JSON payload builders/parsers for every message the source FSM needs:
       `client/hello` / `server/hello`, `server/activate`, `client/state`,
       `client/time` / `server/time`, `server/command`, `client-stream/start` /
-      `client-stream/end`, `client/goodbye`, and every pairing message
+      `client-stream/end`, `client/goodbye`, `group/update` (validated, not
+      used by the source), and every pairing message
       (`client/pair-pending`, `client/pair-init`, `server/pair-init`,
       `server/pair-auth`, `client/pair-auth`, `server/pair-confirm`,
       `client/pair-retry`, `client/pair-confirm`, `client/pair-finalize`,
@@ -116,6 +117,9 @@ defmodule UniversalProxy.Sendspin.Wire do
   @max_languages 8
   @max_language_tag_bytes 35
 
+  # `group/update` `group_id`: 32 bytes, base64url without padding.
+  @group_id_chars 43
+
   @type device_info :: %{
           optional(:product_name) => String.t(),
           optional(:manufacturer) => String.t(),
@@ -154,6 +158,16 @@ defmodule UniversalProxy.Sendspin.Wire do
           name: String.t(),
           languages: [String.t()] | nil,
           source_v1_support: %{supported_codecs: [codec()]} | nil
+        }
+
+  @typedoc """
+  `group/update`. A field the server left out is `nil`; `playback_state` is
+  kept as sent, since an unknown value is not a protocol error.
+  """
+  @type group_update :: %{
+          playback_state: String.t() | nil,
+          group_id: String.t() | nil,
+          group_name: String.t() | nil
         }
 
   @type signal :: :present | :absent
@@ -714,6 +728,65 @@ defmodule UniversalProxy.Sendspin.Wire do
 
       _other ->
         {:error, {:invalid_field, "source@v1_support"}}
+    end
+  end
+
+  # -- group/update --
+
+  @doc "Encode `group/update` (server → client; for tests and peers)."
+  @spec encode_group_update(String.t(), String.t(), String.t()) :: binary()
+  def encode_group_update(playback_state, group_id, group_name)
+      when is_binary(playback_state) and is_binary(group_id) and is_binary(group_name) do
+    encode_message("group/update", %{
+      "playback_state" => playback_state,
+      "group_id" => group_id,
+      "group_name" => group_name
+    })
+  end
+
+  @doc """
+  Decode `group/update`. A `group_id` that is not exactly 43 base64url
+  characters is a protocol error the client must close on, and so is a
+  `group_name` over 64 bytes (`messaging.md` `group/update`, "Out-of-range
+  values"). A `playback_state` outside `playing`/`stopped` is kept as sent:
+  an unknown value of a known field is not an error by itself. A missing field
+  decodes as `nil`, as aiosendspin's own client tolerates.
+  """
+  @spec decode_group_update(binary()) :: {:ok, group_update()} | {:error, term()}
+  def decode_group_update(text),
+    do: decode_as(text, "group/update", &parse_group_update_payload/1)
+
+  defp parse_group_update_payload(payload) do
+    with {:ok, state} <- optional_string(payload, "playback_state"),
+         {:ok, group_id} <- optional_string(payload, "group_id"),
+         :ok <- check_group_id(group_id),
+         {:ok, group_name} <- optional_string(payload, "group_name"),
+         :ok <- if(group_name, do: check_name_bytes("group_name", group_name), else: :ok) do
+      {:ok, %{playback_state: state, group_id: group_id, group_name: group_name}}
+    end
+  end
+
+  defp check_group_id(nil), do: :ok
+
+  defp check_group_id(id) do
+    if byte_size(id) == @group_id_chars and base64url_chars?(id),
+      do: :ok,
+      else: {:error, {:invalid_field, "group_id"}}
+  end
+
+  defp base64url_chars?(<<>>), do: true
+
+  defp base64url_chars?(<<c, rest::binary>>)
+       when c in ?A..?Z or c in ?a..?z or c in ?0..?9 or c in [?-, ?_],
+       do: base64url_chars?(rest)
+
+  defp base64url_chars?(_text), do: false
+
+  defp optional_string(map, key) do
+    case Map.get(map, key) do
+      nil -> {:ok, nil}
+      value when is_binary(value) -> {:ok, value}
+      _other -> {:error, {:invalid_field, key}}
     end
   end
 
@@ -1310,6 +1383,22 @@ defmodule UniversalProxy.Sendspin.Wire do
   defp encode_goodbye_reason(:concurrent_attempt), do: "concurrent_attempt"
   defp encode_goodbye_reason(:unpaired), do: "unpaired"
 
+  defp parse_client_goodbye_payload(payload) do
+    with {:ok, reason} <- fetch_string(payload, "reason") do
+      {:ok, %{reason: decode_goodbye_reason(reason)}}
+    end
+  end
+
+  defp decode_goodbye_reason("another_server"), do: :another_server
+  defp decode_goodbye_reason("shutdown"), do: :shutdown
+  defp decode_goodbye_reason("restart"), do: :restart
+  defp decode_goodbye_reason("user_request"), do: :user_request
+  defp decode_goodbye_reason("unauthorized"), do: :unauthorized
+  defp decode_goodbye_reason("pairing_required"), do: :pairing_required
+  defp decode_goodbye_reason("concurrent_attempt"), do: :concurrent_attempt
+  defp decode_goodbye_reason("unpaired"), do: :unpaired
+  defp decode_goodbye_reason(other), do: {:unknown, other}
+
   # -- Pairing messages --
 
   @doc """
@@ -1656,6 +1745,16 @@ defmodule UniversalProxy.Sendspin.Wire do
 
   defp type_tag_and_parser("pair/abort"), do: {:pair_abort, &parse_pair_abort_payload/1}
   defp type_tag_and_parser("server/unpair"), do: {:server_unpair, &parse_empty_payload/1}
+
+  defp type_tag_and_parser("client/goodbye"),
+    do: {:client_goodbye, &parse_client_goodbye_payload/1}
+
+  # Controller and group-leave messages this module never encodes. They are
+  # recognized only so a receiver can apply their client-to-server direction;
+  # their payloads are not validated.
+  defp type_tag_and_parser("client/command"), do: {:client_command, &parse_empty_payload/1}
+  defp type_tag_and_parser("client/leave"), do: {:client_leave, &parse_empty_payload/1}
+  defp type_tag_and_parser("group/update"), do: {:group_update, &parse_group_update_payload/1}
   defp type_tag_and_parser(_other), do: nil
 
   defp tag_result(tag, {:ok, parsed}), do: {:ok, {tag, parsed}}
