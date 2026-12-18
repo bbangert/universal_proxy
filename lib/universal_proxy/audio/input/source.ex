@@ -1456,9 +1456,8 @@ defmodule UniversalProxy.Audio.Input.Source do
       Wire.encode_client_hello(%{
         name: state.name,
         device_info: state.device_info,
-        supported_roles: [@source_role],
         # Formats are NOT announced here — they go in `client-stream/start`.
-        source_v1_support: %{features: %{line_sense: false}},
+        supported_roles: [@source_role],
         supported_pair_methods: state.pair_methods,
         # A capture card exposes a live input to whoever streams it, so it
         # only ever streams to a server it has paired with.
@@ -1559,8 +1558,11 @@ defmodule UniversalProxy.Audio.Input.Source do
   end
 
   # Full state only: every `client/state` an active source sends carries the
-  # complete `source` object (no line sensing, so it is empty).
-  defp client_state(available), do: Wire.encode_client_state(available, %{signal: nil})
+  # complete `source` object. `signal` is required and has no "unknown"
+  # value; without line sensing (a later change) the input always reports
+  # audio to offer.
+  defp client_state(available),
+    do: Wire.encode_client_state(available, %{signal: :present})
 
   # Say why, then close (`messaging.md` `client/goodbye`).
   defp goodbye(state, reason) do
@@ -2225,6 +2227,16 @@ defmodule UniversalProxy.Audio.Input.Source do
   end
 
   defp handle_source_command(state, nil), do: {:ok, state}
+
+  # `set_name` is not in our `supported_commands`, and unknown commands are
+  # ignored too (`roles/source/v1.md`).
+  defp handle_source_command(state, %{command: command}) do
+    Logger.debug(
+      "Audio.Input.Source #{inspect(state.key)} ignoring source command #{inspect(command)}"
+    )
+
+    {:ok, state}
+  end
 
   # A previous capture is still shutting down (async stop). Opening `arecord`
   # now would race it on the same ALSA device (EBUSY). Defer: the

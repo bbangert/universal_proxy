@@ -277,10 +277,10 @@ show in the Overview but sharing is unavailable.
 On the Raspberry Pi targets every audio output -- the onboard jack and HDMI,
 USB DACs, the sound-card half of a Bluetooth-audio transmitter, and paired
 Bluetooth speakers -- runs its own [Sendspin](https://github.com/Sendspin)
-player, advertised over mDNS so Music Assistant finds it. Players need Music
-Assistant 2.11.0 or later: they close the connection to earlier releases,
-which send group ids the current Sendspin protocol rejects. Inputs speak
-Sendspin 1.0.0-rc1, which needs Music Assistant 2.10.7 or later.
+player, advertised over mDNS so Music Assistant finds it. Players and inputs
+need Music Assistant 2.11.0 or later. Players close the connection to earlier
+releases, which send group ids the current Sendspin protocol rejects, and
+earlier releases never activate an input that follows Sendspin 1.0.0-rc2.
 
 The **Audio** tab (`/audio`) has a card per output: rename (which briefly
 re-advertises the player, so Music Assistant reconnects), volume, mute and
