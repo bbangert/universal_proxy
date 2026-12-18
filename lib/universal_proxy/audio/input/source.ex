@@ -306,6 +306,9 @@ defmodule UniversalProxy.Audio.Input.Source do
     :client_state,
     :client_stream_start,
     :client_stream_end,
+    :client_command,
+    :client_leave,
+    :client_goodbye,
     :client_pair_pending,
     :client_pair_init,
     :client_pair_retry,
@@ -1476,14 +1479,17 @@ defmodule UniversalProxy.Audio.Input.Source do
     end
   end
 
-  defp handle_transport_frame(%{conn: %{activated: false}} = state, frame),
-    do: {:error, {:unexpected_binary, binary_type(frame), state.fsm}, state}
+  # Source audio (type 12) is the one binary type this client implements, and
+  # it flows client-to-server only, so it is a direction error in every state.
+  defp handle_transport_frame(state, {:audio, _timestamp_us, _payload}),
+    do: {:error, {:unexpected_binary, :source_audio, state.fsm}, state}
 
-  # A server never sends the source-audio binary type, and 13-15 are reserved.
-  defp handle_transport_frame(state, _frame), do: {:ok, state}
+  defp handle_transport_frame(%{conn: %{activated: false}} = state, {:binary, type, _payload}),
+    do: {:error, {:unexpected_binary, type, state.fsm}, state}
 
-  defp binary_type({:binary, type, _payload}), do: type
-  defp binary_type({:audio, _timestamp_us, _payload}), do: :source_audio
+  # Every other binary type (player, artwork, visualizer, reserved, ...) is one
+  # this client does not implement.
+  defp handle_transport_frame(state, {:binary, _type, _payload}), do: {:ok, state}
 
   # `messaging.md` "Communication": the direction and sequencing rules of a
   # recognized message apply even where an unknown one would be ignored. A

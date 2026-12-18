@@ -1383,6 +1383,22 @@ defmodule UniversalProxy.Sendspin.Wire do
   defp encode_goodbye_reason(:concurrent_attempt), do: "concurrent_attempt"
   defp encode_goodbye_reason(:unpaired), do: "unpaired"
 
+  defp parse_client_goodbye_payload(payload) do
+    with {:ok, reason} <- fetch_string(payload, "reason") do
+      {:ok, %{reason: decode_goodbye_reason(reason)}}
+    end
+  end
+
+  defp decode_goodbye_reason("another_server"), do: :another_server
+  defp decode_goodbye_reason("shutdown"), do: :shutdown
+  defp decode_goodbye_reason("restart"), do: :restart
+  defp decode_goodbye_reason("user_request"), do: :user_request
+  defp decode_goodbye_reason("unauthorized"), do: :unauthorized
+  defp decode_goodbye_reason("pairing_required"), do: :pairing_required
+  defp decode_goodbye_reason("concurrent_attempt"), do: :concurrent_attempt
+  defp decode_goodbye_reason("unpaired"), do: :unpaired
+  defp decode_goodbye_reason(other), do: {:unknown, other}
+
   # -- Pairing messages --
 
   @doc """
@@ -1729,6 +1745,15 @@ defmodule UniversalProxy.Sendspin.Wire do
 
   defp type_tag_and_parser("pair/abort"), do: {:pair_abort, &parse_pair_abort_payload/1}
   defp type_tag_and_parser("server/unpair"), do: {:server_unpair, &parse_empty_payload/1}
+
+  defp type_tag_and_parser("client/goodbye"),
+    do: {:client_goodbye, &parse_client_goodbye_payload/1}
+
+  # Controller and group-leave messages this module never encodes. They are
+  # recognized only so a receiver can apply their client-to-server direction;
+  # their payloads are not validated.
+  defp type_tag_and_parser("client/command"), do: {:client_command, &parse_empty_payload/1}
+  defp type_tag_and_parser("client/leave"), do: {:client_leave, &parse_empty_payload/1}
   defp type_tag_and_parser("group/update"), do: {:group_update, &parse_group_update_payload/1}
   defp type_tag_and_parser(_other), do: nil
 

@@ -790,6 +790,31 @@ defmodule UniversalProxy.Sendspin.WireTest do
                }
       end
     end
+
+    test "decode_message/2 recognizes it, so its direction can be enforced" do
+      for reason <- [:another_server, :shutdown, :unpaired] do
+        assert {:ok, {:client_goodbye, %{reason: ^reason}}} =
+                 Wire.decode_message(Wire.encode_client_goodbye(reason))
+      end
+
+      future = Wire.encode_message("client/goodbye", %{"reason" => "future_reason"})
+
+      assert {:ok, {:client_goodbye, %{reason: {:unknown, "future_reason"}}}} =
+               Wire.decode_message(future)
+
+      assert {:error, {:missing_field, "reason"}} =
+               Wire.decode_message(Wire.encode_message("client/goodbye", %{}))
+    end
+  end
+
+  describe "client/command and client/leave" do
+    test "decode_message/2 recognizes them without validating the payload" do
+      command = Wire.encode_message("client/command", %{"controller" => %{"command" => "play"}})
+      assert {:ok, {:client_command, %{}}} = Wire.decode_message(command)
+
+      leave = Wire.encode_message("client/leave", %{})
+      assert {:ok, {:client_leave, %{}}} = Wire.decode_message(leave)
+    end
   end
 
   describe "noise/handshake message 1 payload" do

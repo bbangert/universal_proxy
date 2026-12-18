@@ -251,6 +251,9 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
     :client_state,
     :client_stream_start,
     :client_stream_end,
+    :client_command,
+    :client_leave,
+    :client_goodbye,
     :client_pair_pending,
     :client_pair_init,
     :client_pair_retry,
@@ -293,6 +296,15 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
 
         :client_stream_end ->
           Wire.encode_client_stream_end()
+
+        :client_command ->
+          Wire.encode_message("client/command", %{"controller" => %{"command" => "play"}})
+
+        :client_leave ->
+          Wire.encode_message("client/leave", %{})
+
+        :client_goodbye ->
+          Wire.encode_client_goodbye(:shutdown)
 
         :client_pair_pending ->
           Wire.encode_client_pair_pending(0)
@@ -2416,6 +2428,68 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
       peer = Peer.send_plaintext!(peer, <<200, 1, 2, 3>>)
 
       assert_protocol_close!(peer, source, {:unexpected_binary, 200, :awaiting_activate})
+    end
+
+    test "source audio from the server before the first activation is a protocol error", ctx do
+      {source, peer} = bring_up!(ctx)
+      peer = Peer.send_plaintext!(peer, Wire.encode_audio_frame(1, <<0, 0>>))
+
+      assert_protocol_close!(
+        peer,
+        source,
+        {:unexpected_binary, :source_audio, :awaiting_activate}
+      )
+    end
+
+    test "source audio from the server after the first activation is a protocol error", ctx do
+      {source, peer} = activated_idle!(ctx)
+      peer = Peer.send_plaintext!(peer, Wire.encode_audio_frame(1, <<0, 0>>))
+
+      assert_protocol_close!(
+        peer,
+        source,
+        {:unexpected_binary, :source_audio, :awaiting_activate}
+      )
+    end
+
+    @tag :python3
+    test "source audio from the server while streaming is a protocol error", ctx do
+      arecord = write_fake_arecord!()
+      psk = pair!(ctx)
+
+      {source, port} =
+        start_source!(ctx,
+          capture_opts: [arecord_path: arecord],
+          time_reply_timeout_ms: @no_reply_timeout
+        )
+
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+
+      peer = port |> connect_available!(psk: psk) |> Peer.command!("start")
+      {_stream, peer} = Peer.await_json!(peer, "client-stream/start")
+      assert_receive {:source_event, @key, :streaming}, 2_000
+
+      peer = Peer.send_plaintext!(peer, Wire.encode_audio_frame(1, <<0, 0>>))
+
+      assert_protocol_close!(peer, source, {:unexpected_binary, :source_audio, :streaming})
+    end
+
+    # Player audio (4), artwork (8), the source block's reserved 13, and
+    # visualizer data (16) flow server-to-client for roles this client does
+    # not hold, so it does not implement them.
+    test "binary types the client does not implement are ignored after activation", ctx do
+      {source, peer} = activated_idle!(ctx)
+
+      peer =
+        Enum.reduce([4, 8, 13, 16], peer, fn type, peer ->
+          Peer.send_plaintext!(peer, <<type, 1, 2, 3, 4, 5, 6, 7, 8, 9>>)
+        end)
+
+      _peer = peer |> Peer.barrier!(source) |> Peer.assert_no_stray!(["client/time"])
+
+      refute_received {:source_event, @key, {:error, _}}
+      refute_received {:source_event, @key, :disconnected}
+      assert Source.status(source) == :awaiting_activate
     end
 
     test "unknown message and binary types after the first activation are ignored", ctx do
