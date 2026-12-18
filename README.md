@@ -287,10 +287,13 @@ enable/disable. Music Assistant can use a player without pairing. To pair one
 explicitly, open the card's details and **Show** its pairing token, then in
 Music Assistant run the player's setup (**Settings > Players**), choose to pair
 and paste the token. Alternatively, turn on **Pair through Home Assistant** on
-one output (only one at a time): Home Assistant 2026.11 or later reads that
-output's token over the encrypted ESPHome API connection and Music Assistant
-2.10.9 or later, connected to Home Assistant with an administrator account,
-pairs the player with it automatically. On an HDMI output with a CEC receiver,
+one output or input (only one at a time, across both): Home Assistant 2026.11
+or later reads that player's or source's token over the encrypted ESPHome API
+connection and Music Assistant 2.10.9 or later, connected to Home Assistant with
+an administrator account, pairs it automatically. The choice is kept while the
+device is unplugged and applies again when it returns; until then the Audio tab
+says it isn't connected and offers **Clear**. A device plugged into a different
+USB port counts as a new one, so turn the option on again there. On an HDMI output with a CEC receiver,
 **Auto-wake receiver on playback** sends One Touch Play when a stream starts,
 and **Control receiver volume** makes the output's volume and mute follow the
 receiver's, up to a **Max volume**.
@@ -308,8 +311,9 @@ pairs it with a PIN:
    Assistant's **Live Inputs** and can be played on any player.
 
 The input card also has a pairing token, but Music Assistant's setup offers
-token entry only for devices without a PIN method, so it can't be used from
-the Music Assistant UI. The card's details list the servers the input is
+token entry only for devices without a PIN method, so it can't be pasted in
+the Music Assistant UI; **Pair through Home Assistant** (above) hands it over
+instead, with no PIN. The card's details list the servers the input is
 paired with, with **Unpair**, **Unpair all** and **Regenerate** (a new pairing
 token).
 

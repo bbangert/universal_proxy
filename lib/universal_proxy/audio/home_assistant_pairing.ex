@@ -1,13 +1,16 @@
 defmodule UniversalProxy.Audio.HomeAssistantPairing do
   @moduledoc """
-  The one audio output whose Sendspin client is reported to Home Assistant,
-  so HA can read its pairing token and hand it to Music Assistant
+  The one Sendspin client reported to Home Assistant, so HA can read its
+  pairing token and hand it to Music Assistant
   (`UniversalProxy.ESPHome.Sendspin`, the `Espex.Sendspin` adapter).
 
   The ESPHome protocol carries one Sendspin client per device, but every
-  output runs its own player. So nothing is reported until the user selects
-  an output; the selection is persisted in `UniversalProxy.Audio.Store`
-  along with the last Sendspin `client_id` seen for it.
+  audio output runs its own player and every audio input its own source.
+  So nothing is reported until the user selects one client, an output or
+  an input (`kind`: an output and an input of one USB device have the same
+  key but are different clients); the selection is persisted in
+  `UniversalProxy.Audio.Store` along with the last Sendspin `client_id`
+  and name seen for it.
 
   ## Keeping Home Assistant in step
 
@@ -23,44 +26,59 @@ defmodule UniversalProxy.Audio.HomeAssistantPairing do
   and it monitors `Espex.Server`, which restarts with the adapters Espex was
   started with, to apply it again to each replacement. A selection that
   can't be loaded (the Store down) is not an empty one: the load is retried,
-  nothing is applied, and `selection/1`, `select/2` and `clear/1` answer
+  nothing is applied, and `selection/1`, `select/3` and `clear/1` answer
   `{:error, :unavailable}` until it works.
 
   HA reads the `client_id` only when it connects, so a new one for the
-  selected output (its player listening for the first time, or with a new
-  keypair) also disconnects the clients. The cached `client_id` survives
-  unplugs and reboots, so HA keeps seeing the same id while the output is
-  away or its player is starting; the token request answers `:not_ready`
+  selected client also disconnects the clients. An output's comes from its
+  player (`"sendspin:state"`: its first `listening`, or a new keypair); an
+  input's is derived from the static keypair in `Audio.Input.Store`, which
+  is generated when the input is selected if it doesn't exist yet, and is
+  read again whenever the input appears (`"sendspin:input_added"`), so it
+  doesn't depend on the source being connected. The cached `client_id`
+  survives unplugs and reboots, so HA keeps seeing the same id while the
+  client is away or starting; the token request answers `:not_ready`
   meanwhile.
 
-  ## Unplugged outputs
+  ## Unplugged clients
 
-  The selection is kept while its output is unplugged, and applies again
-  when it comes back. Only an output that is present can be selected.
+  The selection is kept while its output or input is unplugged, and applies
+  again when it comes back. Only a client that is present can be selected.
+  One plugged into another USB port has a new key, so a selection of the
+  old one never applies again until it is cleared or replaced.
 
-  Changes are broadcast on `topic/0` as `{:home_assistant_pairing, key |
-  nil}`. The pairing token never passes through this process.
+  Changes are broadcast on `topic/0` as `{:home_assistant_pairing, target |
+  nil}`, `target` being `%{kind, key, name}` (see `t:target/0`), also when
+  only the name changes. The pairing token never passes through this
+  process.
   """
 
   use GenServer
 
   require Logger
 
-  alias UniversalProxy.Audio.{Server, Store}
+  alias UniversalProxy.Audio.{Input, Server, Store}
 
   @pubsub UniversalProxy.PubSub
   @topic "sendspin:home_assistant_pairing"
   @state_topic "sendspin:state"
+  @input_added_topic "sendspin:input_added"
   @default_retry_ms 1_000
   @max_retry_ms 30_000
 
+  @type kind :: :output | :input
   @type key :: Store.output_key()
   @type selection :: Store.home_assistant_pairing()
+
+  @typedoc "What is broadcast and shown of a selection: no `client_id`."
+  @type target :: %{kind: kind(), key: key(), name: String.t() | nil}
 
   defstruct selection: nil,
             loaded?: false,
             store: Store,
             audio_server: Server,
+            input_server: Input.Server,
+            input_store: Input.Store,
             pubsub: @pubsub,
             espex_server: Espex.Server,
             adapter: UniversalProxy.ESPHome.Sendspin,
@@ -77,10 +95,11 @@ defmodule UniversalProxy.Audio.HomeAssistantPairing do
   @doc """
   Starts the process. Options: `:name` (default `#{inspect(__MODULE__)}`,
   `nil` for none), `:store` and `:audio_server` (the `Audio.Store` and
-  `Audio.Server` to use), `:pubsub`, `:espex_server`, `:adapter` (the
-  module wired as `:sendspin`), `:retry_ms`, and the Espex seams
-  `:update_adapters` (`(server, changes) -> :ok | {:error, _}`) and
-  `:disconnect_clients` (`(server) -> :ok`).
+  `Audio.Server` to use), `:input_server` and `:input_store` (the
+  `Audio.Input.Server` and `Audio.Input.Store`), `:pubsub`,
+  `:espex_server`, `:adapter` (the module wired as `:sendspin`),
+  `:retry_ms`, and the Espex seams `:update_adapters` (`(server, changes)
+  -> :ok | {:error, _}`) and `:disconnect_clients` (`(server) -> :ok`).
   """
   def start_link(opts \\ []) do
     gen_opts =
@@ -97,14 +116,14 @@ defmodule UniversalProxy.Audio.HomeAssistantPairing do
   def topic, do: @topic
 
   @doc """
-  The current selection (`nil` when no output is selected), or
+  The current selection (`nil` when nothing is selected), or
   `{:error, :unavailable}` until the persisted one has been loaded.
   """
   @spec selection(GenServer.server()) :: {:ok, selection() | nil} | {:error, :unavailable}
   def selection(server \\ __MODULE__), do: GenServer.call(server, :selection)
 
   @doc """
-  Whether an output is selected; `false` while this process is down (the
+  Whether a client is selected; `false` while this process is down (the
   `catch :exit` idiom) or has not loaded the selection yet.
   """
   @spec selected?(GenServer.server()) :: boolean()
@@ -115,16 +134,17 @@ defmodule UniversalProxy.Audio.HomeAssistantPairing do
   end
 
   @doc """
-  Select the output `key`, replacing any other selection.
-  `{:error, :not_found}` when the output isn't present,
-  `{:error, :unavailable}` while the audio subsystem is down or the
-  persisted selection has not been loaded yet, or `{:error, reason}` if
-  DETS rejects the write.
+  Select the output or input (`kind`) `key`, replacing any other selection
+  of either kind. `{:error, :not_found}` when it isn't present,
+  `{:error, :unavailable}` while its subsystem is down, an input's keypair
+  can't be stored, or the persisted selection has not been loaded yet, or
+  `{:error, reason}` if DETS rejects the write.
   """
-  @spec select(GenServer.server(), key()) ::
+  @spec select(GenServer.server(), kind(), key()) ::
           :ok | {:error, :not_found | :unavailable | term()}
-  def select(server \\ __MODULE__, {slot_sub, _vid, _pid} = key) when is_binary(slot_sub) do
-    GenServer.call(server, {:select, key})
+  def select(server \\ __MODULE__, kind, {slot_sub, _vid, _pid} = key)
+      when kind in [:output, :input] and is_binary(slot_sub) do
+    GenServer.call(server, {:select, kind, key})
   end
 
   @doc """
@@ -134,6 +154,11 @@ defmodule UniversalProxy.Audio.HomeAssistantPairing do
   @spec clear(GenServer.server()) :: :ok | {:error, term()}
   def clear(server \\ __MODULE__), do: GenServer.call(server, :clear)
 
+  @doc "The broadcast form of a selection."
+  @spec target(selection() | nil) :: target() | nil
+  def target(nil), do: nil
+  def target(selection), do: Map.take(selection, [:kind, :key, :name])
+
   # -- Server Callbacks --
 
   @impl true
@@ -141,6 +166,8 @@ defmodule UniversalProxy.Audio.HomeAssistantPairing do
     t = %__MODULE__{
       store: Keyword.get(opts, :store, Store),
       audio_server: Keyword.get(opts, :audio_server, Server),
+      input_server: Keyword.get(opts, :input_server, Input.Server),
+      input_store: Keyword.get(opts, :input_store, Input.Store),
       pubsub: Keyword.get(opts, :pubsub, @pubsub),
       espex_server: Keyword.get(opts, :espex_server, Espex.Server),
       adapter: Keyword.get(opts, :adapter, UniversalProxy.ESPHome.Sendspin),
@@ -151,6 +178,7 @@ defmodule UniversalProxy.Audio.HomeAssistantPairing do
     }
 
     Phoenix.PubSub.subscribe(t.pubsub, @state_topic)
+    Phoenix.PubSub.subscribe(t.pubsub, @input_added_topic)
     {:ok, t, {:continue, :reconcile}}
   end
 
@@ -167,19 +195,19 @@ defmodule UniversalProxy.Audio.HomeAssistantPairing do
 
   def handle_call(:selection, _from, t), do: {:reply, {:ok, t.selection}, t}
 
-  def handle_call({:select, _key}, _from, %{loaded?: false} = t),
+  def handle_call({:select, _kind, _key}, _from, %{loaded?: false} = t),
     do: {:reply, {:error, :unavailable}, t}
 
   def handle_call(:clear, _from, %{loaded?: false} = t),
     do: {:reply, {:error, :unavailable}, t}
 
-  def handle_call({:select, key}, _from, %{selection: %{key: key}} = t), do: {:reply, :ok, t}
+  def handle_call({:select, kind, key}, _from, %{selection: %{kind: kind, key: key}} = t),
+    do: {:reply, :ok, t}
 
-  def handle_call({:select, key}, _from, t) do
-    case get_output(t, key) do
-      {:ok, output} ->
-        id = Map.get(output, :sendspin_client_id)
-        change(t, %{key: key, client_id: if(is_binary(id), do: id)})
+  def handle_call({:select, kind, key}, _from, t) do
+    case lookup(t, kind, key) do
+      {:ok, %{client_id: id, name: name}} ->
+        change(t, %{kind: kind, key: key, client_id: id, name: name})
 
       {:error, _reason} = error ->
         {:reply, error, t}
@@ -190,11 +218,22 @@ defmodule UniversalProxy.Audio.HomeAssistantPairing do
   def handle_call(:clear, _from, t), do: change(t, nil)
 
   @impl true
-  def handle_info({:sendspin_state, key, payload}, %{selection: %{key: key}} = t) do
-    case client_id_of(payload) do
-      id when is_binary(id) -> {:noreply, observe_client_id(t, id)}
-      nil -> {:noreply, t}
-    end
+  def handle_info({:sendspin_state, key, payload}, %{selection: %{kind: :output, key: key}} = t),
+    do: {:noreply, observe(t, client_id_of(payload), name_of(payload))}
+
+  # The input is present again (or its row changed): its keypair is read
+  # now, since it is not generated until something needs it.
+  def handle_info(
+        {:sendspin_input_added, %{key: key} = input},
+        %{selection: %{kind: :input, key: key}} = t
+      ) do
+    id =
+      case input_client_id(t, key) do
+        {:ok, id} -> id
+        {:error, _reason} -> nil
+      end
+
+    {:noreply, observe(t, id, name_of(input))}
   end
 
   def handle_info({:retry, token}, %{timer: token} = t),
@@ -217,10 +256,13 @@ defmodule UniversalProxy.Audio.HomeAssistantPairing do
       :ok ->
         Logger.info(
           "Home Assistant Sendspin pairing: " <>
-            if(selection, do: "reporting #{inspect(selection.key)}", else: "cleared")
+            if(selection,
+              do: "reporting #{selection.kind} #{inspect(selection.key)}",
+              else: "cleared"
+            )
         )
 
-        Phoenix.PubSub.broadcast(t.pubsub, @topic, {:home_assistant_pairing, key_of(selection)})
+        broadcast(t, selection)
         {:reply, :ok, apply_pending(%{t | selection: selection, pending: :update})}
 
       {:error, _reason} = error ->
@@ -228,30 +270,48 @@ defmodule UniversalProxy.Audio.HomeAssistantPairing do
     end
   end
 
+  defp broadcast(t, selection),
+    do: Phoenix.PubSub.broadcast(t.pubsub, @topic, {:home_assistant_pairing, target(selection)})
+
   # The binary's one-shot `listening` event, or `Audio.Server`'s re-publish
   # of it as `%{sendspin_client_id: id}`.
   defp client_id_of(%{event: "listening", client_id: id}) when is_binary(id), do: id
   defp client_id_of(%{sendspin_client_id: id}) when is_binary(id), do: id
   defp client_id_of(_payload), do: nil
 
-  defp observe_client_id(%{selection: %{client_id: id}} = t, id), do: t
+  # An output's rename, or an input's row.
+  defp name_of(%{friendly_name: name}) when is_binary(name), do: name
+  defp name_of(_payload), do: nil
 
-  defp observe_client_id(t, id) do
-    t = learn_client_id(t, id)
-    # An :update already pending reconnects once it has been applied.
-    apply_pending(%{t | pending: t.pending || :reconnect})
+  # `nil` keeps what is cached.
+  defp observe(%{selection: selection} = t, id, name) do
+    seen = %{selection | client_id: id || selection.client_id, name: name || selection.name}
+
+    cond do
+      seen == selection ->
+        t
+
+      seen.client_id != selection.client_id ->
+        t = learn(t, seen)
+        if seen.name != selection.name, do: broadcast(t, seen)
+        # An :update already pending reconnects once it has been applied.
+        apply_pending(%{t | pending: t.pending || :reconnect})
+
+      true ->
+        t = learn(t, seen)
+        broadcast(t, seen)
+        t
+    end
   end
 
-  defp learn_client_id(t, id) do
-    selection = %{t.selection | client_id: id}
-
+  defp learn(t, selection) do
     case store_put(t, selection) do
       :ok ->
         :ok
 
       {:error, reason} ->
         Logger.warning(
-          "Home Assistant Sendspin pairing: could not persist the client id (#{inspect(reason)})"
+          "Home Assistant Sendspin pairing: could not persist the selection (#{inspect(reason)})"
         )
     end
 
@@ -263,16 +323,11 @@ defmodule UniversalProxy.Audio.HomeAssistantPairing do
   defp apply_pending(%{pending: :load} = t) do
     case load(t) do
       {:ok, selection} ->
-        t = %{t | selection: selection, loaded?: true}
+        # Catch up with a `client_id` or name that changed while this
+        # process was down.
+        t = catch_up(%{t | selection: selection, loaded?: true})
         # Pages mounted before the load read no selection.
-        Phoenix.PubSub.broadcast(t.pubsub, @topic, {:home_assistant_pairing, key_of(selection)})
-
-        # Catch up with a `client_id` that arrived while this process was down.
-        t =
-          case selection && live_client_id(t, selection.key) do
-            id when is_binary(id) and id != selection.client_id -> learn_client_id(t, id)
-            _same_or_none -> t
-          end
+        broadcast(t, t.selection)
 
         # A previous run may have died with an update or reconnect still
         # pending, and Espex keeps whatever it was last given: re-apply the
@@ -351,6 +406,35 @@ defmodule UniversalProxy.Audio.HomeAssistantPairing do
     :exit, _reason -> {:error, :unavailable}
   end
 
+  defp catch_up(%{selection: nil} = t), do: t
+
+  defp catch_up(%{selection: selection} = t) do
+    case lookup(t, selection.kind, selection.key) do
+      {:ok, %{client_id: id, name: name}} ->
+        seen = %{selection | client_id: id || selection.client_id, name: name || selection.name}
+        if seen == selection, do: t, else: learn(t, seen)
+
+      {:error, _absent_or_down} ->
+        t
+    end
+  end
+
+  # What a present client reports: its live `client_id` (an output's is
+  # `nil` until its player has listened) and its name.
+  defp lookup(t, :output, key) do
+    with {:ok, output} <- get_output(t, key) do
+      id = Map.get(output, :sendspin_client_id)
+      {:ok, %{client_id: if(is_binary(id), do: id), name: name_of(output)}}
+    end
+  end
+
+  defp lookup(t, :input, key) do
+    with {:ok, input} <- get_input(t, key),
+         {:ok, id} <- input_client_id(t, key) do
+      {:ok, %{client_id: id, name: name_of(input)}}
+    end
+  end
+
   defp get_output(t, key) do
     case Server.get_output(t.audio_server, key) do
       {:ok, output} -> {:ok, output}
@@ -360,13 +444,23 @@ defmodule UniversalProxy.Audio.HomeAssistantPairing do
     :exit, _reason -> {:error, :unavailable}
   end
 
-  defp live_client_id(t, key) do
-    case get_output(t, key) do
-      {:ok, output} -> Map.get(output, :sendspin_client_id)
-      {:error, _reason} -> nil
+  defp get_input(t, key) do
+    case Input.Server.get_input(t.input_server, key) do
+      {:ok, input} -> {:ok, input}
+      :error -> {:error, :not_found}
     end
+  catch
+    :exit, _reason -> {:error, :unavailable}
   end
 
-  defp key_of(nil), do: nil
-  defp key_of(%{key: key}), do: key
+  # Generates the keypair on first use, as the source itself would. Only
+  # asked for a present input, so no row is made up for an absent one.
+  defp input_client_id(t, key) do
+    case Input.Store.ensure_client_keypair(t.input_store, key) do
+      {:ok, {pub, _priv}} -> {:ok, Input.Store.client_id(pub)}
+      {:error, _reason} -> {:error, :unavailable}
+    end
+  catch
+    :exit, _reason -> {:error, :unavailable}
+  end
 end

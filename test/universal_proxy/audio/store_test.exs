@@ -280,29 +280,45 @@ defmodule UniversalProxy.Audio.StoreTest do
     test "is nil until set, and nil clears it", %{server: server} do
       assert Store.get_home_assistant_pairing(server) == {:ok, nil}
 
-      :ok = Store.put_home_assistant_pairing(server, %{key: @key, client_id: nil})
-      assert Store.get_home_assistant_pairing(server) == {:ok, %{key: @key, client_id: nil}}
+      output = %{kind: :output, key: @key, client_id: nil, name: nil}
+      :ok = Store.put_home_assistant_pairing(server, output)
+      assert Store.get_home_assistant_pairing(server) == {:ok, output}
 
-      :ok = Store.put_home_assistant_pairing(server, %{key: @usb_key, client_id: "abc"})
-      assert Store.get_home_assistant_pairing(server) == {:ok, %{key: @usb_key, client_id: "abc"}}
+      input = %{kind: :input, key: @usb_key, client_id: "abc", name: "Line in"}
+      :ok = Store.put_home_assistant_pairing(server, input)
+      assert Store.get_home_assistant_pairing(server) == {:ok, input}
 
       :ok = Store.put_home_assistant_pairing(server, nil)
       assert Store.get_home_assistant_pairing(server) == {:ok, nil}
     end
 
+    test "a row written before inputs could be selected reads as an output", %{server: server} do
+      table = :sys.get_state(server).table
+      :ok = :dets.insert(table, {:home_assistant_pairing, %{key: @usb_key, client_id: "abc"}})
+
+      assert Store.get_home_assistant_pairing(server) ==
+               {:ok, %{kind: :output, key: @usb_key, client_id: "abc", name: nil}}
+    end
+
     test "a malformed row reads as none, and is logged", %{server: server} do
-      :ok = :dets.insert(:sys.get_state(server).table, {:home_assistant_pairing, :garbage})
+      table = :sys.get_state(server).table
 
-      log =
-        ExUnit.CaptureLog.capture_log(fn ->
-          assert Store.get_home_assistant_pairing(server) == {:ok, nil}
-        end)
+      for row <- [:garbage, %{kind: :speaker, key: @key, client_id: nil}] do
+        :ok = :dets.insert(table, {:home_assistant_pairing, row})
 
-      assert log =~ "malformed Home Assistant pairing row"
+        log =
+          ExUnit.CaptureLog.capture_log(fn ->
+            assert Store.get_home_assistant_pairing(server) == {:ok, nil}
+          end)
+
+        assert log =~ "malformed Home Assistant pairing row"
+      end
     end
 
     test "a read error is an error, not no selection", %{server: server, dets_path: path} do
-      :ok = Store.put_home_assistant_pairing(server, %{key: @key, client_id: "abc"})
+      :ok =
+        Store.put_home_assistant_pairing(server, %{kind: :output, key: @key, client_id: "abc"})
+
       # Truncating the file under the open table makes DETS reads fail.
       File.write!(path, "")
 
@@ -313,7 +329,7 @@ defmodule UniversalProxy.Audio.StoreTest do
 
     test "is not an output row", %{server: server} do
       :ok = Store.save_config(server, @key, %{})
-      :ok = Store.put_home_assistant_pairing(server, %{key: @key, client_id: "abc"})
+      :ok = Store.put_home_assistant_pairing(server, %{kind: :input, key: @key, client_id: "abc"})
 
       assert server |> Store.get_all() |> Map.keys() == [@key]
     end
@@ -322,14 +338,14 @@ defmodule UniversalProxy.Audio.StoreTest do
       :ok = stop_supervised(UniversalProxy.Audio.Store)
 
       pid = start_supervised!({Store, name: nil, table: @table, dets_path: path}, id: :first)
-      :ok = Store.put_home_assistant_pairing(pid, %{key: @usb_key, client_id: "abc"})
+      input = %{kind: :input, key: @usb_key, client_id: "abc", name: "Line in"}
+      :ok = Store.put_home_assistant_pairing(pid, input)
       :ok = stop_supervised(:first)
 
       reopened =
         start_supervised!({Store, name: nil, table: @table, dets_path: path}, id: :second)
 
-      assert Store.get_home_assistant_pairing(reopened) ==
-               {:ok, %{key: @usb_key, client_id: "abc"}}
+      assert Store.get_home_assistant_pairing(reopened) == {:ok, input}
     end
   end
 end

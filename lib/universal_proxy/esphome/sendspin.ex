@@ -1,15 +1,15 @@
 defmodule UniversalProxy.ESPHome.Sendspin do
   @moduledoc """
-  `Espex.Sendspin` adapter: reports the Sendspin client of the output
-  selected in `UniversalProxy.Audio.HomeAssistantPairing`, so Home
+  `Espex.Sendspin` adapter: reports the Sendspin client of the output or
+  input selected in `UniversalProxy.Audio.HomeAssistantPairing`, so Home
   Assistant can read its pairing token and pair it with Music Assistant.
 
-  Wired as `:sendspin` only while an output is selected (see
+  Wired as `:sendspin` only while a client is selected (see
   `HomeAssistantPairing`). Both callbacks run in an Espex connection
   process, so every read is defensive: a down audio subsystem reads as no
   client id and `:not_ready`, never a crash.
 
-  `pairing_token/0` answers, for the selected output:
+  `pairing_token/0` answers, for a selected output:
 
     * `:not_ready` while it is unplugged, before its player has written a
       token, or while the audio subsystem is down
@@ -18,14 +18,24 @@ defmodule UniversalProxy.ESPHome.Sendspin do
       (`Audio.Server`'s `identity_error`)
     * `{:ok, token}` otherwise
 
-  The token is read from the player's state dir on every request
-  (`UniversalProxy.Audio.pairing_token/1`) and never logged.
+  and for a selected input:
+
+    * `:not_ready` while it is unplugged, while the input subsystem is
+      down, or while its token can't be read from `Audio.Input.Store`
+      (a storage error, not an identity state: nothing marks it failed)
+    * `{:ok, token}` otherwise. An input has no enabled flag (a present
+      capture card always runs a source), so it is never `:disabled`.
+
+  The token is read on every request (an output's from its player's state
+  dir, `UniversalProxy.Audio.pairing_token/1`; an input's from its stored
+  identity, `UniversalProxy.Audio.Input.pairing_token/1`) and never logged.
   """
 
   @behaviour Espex.Sendspin
 
   alias UniversalProxy.Audio
   alias UniversalProxy.Audio.HomeAssistantPairing
+  alias UniversalProxy.Audio.Input
 
   @impl true
   def client_id do
@@ -38,7 +48,8 @@ defmodule UniversalProxy.ESPHome.Sendspin do
   @impl true
   def pairing_token do
     case selection() do
-      {:ok, %{key: key}} -> pairing_token(key, Audio)
+      {:ok, %{kind: :input, key: key}} -> input_pairing_token(key, Input)
+      {:ok, %{kind: :output, key: key}} -> pairing_token(key, Audio)
       {:ok, nil} -> :disabled
       :error -> :not_ready
     end
@@ -60,6 +71,19 @@ defmodule UniversalProxy.ESPHome.Sendspin do
       {:ok, _output} -> read_token(audio, key)
       :error -> :not_ready
     end
+  end
+
+  @doc false
+  # `input` is `UniversalProxy.Audio.Input` or a test stand-in with the same
+  # `pairing_token/1`, which answers `{:error, _}` for an absent input.
+  @spec input_pairing_token(Input.key(), module()) :: Espex.Sendspin.pairing_token_result()
+  def input_pairing_token(key, input) do
+    case input.pairing_token(key) do
+      {:ok, token} -> {:ok, token}
+      {:error, _reason} -> :not_ready
+    end
+  catch
+    :exit, _reason -> :not_ready
   end
 
   # A file that can't be read or doesn't hold a token is rewritten by the

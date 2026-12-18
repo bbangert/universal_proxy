@@ -1284,8 +1284,8 @@ defmodule UniversalProxyWeb.AudioLiveTest do
       # records the calls and answers with the scripted results.
       def home_assistant_pairing, do: Application.get_env(:universal_proxy, :ha_pairing_selected)
 
-      def select_home_assistant_pairing(key) do
-        send(Application.get_env(:universal_proxy, :ha_pairing_test_pid), {:select, key})
+      def select_home_assistant_pairing(kind, key) do
+        send(Application.get_env(:universal_proxy, :ha_pairing_test_pid), {:select, kind, key})
         Application.get_env(:universal_proxy, :ha_pairing_result, :ok)
       end
 
@@ -1325,14 +1325,31 @@ defmodule UniversalProxyWeb.AudioLiveTest do
       view
     end
 
+    # An input with the USB output's key: one device that is both.
+    defp add_input(view) do
+      Phoenix.PubSub.broadcast(
+        @pubsub,
+        "sendspin:input_added",
+        {:sendspin_input_added, sample_input(%{key: @usb_key, friendly_name: "Line in"})}
+      )
+
+      render(view)
+      view
+    end
+
     defp checked?(view, key),
       do: has_element?(view, ~s(#ha-pairing-#{encode(key)}[aria-checked="true"]))
 
-    defp broadcast_selection(key) do
+    defp input_checked?(view, key),
+      do: has_element?(view, ~s(#ha-pairing-input-#{encode(key)}[aria-checked="true"]))
+
+    defp target(kind, key, name \\ nil), do: %{kind: kind, key: key, name: name}
+
+    defp broadcast_selection(target) do
       Phoenix.PubSub.broadcast(
         @pubsub,
         UniversalProxy.Audio.HomeAssistantPairing.topic(),
-        {:home_assistant_pairing, key}
+        {:home_assistant_pairing, target}
       )
     end
 
@@ -1348,42 +1365,129 @@ defmodule UniversalProxyWeb.AudioLiveTest do
     end
 
     test "shows the persisted selection at mount", %{conn: conn} do
-      Application.put_env(:universal_proxy, :ha_pairing_selected, @usb_key)
+      Application.put_env(:universal_proxy, :ha_pairing_selected, target(:output, @usb_key))
       view = mount_with_outputs(conn)
 
       assert checked?(view, @usb_key)
       refute checked?(view, @hp_key)
       assert has_element?(view, "#ha-pairing-hint-#{encode(@usb_key)}")
+      refute has_element?(view, "#ha-pairing-stale-output")
     end
 
     test "selects an output, and follows the broadcast selection", %{conn: conn} do
       view = mount_with_outputs(conn)
 
       view |> element("#ha-pairing-#{encode(@hp_key)}") |> render_click()
-      assert_received {:select, @hp_key}
+      assert_received {:select, :output, @hp_key}
 
-      broadcast_selection(@hp_key)
+      broadcast_selection(target(:output, @hp_key))
       assert checked?(view, @hp_key)
       refute checked?(view, @usb_key)
 
       # Selecting another output moves it.
       view |> element("#ha-pairing-#{encode(@usb_key)}") |> render_click()
-      assert_received {:select, @usb_key}
-      broadcast_selection(@usb_key)
+      assert_received {:select, :output, @usb_key}
+      broadcast_selection(target(:output, @usb_key))
       assert checked?(view, @usb_key)
       refute checked?(view, @hp_key)
     end
 
+    test "every input offers it too, and the selection moves across kinds", %{conn: conn} do
+      view = conn |> mount_with_outputs() |> add_input()
+
+      assert has_element?(view, "#ha-pairing-input-#{encode(@usb_key)}")
+      refute input_checked?(view, @usb_key)
+
+      view |> element("#ha-pairing-input-#{encode(@usb_key)}") |> render_click()
+      assert_received {:select, :input, @usb_key}
+
+      # The input, not the output with the same key.
+      broadcast_selection(target(:input, @usb_key, "Line in"))
+      assert input_checked?(view, @usb_key)
+      refute checked?(view, @usb_key)
+      assert has_element?(view, "#ha-pairing-input-hint-#{encode(@usb_key)}")
+
+      # Turning it on for the output selects the output.
+      view |> element("#ha-pairing-#{encode(@usb_key)}") |> render_click()
+      assert_received {:select, :output, @usb_key}
+      refute_received :clear
+      broadcast_selection(target(:output, @usb_key))
+      assert checked?(view, @usb_key)
+      refute input_checked?(view, @usb_key)
+
+      # Clicking the selected input clears it.
+      broadcast_selection(target(:input, @usb_key, "Line in"))
+      view |> element("#ha-pairing-input-#{encode(@usb_key)}") |> render_click()
+      assert_received :clear
+    end
+
     test "clicking the selected output clears it", %{conn: conn} do
-      Application.put_env(:universal_proxy, :ha_pairing_selected, @hp_key)
+      Application.put_env(:universal_proxy, :ha_pairing_selected, target(:output, @hp_key))
       view = mount_with_outputs(conn)
 
       view |> element("#ha-pairing-#{encode(@hp_key)}") |> render_click()
       assert_received :clear
-      refute_received {:select, _}
+      refute_received {:select, _, _}
 
       broadcast_selection(nil)
       refute checked?(view, @hp_key)
+    end
+
+    test "a selected output that isn't present is shown, and can be cleared", %{conn: conn} do
+      gone = {"1-1.4", 0x1D6B, 0x0104}
+
+      Application.put_env(
+        :universal_proxy,
+        :ha_pairing_selected,
+        target(:output, gone, "Old DAC")
+      )
+
+      view = mount_with_outputs(conn)
+
+      assert has_element?(view, "#ha-pairing-stale-output", "Old DAC isn't connected")
+      refute has_element?(view, "#ha-pairing-stale-input")
+      refute checked?(view, @hp_key)
+
+      view |> element("#ha-pairing-clear-output") |> render_click()
+      assert_received :clear
+
+      broadcast_selection(nil)
+      refute has_element?(view, "#ha-pairing-stale-output")
+    end
+
+    test "a selected input shows as away once unplugged, and not once back", %{conn: conn} do
+      Application.put_env(
+        :universal_proxy,
+        :ha_pairing_selected,
+        target(:input, @usb_key, "Line in")
+      )
+
+      view = conn |> mount_with_outputs() |> add_input()
+
+      assert input_checked?(view, @usb_key)
+      refute has_element?(view, "#ha-pairing-stale-input")
+
+      Phoenix.PubSub.broadcast(
+        @pubsub,
+        "sendspin:input_removed",
+        {:sendspin_input_removed, %{key: @usb_key}}
+      )
+
+      assert has_element?(view, "#ha-pairing-stale-input", "Line in isn't connected")
+      # The output with the same key is present, but it isn't the selection.
+      refute has_element?(view, "#ha-pairing-stale-output")
+      refute checked?(view, @usb_key)
+
+      add_input(view)
+      refute has_element?(view, "#ha-pairing-stale-input")
+      assert input_checked?(view, @usb_key)
+    end
+
+    test "a stale selection without a name is shown by its slot", %{conn: conn} do
+      Application.put_env(:universal_proxy, :ha_pairing_selected, target(:input, {"1-1.2", 1, 2}))
+      {:ok, view, _html} = live(conn, "/audio")
+
+      assert has_element?(view, "#ha-pairing-stale-input", "1-1.2 isn't connected")
     end
 
     test "a failed change flashes an error and keeps the selection", %{conn: conn} do
@@ -1395,12 +1499,23 @@ defmodule UniversalProxyWeb.AudioLiveTest do
       refute checked?(view, @hp_key)
     end
 
-    test "an event for an output the page doesn't show is ignored", %{conn: conn} do
+    test "an event for a client the page doesn't show is ignored", %{conn: conn} do
       view = mount_with_outputs(conn)
 
-      render_hook(view, "toggle_ha_pairing", %{"id" => encode({"Gone", nil, nil})})
-      render_hook(view, "toggle_ha_pairing", %{"id" => "not-a-key"})
-      refute_received {:select, _}
+      for params <- [
+            %{"id" => encode({"Gone", nil, nil}), "kind" => "output"},
+            %{"id" => "not-a-key", "kind" => "output"},
+            # The output is shown, but no input with its key.
+            %{"id" => encode(@hp_key), "kind" => "input"},
+            %{"id" => encode(@hp_key), "kind" => "speaker"},
+            %{"id" => encode(@hp_key)}
+          ] do
+        render_hook(view, "toggle_ha_pairing", params)
+      end
+
+      # Nothing is selected to clear.
+      render_hook(view, "clear_ha_pairing", %{})
+      refute_received {:select, _, _}
       refute_received :clear
     end
   end

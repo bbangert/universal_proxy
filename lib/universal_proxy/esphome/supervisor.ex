@@ -35,7 +35,8 @@ defmodule UniversalProxy.ESPHome.Supervisor do
   ## Sendspin
 
   Every Espex start also wires the `:sendspin` adapter (`Sendspin`) if an
-  output is selected for Home Assistant pairing (`sendspin_opts/1`);
+  audio output or input is selected for Home Assistant pairing
+  (`sendspin_opts/1`);
   `UniversalProxy.Audio.HomeAssistantPairing` applies changes while it runs.
   """
 
@@ -165,8 +166,8 @@ defmodule UniversalProxy.ESPHome.Supervisor do
   end
 
   @doc """
-  The `:sendspin` adapter wiring: `Sendspin` only while an output is
-  selected for Home Assistant pairing, so without one Espex reports no
+  The `:sendspin` adapter wiring: `Sendspin` only while an output or input
+  is selected for Home Assistant pairing, so without one Espex reports no
   Sendspin capability. Read on every Espex start; changes while it runs
   are applied by `UniversalProxy.Audio.HomeAssistantPairing`.
   """

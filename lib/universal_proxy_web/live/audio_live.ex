@@ -75,13 +75,16 @@ defmodule UniversalProxyWeb.AudioLive do
 
   ## Home Assistant pairing
 
-  Each output card has a "Pair through Home Assistant" toggle that selects
-  the one output whose Sendspin client is reported to Home Assistant
+  Each output card and each input card has a "Pair through Home Assistant"
+  toggle that selects the one Sendspin client reported to Home Assistant
   (`UniversalProxy.Audio.HomeAssistantPairing`), so HA can hand its
-  pairing token to Music Assistant. Turning it on for one output turns it
-  off for any other; the selection follows `{:home_assistant_pairing, key}`
-  on `HomeAssistantPairing.topic/0`. The token itself never reaches this
-  view through the toggle.
+  pairing token to Music Assistant. Turning it on for one card turns it
+  off for any other, output or input; the selection follows
+  `{:home_assistant_pairing, %{kind, key, name} | nil}` on
+  `HomeAssistantPairing.topic/0`. A selected client that isn't present
+  (unplugged, or plugged into another USB port, which gives it a new key)
+  shows as a notice in its section, naming it, with a Clear button. The
+  token itself never reaches this view through the toggle.
 
   ## MilkDrop visualizer
 
@@ -211,9 +214,9 @@ defmodule UniversalProxyWeb.AudioLive do
      # Per-input-card failure text from a revocation action that didn't land
      # (the input subsystem was down), so the operator can retry.
      |> assign(:input_action_errors, %{})
-     # Encoded id of the output reported to Home Assistant, or nil. The key
-     # needn't be a shown card: a selected output that is unplugged stays
-     # selected.
+     # The output or input reported to Home Assistant (`%{kind, id, key,
+     # name}`, `id` encoded like a card's), or nil. It needn't be a shown
+     # card: a selected client that is unplugged stays selected.
      |> assign(:ha_pairing, encode_selection(audio_facade().home_assistant_pairing()))
      # Audio inputs (capture cards), keyed by the same base64-encoded
      # `{slot_sub, vid, pid}` id the outputs map above uses.
@@ -492,30 +495,25 @@ defmodule UniversalProxyWeb.AudioLive do
   end
 
   # The view's selection is updated by the broadcast, not here, so every
-  # open page shows the same one.
-  def handle_event("toggle_ha_pairing", %{"id" => id}, socket) do
-    with {:ok, _output} <- fetch_output(socket, id),
+  # open page shows the same one. Only a shown card can be toggled.
+  def handle_event("toggle_ha_pairing", %{"id" => id} = params, socket) do
+    with {:ok, kind} <- ha_pairing_kind(params),
+         true <- Map.has_key?(cards_of(socket, kind), id),
          {:ok, key} <- decode_key(id) do
-      result =
-        if socket.assigns.ha_pairing == id,
-          do: audio_facade().clear_home_assistant_pairing(),
-          else: audio_facade().select_home_assistant_pairing(key)
-
-      case result do
-        :ok ->
-          {:noreply, socket}
-
-        {:error, reason} ->
-          Logger.warning(
-            "Audio Home Assistant pairing change failed for #{inspect(key)}: #{inspect(reason)}"
-          )
-
-          {:noreply, put_flash(socket, :error, "Home Assistant pairing change failed")}
-      end
+      if ha_selected?(socket.assigns.ha_pairing, kind, id),
+        do: ha_pairing_result(socket, key, audio_facade().clear_home_assistant_pairing()),
+        else:
+          ha_pairing_result(socket, key, audio_facade().select_home_assistant_pairing(kind, key))
     else
       _ -> {:noreply, socket}
     end
   end
+
+  # The selection may be of a client that isn't shown (the stale notice).
+  def handle_event("clear_ha_pairing", _params, %{assigns: %{ha_pairing: %{key: key}}} = socket),
+    do: ha_pairing_result(socket, key, audio_facade().clear_home_assistant_pairing())
+
+  def handle_event("clear_ha_pairing", _params, socket), do: {:noreply, socket}
 
   # Operator consent gesture for pairing a capture card. Opens the source's
   # time-boxed "allow pairing" window; the source stays authoritative over what
@@ -605,8 +603,8 @@ defmodule UniversalProxyWeb.AudioLive do
     {:noreply, assign(socket, :cec, cec_by_card(adapters))}
   end
 
-  def handle_info({:home_assistant_pairing, key}, socket) do
-    {:noreply, assign(socket, :ha_pairing, encode_selection(key))}
+  def handle_info({:home_assistant_pairing, target}, socket) do
+    {:noreply, assign(socket, :ha_pairing, encode_selection(target))}
   end
 
   def handle_info({:sendspin_input_added, input}, socket) do
@@ -686,6 +684,8 @@ defmodule UniversalProxyWeb.AudioLive do
     <div class="max-w-[960px] mx-auto">
       <.audio_header count={map_size(@outputs)} />
 
+      <.ha_pairing_stale selection={stale_ha_pairing(@ha_pairing, :output, @outputs)} />
+
       <.empty_state :if={map_size(@outputs) == 0 and map_size(@reconnecting) == 0} />
 
       <div
@@ -701,7 +701,7 @@ defmodule UniversalProxyWeb.AudioLive do
           more_open?={MapSet.member?(@more_open, id)}
           pairing={Map.get(@pairing_tokens, id)}
           cec={Map.get(@cec, output.card_index)}
-          ha_pairing?={@ha_pairing == id}
+          ha_pairing?={ha_selected?(@ha_pairing, :output, id)}
         />
         <.reconnecting_card :for={{mac, info} <- active_reconnecting(@reconnecting, @outputs)} name={info.name} mac={mac} />
       </div>
@@ -710,6 +710,8 @@ defmodule UniversalProxyWeb.AudioLive do
 
       <section aria-label="Audio inputs" class="mt-10">
         <.input_header count={map_size(@inputs)} />
+
+        <.ha_pairing_stale selection={stale_ha_pairing(@ha_pairing, :input, @inputs)} />
 
         <.input_empty_state :if={map_size(@inputs) == 0} />
 
@@ -725,6 +727,7 @@ defmodule UniversalProxyWeb.AudioLive do
             more_open?={MapSet.member?(@input_more_open, id)}
             armed={armed_for(@input_armed, id)}
             action_error={Map.get(@input_action_errors, id)}
+            ha_pairing?={ha_selected?(@ha_pairing, :input, id)}
           />
         </div>
       </section>
@@ -816,8 +819,9 @@ defmodule UniversalProxyWeb.AudioLive do
   attr(:more_open?, :boolean, default: false)
   attr(:armed, :any, default: nil)
   attr(:action_error, :string, default: nil)
+  attr(:ha_pairing?, :boolean, default: false)
 
-  # Single input row/card. Read-only: no volume, mute, or enable control —
+  # Single input row/card. No volume, mute, or enable control —
   # unlike an output, a present capture card always gets a source (see
   # `Audio.Input.Server`'s moduledoc). The only interactive-looking content
   # is the PIN block, and even that isn't a form: the device DISPLAYS the
@@ -884,6 +888,29 @@ defmodule UniversalProxyWeb.AudioLive do
           </span>
           <div class="text-xs font-semibold">
             Pairing allowed — waiting for Music Assistant…
+          </div>
+        </div>
+      </div>
+
+      <%!-- Home Assistant pairing: at most one output or input at a time --%>
+      <div class="flex items-center gap-3 pt-3 pr-5 pb-3 pl-[22px] border-t border-border-2 bg-sunken">
+        <.toggle
+          checked={@ha_pairing?}
+          phx-click="toggle_ha_pairing"
+          phx-value-id={@id}
+          phx-value-kind="input"
+          id={"ha-pairing-input-#{@id}"}
+          aria-label="Let Home Assistant pair this input with Music Assistant"
+        />
+        <div class="min-w-0">
+          <div class="text-sm text-fg-2">Pair through Home Assistant</div>
+          <div
+            :if={@ha_pairing?}
+            id={"ha-pairing-input-hint-#{@id}"}
+            class="text-[11px] text-fg-4"
+          >
+            Home Assistant hands this input's pairing token to Music Assistant
+            (encrypted API connections only). One output or input at a time.
           </div>
         </div>
       </div>
@@ -1314,12 +1341,13 @@ defmodule UniversalProxyWeb.AudioLive do
         </form>
       </div>
 
-      <%!-- Home Assistant pairing: at most one output at a time --%>
+      <%!-- Home Assistant pairing: at most one output or input at a time --%>
       <div class="flex items-center gap-3 pt-3 pr-5 pb-3 pl-[22px] border-t border-border-2 bg-sunken">
         <.toggle
           checked={@ha_pairing?}
           phx-click="toggle_ha_pairing"
           phx-value-id={@id}
+          phx-value-kind="output"
           id={"ha-pairing-#{@id}"}
           aria-label="Let Home Assistant pair this output with Music Assistant"
         />
@@ -1327,7 +1355,7 @@ defmodule UniversalProxyWeb.AudioLive do
           <div class="text-sm text-fg-2">Pair through Home Assistant</div>
           <div :if={@ha_pairing?} id={"ha-pairing-hint-#{@id}"} class="text-[11px] text-fg-4">
             Home Assistant hands this output's pairing token to Music Assistant
-            (encrypted API connections only). One output at a time.
+            (encrypted API connections only). One output or input at a time.
           </div>
         </div>
       </div>
@@ -1413,6 +1441,41 @@ defmodule UniversalProxyWeb.AudioLive do
       >
         {@output.last_error}
       </div>
+    </.card>
+    """
+  end
+
+  attr(:selection, :map, default: nil)
+
+  # The output or input selected for Home Assistant pairing while it isn't
+  # present. HA keeps seeing its cached client id meanwhile, and a card in a
+  # new USB port is a new client, so the selection is shown to be cleared.
+  defp ha_pairing_stale(assigns) do
+    ~H"""
+    <.card
+      :if={@selection}
+      id={"ha-pairing-stale-#{@selection.kind}"}
+      padding={:none}
+      class="mb-4 flex items-center gap-3 pt-3 pr-5 pb-3 pl-[22px]"
+    >
+      <div class="flex-1 min-w-0">
+        <div class="text-sm text-fg-2">
+          Pair through Home Assistant: {ha_pairing_label(@selection)} isn't connected
+        </div>
+        <div class="text-[11px] text-fg-4">
+          Home Assistant keeps this {@selection.kind} selected and can pair it once it is
+          plugged back in. Plugged into a different USB port it shows up as a new {@selection.kind}:
+          turn Pair through Home Assistant on there, or clear this selection.
+        </div>
+      </div>
+      <button
+        type="button"
+        phx-click="clear_ha_pairing"
+        id={"ha-pairing-clear-#{@selection.kind}"}
+        class="text-accent text-[11px] cursor-pointer bg-transparent border-none p-0"
+      >
+        Clear
+      </button>
     </.card>
     """
   end
@@ -2002,8 +2065,39 @@ defmodule UniversalProxyWeb.AudioLive do
 
   defp encode_key(key), do: OpaqueKey.encode(key)
 
-  defp encode_selection(nil), do: nil
-  defp encode_selection(key), do: encode_key(key)
+  defp encode_selection(%{kind: kind, key: {_, _, _} = key} = target)
+       when kind in [:output, :input],
+       do: %{kind: kind, key: key, id: encode_key(key), name: Map.get(target, :name)}
+
+  defp encode_selection(_none), do: nil
+
+  defp ha_selected?(%{kind: kind, id: id}, kind, id), do: true
+  defp ha_selected?(_selection, _kind, _id), do: false
+
+  defp stale_ha_pairing(%{kind: kind, id: id} = selection, kind, cards),
+    do: if(Map.has_key?(cards, id), do: nil, else: selection)
+
+  defp stale_ha_pairing(_selection, _kind, _cards), do: nil
+
+  defp ha_pairing_label(%{name: name}) when is_binary(name) and name != "", do: name
+  defp ha_pairing_label(%{key: {slot_sub, _vid, _pid}}), do: slot_sub
+
+  defp ha_pairing_kind(%{"kind" => "input"}), do: {:ok, :input}
+  defp ha_pairing_kind(%{"kind" => "output"}), do: {:ok, :output}
+  defp ha_pairing_kind(_params), do: :error
+
+  defp cards_of(socket, :output), do: socket.assigns.outputs
+  defp cards_of(socket, :input), do: socket.assigns.inputs
+
+  defp ha_pairing_result(socket, _key, :ok), do: {:noreply, socket}
+
+  defp ha_pairing_result(socket, key, {:error, reason}) do
+    Logger.warning(
+      "Audio Home Assistant pairing change failed for #{inspect(key)}: #{inspect(reason)}"
+    )
+
+    {:noreply, put_flash(socket, :error, "Home Assistant pairing change failed")}
+  end
 
   # Strip control chars + trim + cap length. Used both in the modal's
   # live char counter and in the final commit path. Returns the raw

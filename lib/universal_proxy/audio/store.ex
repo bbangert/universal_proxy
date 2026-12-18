@@ -134,17 +134,26 @@ defmodule UniversalProxy.Audio.Store do
   end
 
   @typedoc """
-  The output reported to Home Assistant for Sendspin auto-pairing (see
-  `UniversalProxy.Audio.HomeAssistantPairing`): its key and the last
-  Sendspin `client_id` seen for it (`nil` until its player has listened).
+  The Sendspin client reported to Home Assistant for auto-pairing (see
+  `UniversalProxy.Audio.HomeAssistantPairing`): an audio output's player or
+  an audio input's source (`kind`; an output and an input of one device
+  share a key), its key, the last Sendspin `client_id` seen for it (`nil`
+  until known) and its name when last seen (`nil` until then), shown while
+  it is away.
   """
-  @type home_assistant_pairing :: %{key: output_key(), client_id: String.t() | nil}
+  @type home_assistant_pairing :: %{
+          kind: :output | :input,
+          key: output_key(),
+          client_id: String.t() | nil,
+          name: String.t() | nil
+        }
 
   @doc """
   The persisted Home Assistant pairing selection: `{:ok, nil}` when none is
   set (a malformed row is logged and reads as none), `{:error, reason}` when
   DETS can't be read. Kept in the same table as the output rows, under a
-  non-tuple key that `get_all/1` skips.
+  non-tuple key that `get_all/1` skips. A row written before inputs could be
+  selected (no `kind`, no `name`) reads as an output selection.
   """
   @spec get_home_assistant_pairing(GenServer.server()) ::
           {:ok, home_assistant_pairing() | nil} | {:error, term()}
@@ -163,9 +172,11 @@ defmodule UniversalProxy.Audio.Store do
   def put_home_assistant_pairing(server, nil),
     do: GenServer.call(server, {:put_home_assistant_pairing, nil})
 
-  def put_home_assistant_pairing(server, %{key: {slot_sub, _, _}, client_id: id} = selection)
-      when is_binary(slot_sub) and (is_binary(id) or is_nil(id)) do
-    GenServer.call(server, {:put_home_assistant_pairing, Map.take(selection, [:key, :client_id])})
+  def put_home_assistant_pairing(server, selection) when is_map(selection) do
+    case normalize_home_assistant_pairing(selection) do
+      {:ok, selection} -> GenServer.call(server, {:put_home_assistant_pairing, selection})
+      :error -> raise ArgumentError, "malformed Home Assistant pairing selection"
+    end
   end
 
   # -- Server Callbacks --
@@ -239,10 +250,6 @@ defmodule UniversalProxy.Audio.Store do
   def handle_call(:get_home_assistant_pairing, _from, state) do
     result =
       case :dets.lookup(state.table, @home_assistant_pairing) do
-        [{_, %{key: {slot_sub, _, _}, client_id: id} = selection}]
-        when is_binary(slot_sub) and (is_binary(id) or is_nil(id)) ->
-          {:ok, selection}
-
         [] ->
           {:ok, nil}
 
@@ -250,9 +257,15 @@ defmodule UniversalProxy.Audio.Store do
           Logger.error("Audio store Home Assistant pairing read failed: #{inspect(reason)}")
           {:error, reason}
 
-        [_malformed] ->
-          Logger.warning("Audio store: ignoring a malformed Home Assistant pairing row")
-          {:ok, nil}
+        [{_, row}] ->
+          case normalize_home_assistant_pairing(row) do
+            {:ok, selection} ->
+              {:ok, selection}
+
+            :error ->
+              Logger.warning("Audio store: ignoring a malformed Home Assistant pairing row")
+              {:ok, nil}
+          end
       end
 
     {:reply, result, state}
@@ -400,6 +413,19 @@ defmodule UniversalProxy.Audio.Store do
   defp generate_client_id do
     :crypto.strong_rand_bytes(16) |> Base.encode16(case: :lower)
   end
+
+  # A row without `kind` was written when only outputs could be selected.
+  defp normalize_home_assistant_pairing(%{key: {slot_sub, _, _} = key, client_id: id} = row)
+       when is_binary(slot_sub) and (is_binary(id) or is_nil(id)) do
+    kind = Map.get(row, :kind, :output)
+    name = Map.get(row, :name)
+
+    if kind in [:output, :input] and (is_binary(name) or is_nil(name)),
+      do: {:ok, %{kind: kind, key: key, client_id: id, name: name}},
+      else: :error
+  end
+
+  defp normalize_home_assistant_pairing(_row), do: :error
 
   defp dets_path do
     if File.dir?("/data") do
