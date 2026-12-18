@@ -136,7 +136,8 @@ defmodule UniversalProxy.Audio.Input.Source do
   `server/activate` activities (MA declares it around each stream); an
   activation that drops `playback` or the role ends the stream. A `start` we
   cannot serve — capture missing or failing, or `pcm` not among
-  `server/hello`'s `source@v1_support` codecs — is declined with a
+  `server/hello`'s `source@v1_support` codecs (a hello without that object
+  offers none: the server does not support the role) — is declined with a
   `client-stream/end` that opens no stream. While the role is inactive its
   `server/command` object is ignored unvalidated.
 
@@ -414,7 +415,8 @@ defmodule UniversalProxy.Audio.Input.Source do
     # `record_id` is the `psk_id` of the pairing record (or pairing PSK) keying
     # the session, `nil` under the Sentinel; `activities` are the latest
     # `server/activate`'s; `source_codecs` is `server/hello`'s
-    # `source@v1_support.supported_codecs` (`nil` when it sent none).
+    # `source@v1_support.supported_codecs` (`nil` when it sent no such
+    # object, i.e. the server does not support the role).
     conn: @conn_defaults,
     # The operator's open "allow pairing" consent window, `nil` when closed:
     # its timer and the code rounds emitted under it (`pairing.md` "Rounds" —
@@ -803,6 +805,18 @@ defmodule UniversalProxy.Audio.Input.Source do
   # a re-handshake are dropped: the server MUST NOT receive chunks outside an
   # open stream, and nothing but the handshake may go out while re-keying.
   def handle_info({:capture_frame, _ts_us, _frame}, state), do: {:noreply, state}
+
+  # `{:capture_exit, _}` carries no pid, but a capture sends it before its own
+  # `{:EXIT, _}`, so with no current capture it can only come from one we
+  # already asked to stop — whose exit is no news and must not cancel a start
+  # deferred behind it.
+  def handle_info({:capture_exit, status}, %{capture: nil} = state) do
+    Logger.debug(
+      "Audio.Input.Source #{inspect(state.key)} stopping capture exited with status #{status}"
+    )
+
+    {:noreply, state}
+  end
 
   def handle_info({:capture_exit, status}, state) do
     Logger.warning(
@@ -2294,7 +2308,10 @@ defmodule UniversalProxy.Audio.Input.Source do
       state.fsm == :degraded ->
         decline_start(state, :capture_unavailable)
 
-      not codec_offered?(state) ->
+      state.conn.source_codecs == nil ->
+        decline_start(state, :source_role_not_supported)
+
+      @codec not in state.conn.source_codecs ->
         decline_start(state, {:codec_not_offered, @codec, state.conn.source_codecs})
 
       true ->
@@ -2370,11 +2387,6 @@ defmodule UniversalProxy.Audio.Input.Source do
       {:error, reason} -> {:error, reason, state}
     end
   end
-
-  # A `server/hello` without `source@v1_support` lists no codecs; the spec
-  # makes `flac` and `pcm` mandatory for every server, so assume those.
-  defp codec_offered?(%{conn: %{source_codecs: nil}}), do: true
-  defp codec_offered?(%{conn: %{source_codecs: codecs}}), do: @codec in codecs
 
   defp open_stream(state) do
     case send_json(state, stream_start_message()) do
