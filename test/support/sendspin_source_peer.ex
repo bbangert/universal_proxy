@@ -24,13 +24,16 @@ defmodule UniversalProxy.SendspinSourcePeer do
 
   ## Pumping
 
-  `client/time` messages arrive continuously once the source is active, and
-  audio frames arrive continuously once it is streaming. Every `await_*`
-  helper therefore *pumps*: it answers `client/time` (counting it in
-  `:time_exchanges`), stashes audio frames in `:audio` and other messages in
-  `:messages`, and returns only when the message it was waiting for arrives.
-  `serve_time!/3` is the exception — it waits for `client/time` itself so a
-  test can drive the filter to convergence deliberately. Because pumping
+  `client/time` messages arrive in bursts once the source is active — each
+  only after the previous one's reply, `burst_size/0` to a burst — and audio
+  frames arrive continuously once it is streaming. Every `await_*` helper
+  therefore *pumps*: it answers `client/time` at once (counting it in
+  `:time_exchanges`), so a burst completes, stashes audio frames in `:audio`
+  and other messages in `:messages`, and returns only when the message it was
+  waiting for arrives. `serve_time!/3` is the exception — it waits for
+  `client/time` itself so a test can drive the filter deliberately — and
+  `await_unanswered_time!/2` withholds a reply (`answer_time!/2` sends it
+  late, `inject_time_reply!/4` with a chosen receive time). Because pumping
   never flags a frame it did not wait for, a test that cares uses
   `barrier!/3` and then `take_stray/1` or `assert_no_stray!/2`.
   """
@@ -43,6 +46,12 @@ defmodule UniversalProxy.SendspinSourcePeer do
   alias UniversalProxy.SendspinPairingServer, as: PairingServer
 
   @default_timeout 5_000
+
+  # `client/time` messages per burst (`Audio.Input.Source`'s `@time_burst_size`).
+  @burst_size 8
+
+  @doc "`client/time` messages per valid burst; each feeds the filter once."
+  def burst_size, do: @burst_size
 
   # One fixed server identity by default, so a test can persist a pairing
   # record bound to it (`default_server_id/0`) before the peer connects.
@@ -549,7 +558,8 @@ defmodule UniversalProxy.SendspinSourcePeer do
   @doc """
   Answer exactly `count` `client/time` messages, stashing anything else.
 
-  Two answered exchanges are all `ClockFilter.converged?/1` needs.
+  `burst_size/0` answered in a row complete one burst, which feeds the filter
+  one measurement.
   """
   def serve_time!(peer, count, timeout \\ @default_timeout) do
     Enum.reduce(1..count, peer, fn _index, peer ->
@@ -671,6 +681,49 @@ defmodule UniversalProxy.SendspinSourcePeer do
       true ->
         pump!(%{peer | messages: [event | peer.messages]}, match_fun, timeout, answer_time?)
     end
+  end
+
+  @doc """
+  Answer a `client/time` payload (e.g. one `await_unanswered_time!/2` withheld)
+  with `server/time` now.
+  """
+  def answer_time!(peer, payload), do: reply_time!(peer, payload)
+
+  @doc """
+  Deliver a `server/time` for `payload` straight into `source`'s mailbox as if
+  its socket process had received it at `:received_us` (the T4
+  `Socket.handle_in/2` stamps), bypassing the websocket. `:server_received`
+  and `:server_transmitted` are the reply's T2/T3.
+
+  Two side effects:
+
+    * it bumps `:time_exchanges`, like an answer sent over the websocket, so
+      that counter means "replies the peer produced", not "replies the source
+      handled";
+    * it encrypts under the peer's Noise session, advancing its send nonce.
+      The source decrypts in arrival order, so a frame still in flight over
+      the websocket when this lands would reach it out of nonce order and
+      fail the connection: call it only when nothing sent over the websocket
+      is still unread by the source (e.g. right after the source sent the
+      `client/time` being answered).
+  """
+  def inject_time_reply!(peer, source, %{"client_transmitted" => transmitted}, opts) do
+    body =
+      Wire.encode_message("server/time", %{
+        "client_transmitted" => transmitted,
+        "server_received" => Keyword.fetch!(opts, :server_received),
+        "server_transmitted" => Keyword.fetch!(opts, :server_transmitted)
+      })
+
+    ciphertext = peer.noise |> Decibel.encrypt(Wire.wrap_json(body)) |> IO.iodata_to_binary()
+    socket = :sys.get_state(source).socket
+
+    send(
+      source,
+      {:sendspin_ws_in, socket, :binary, ciphertext, Keyword.fetch!(opts, :received_us)}
+    )
+
+    %{peer | time_exchanges: peer.time_exchanges + 1}
   end
 
   defp reply_time!(peer, %{"client_transmitted" => transmitted}) do

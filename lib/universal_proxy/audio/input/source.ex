@@ -46,7 +46,7 @@ defmodule UniversalProxy.Audio.Input.Source do
                             re-run the Noise handshake in band
       :syncing              source@v1 active; sends its initial client/state
                             once the (already-running) clock filter has a
-                            measurement
+                            measurement, i.e. after the first valid burst
       :ready                initial client/state sent (available); not
                             streaming
       :streaming            capture running, audio frames going out
@@ -242,17 +242,27 @@ defmodule UniversalProxy.Audio.Input.Source do
   @channels 2
   @bit_depth 16
 
-  # aiosendspin's `_compute_time_sync_interval`: burst until synchronised,
-  # then back off on the filter's own error estimate (ground truth §6).
-  @time_burst_ms 200
-  @time_intervals [{1_000, 3_000}, {2_000, 1_000}, {5_000, 500}]
+  # `messaging.md` "Clock synchronization": `client/time` goes out in bursts,
+  # each message only after the reply to the previous one. A burst of
+  # `@time_burst_size` answered messages is valid and feeds the filter its
+  # lowest-`max_error` measurement; a reply that times out ends the burst with
+  # nothing fed. Bursts start at most 10 s apart. Values as sendspin-cpp's
+  # defaults: a burst every 9 s and a 1 s wait per reply (9 s / (8 + 1)), so
+  # even a burst whose every reply takes the full wait ends before the next is
+  # due. After a burst that is not valid the next starts after the retry delay
+  # if that is sooner: one reply wait, doubling per further invalid burst up to
+  # the interval, and back to one wait after a valid burst.
+  @time_burst_size 8
+  @time_burst_ms 9_000
+  @time_reply_timeout_ms 1_000
 
   # Cowboy's websocket idle timeout (fires if we *receive* nothing for this
   # long). Our `client/time` loop runs for the whole life of the connection —
   # from `:awaiting_activate` on, not just while streaming — so the server's
   # `server/time` replies keep inbound traffic flowing and this never trips on a
-  # live-but-idle (e.g. connected-yet-unpaired) session. Its cadence tops out at
-  # 3 s, so an actual timeout here means a peer that has genuinely gone silent.
+  # live-but-idle (e.g. connected-yet-unpaired) session. Bursts start at most
+  # 9 s apart, so an actual timeout here means a peer that has genuinely gone
+  # silent.
   @ws_timeout_ms 60_000
 
   # Cap the accepted inbound websocket frame size. Each inbound binary frame
@@ -376,6 +386,7 @@ defmodule UniversalProxy.Audio.Input.Source do
     :device_info,
     :pair_methods,
     :time_burst_ms,
+    :time_reply_timeout_ms,
     :socket,
     :socket_monitor,
     :client_init,
@@ -389,7 +400,6 @@ defmodule UniversalProxy.Audio.Input.Source do
     :psk_category,
     :capture,
     :stopping_capture,
-    :time_timer,
     :pairing,
     :pairing_timer,
     :pairing_timeout_ms,
@@ -424,7 +434,16 @@ defmodule UniversalProxy.Audio.Input.Source do
     pairing_window: nil,
     reassembler: nil,
     filter: nil,
-    outstanding: [],
+    # Clock sync: `timer` is the next burst's `:time_tick` or the pending
+    # message's reply timeout; `burst` the burst running (`nil` between bursts):
+    # when it started (monotonic ms), how many replies it has had, the
+    # `client_transmitted` of the message awaiting a reply, and its best
+    # `{measurement, max_error, t4}`; `retry_ms` the delay before the next
+    # burst after one that was not valid.
+    time_sync: nil,
+    # When the frame being handled reached the socket process
+    # (`Socket.handle_in/2`), in monotonic µs: the T4 of a `server/time`.
+    received_us: nil,
     start_requested: false,
     pairing_index: 0,
     accepts: [],
@@ -494,8 +513,10 @@ defmodule UniversalProxy.Audio.Input.Source do
       (test seam for `:arecord_path` / `:args` / `:frame_bytes`).
     * `:device_info` — `client/hello.device_info` map; defaults to the same
       product/manufacturer/version/mac `Audio.Player` reports.
-    * `:time_burst_ms` — pre-convergence `client/time` cadence (default
-      #{@time_burst_ms}).
+    * `:time_burst_ms` — milliseconds from the start of one `client/time`
+      burst to the start of the next (default #{@time_burst_ms}).
+    * `:time_reply_timeout_ms` — how long each `client/time` waits for its
+      reply before its burst is dropped (default #{@time_reply_timeout_ms}).
     * `:pairing_timeout_ms` — how long one pairing attempt may take before we
       send `pair/abort` with `attempt_timeout` (default
       `Sendspin.Pairing.attempt_timeout_ms/0`, 120 s).
@@ -544,6 +565,7 @@ defmodule UniversalProxy.Audio.Input.Source do
     Process.flag(:trap_exit, true)
 
     {slot_sub, _vid, _pid} = key = Keyword.fetch!(opts, :key)
+    reply_timeout = Keyword.get(opts, :time_reply_timeout_ms, @time_reply_timeout_ms)
 
     state = %__MODULE__{
       key: key,
@@ -558,6 +580,8 @@ defmodule UniversalProxy.Audio.Input.Source do
       device_info: Keyword.get_lazy(opts, :device_info, &default_device_info/0),
       pair_methods: Keyword.get(opts, :supported_pair_methods, default_pair_methods()),
       time_burst_ms: Keyword.get(opts, :time_burst_ms, @time_burst_ms),
+      time_reply_timeout_ms: reply_timeout,
+      time_sync: new_time_sync(reply_timeout),
       pairing_timeout_ms: Keyword.get(opts, :pairing_timeout_ms, Pairing.attempt_timeout_ms()),
       pairing_window_ms: Keyword.get(opts, :pairing_window_ms, @pairing_window_ms),
       incumbent_probe_ms: Keyword.get(opts, :incumbent_probe_ms, @incumbent_probe_ms),
@@ -660,10 +684,10 @@ defmodule UniversalProxy.Audio.Input.Source do
     end
   end
 
-  def handle_info({:sendspin_ws_in, pid, opcode, data}, %{socket: pid} = state) do
+  def handle_info({:sendspin_ws_in, pid, opcode, data, received_us}, %{socket: pid} = state) do
     # Any inbound frame from the incumbent proves it is alive, so a parked
     # challenger loses the liveness race and is dropped.
-    state = incumbent_alive(state)
+    state = incumbent_alive(%{state | received_us: received_us})
 
     case handle_frame(state, opcode, data) do
       {:ok, state} -> {:noreply, state}
@@ -672,7 +696,8 @@ defmodule UniversalProxy.Audio.Input.Source do
   end
 
   # A frame from a socket we already replaced, parked, or tore down.
-  def handle_info({:sendspin_ws_in, _stale, _opcode, _data}, state), do: {:noreply, state}
+  def handle_info({:sendspin_ws_in, _stale, _opcode, _data, _received_us}, state),
+    do: {:noreply, state}
 
   # The parked challenger died before it could be promoted — just forget it.
   def handle_info({:DOWN, monitor, :process, _pid, _reason}, %{parked_monitor: monitor} = state) do
@@ -765,10 +790,30 @@ defmodule UniversalProxy.Audio.Input.Source do
   # (`pairing == nil` in `:pairing_required`) is unaffected, so a held offer still
   # keeps the connection alive.
   def handle_info(:time_tick, %{pairing: %Pairing{}} = state) do
-    {:noreply, schedule_time_tick(state, time_interval(state))}
+    {:noreply, schedule_time_tick(state, state.time_burst_ms)}
   end
 
-  def handle_info(:time_tick, state), do: {:noreply, send_time_request(state)}
+  def handle_info(:time_tick, state), do: {:noreply, start_time_burst(state)}
+
+  # A reply lost while a pairing exchange is live says nothing about the
+  # server's time replies: no `client/time` may go out until the exchange ends
+  # anyway, so the burst is dropped without counting against the retry delay.
+  def handle_info(
+        {:time_reply_timeout, transmitted},
+        %{pairing: %Pairing{}, time_sync: %{burst: %{pending: transmitted}}} = state
+      ) do
+    {:noreply, state |> drop_time_burst() |> schedule_time_tick(state.time_burst_ms)}
+  end
+
+  def handle_info(
+        {:time_reply_timeout, transmitted},
+        %{time_sync: %{burst: %{pending: transmitted}}} = state
+      ) do
+    {:noreply, abandon_time_burst(state)}
+  end
+
+  # The reply arrived, or its burst already ended, before this fired.
+  def handle_info({:time_reply_timeout, _transmitted}, state), do: {:noreply, state}
 
   def handle_info({:pairing_timeout, gen}, %{pairing_timer_gen: gen, pairing: %Pairing{}} = state)
       when not is_nil(gen) do
@@ -969,7 +1014,7 @@ defmodule UniversalProxy.Audio.Input.Source do
     if pairing_in_progress?(state) do
       state
     else
-      state |> send_time_request() |> arm_liveness_timer()
+      state |> probe_time() |> arm_liveness_timer()
     end
   end
 
@@ -1975,9 +2020,8 @@ defmodule UniversalProxy.Audio.Input.Source do
         # the connection. The loop restarts at the activation that follows.
         state =
           %{
-            cancel_time_timer(discard_pairing(close_pairing_window(state)))
-            | fsm: :awaiting_rehandshake,
-              outstanding: []
+            drop_time_burst(cancel_time_timer(discard_pairing(close_pairing_window(state))))
+            | fsm: :awaiting_rehandshake
           }
 
         notify(state, :paired)
@@ -2147,7 +2191,9 @@ defmodule UniversalProxy.Audio.Input.Source do
   # pairing counter change; connection state — the FSM, an open stream, the
   # clock filter — persists. No hellos are replayed: the server's next message
   # is `server/activate`, and until it arrives we send nothing (`rekeying`), so
-  # the clock-sync loop pauses and capture frames are dropped.
+  # the clock-sync loop pauses and capture frames are dropped. A `client/time`
+  # burst in flight is dropped rather than timed out — the server may discard
+  # an old-key message unanswered — and the activation starts a fresh one.
   #
   # Any pairing attempt or held offer ends (its consent-wait timer must not
   # fire into the re-keyed session). A session that drops below trust `user`
@@ -2155,7 +2201,7 @@ defmodule UniversalProxy.Audio.Input.Source do
   # (`end_stream/1`).
   defp swap_session(state, session, category, record_id) do
     downgrade? = state.trust == :user and trust_level(category) != :user
-    state = state |> cancel_time_timer() |> leave_pairing()
+    state = state |> cancel_time_timer() |> drop_time_burst() |> leave_pairing()
 
     state = %{
       state
@@ -2164,8 +2210,7 @@ defmodule UniversalProxy.Audio.Input.Source do
         psk_category: category,
         trust: trust_level(category),
         pairing_index: 0,
-        conn: %{state.conn | rekeying: true, record_id: record_id},
-        outstanding: []
+        conn: %{state.conn | rekeying: true, record_id: record_id}
     }
 
     if downgrade?, do: end_stream(state), else: state
@@ -2173,14 +2218,39 @@ defmodule UniversalProxy.Audio.Input.Source do
 
   # -- Time sync --
 
+  # `messaging.md` "Clock synchronization": a burst of `@time_burst_size`
+  # `client/time` messages, each sent once the previous one's reply arrived.
+  # The first burst starts at the first activation (`ensure_time_loop/1`).
+  defp new_time_sync(retry_ms), do: %{timer: nil, burst: nil, retry_ms: retry_ms}
+
+  defp start_time_burst(state) do
+    burst = %{started_ms: now_ms(), answered: 0, pending: nil, best: nil}
+    send_time_request(put_in(state.time_sync.burst, burst))
+  end
+
+  defp drop_time_burst(state), do: put_in(state.time_sync.burst, nil)
+
+  # Drop the burst and leave no tick armed: the loop is restarted by the next
+  # activation (`ensure_time_loop/1`, which needs `timer: nil`) or connection.
+  defp stop_time_loop(state), do: state |> cancel_time_timer() |> drop_time_burst()
+
+  # The incumbent-liveness probe needs only an exchange in flight: a burst that
+  # is running already awaits a reply, otherwise the next burst starts early
+  # (the spec bounds only how far apart bursts start).
+  defp probe_time(%__MODULE__{time_sync: %{burst: nil}} = state), do: start_time_burst(state)
+  defp probe_time(state), do: state
+
   # No `client/time` may leave while a pairing exchange is live: MA's strict
-  # `_receive_pairing` aborts on any interleaved non-pairing frame. The
-  # `:time_tick` loop re-arms without sending, so keepalive resumes automatically
-  # once `pairing` clears. The incumbent-liveness probe is separately withheld
-  # while an exchange is active (see `probe_incumbent/1`) — a parked challenger is
-  # instead dropped by the pairing frames the exchange carries inbound — so this
-  # suppression no longer doubles as liveness silencing.
-  defp send_time_request(%__MODULE__{pairing: %Pairing{}} = state), do: state
+  # `_receive_pairing` aborts on any interleaved non-pairing frame. The burst
+  # is dropped and the `:time_tick` loop re-arms without sending, so keepalive
+  # resumes automatically once `pairing` clears. The incumbent-liveness probe is
+  # separately withheld while an exchange is active (see `probe_incumbent/1`) —
+  # a parked challenger is instead dropped by the pairing frames the exchange
+  # carries inbound — so this suppression no longer doubles as liveness
+  # silencing.
+  defp send_time_request(%__MODULE__{pairing: %Pairing{}} = state) do
+    state |> drop_time_burst() |> schedule_time_tick(state.time_burst_ms)
+  end
 
   # Same suppression for the post-pairing in-band re-handshake window: the swap to
   # the new session keys takes effect from the next frame, so a `client/time`
@@ -2188,41 +2258,118 @@ defmodule UniversalProxy.Audio.Input.Source do
   # cancelled the loop) would draw a `server/time` reply the source can no longer
   # decrypt, dropping the connection. `complete_pairing` cancels the timer; this
   # guard closes the queued-tick race the cancel can't.
-  defp send_time_request(%__MODULE__{fsm: :awaiting_rehandshake} = state), do: state
+  defp send_time_request(%__MODULE__{fsm: :awaiting_rehandshake} = state),
+    do: stop_time_loop(state)
 
-  # Nor between a re-handshake's Noise message 1 and the activation after it.
-  defp send_time_request(%__MODULE__{conn: %{rekeying: true}} = state), do: state
+  # Nor between a re-handshake's Noise message 1 and the activation after it,
+  # which starts the next burst.
+  defp send_time_request(%__MODULE__{conn: %{rekeying: true}} = state),
+    do: stop_time_loop(state)
 
-  defp send_time_request(%__MODULE__{noise: nil} = state), do: state
+  defp send_time_request(%__MODULE__{noise: nil} = state), do: stop_time_loop(state)
 
   defp send_time_request(state) do
     transmitted = now_us()
 
     case send_json(state, Wire.encode_client_time(transmitted)) do
       :ok ->
-        state = %{state | outstanding: Enum.take([transmitted | state.outstanding], 8)}
-        schedule_time_tick(state, time_interval(state))
+        state = cancel_time_timer(state)
+
+        timer =
+          Process.send_after(
+            self(),
+            {:time_reply_timeout, transmitted},
+            state.time_reply_timeout_ms
+          )
+
+        time_sync = state.time_sync
+        burst = %{time_sync.burst | pending: transmitted}
+        %{state | time_sync: %{time_sync | burst: burst, timer: timer}}
 
       {:error, reason} ->
         fail(state, reason)
     end
   end
 
-  defp handle_server_time(state, payload) do
-    %{
-      client_transmitted: transmitted,
-      server_received: received,
-      server_transmitted: replied
-    } = payload
+  # Only the reply to the message awaiting one counts. A late reply to a message
+  # whose burst already ended, or one to nothing we sent, is ignored.
+  defp handle_server_time(
+         %__MODULE__{time_sync: %{burst: %{pending: transmitted} = burst}} = state,
+         %{client_transmitted: transmitted} = payload
+       )
+       when is_integer(transmitted) do
+    t4 = state.received_us
 
-    if transmitted in state.outstanding do
-      filter = ClockFilter.update(state.filter, transmitted, received, replied, now_us())
+    {measurement, max_error} =
+      ClockFilter.measure(transmitted, payload.server_received, payload.server_transmitted, t4)
 
-      %{state | filter: filter, outstanding: List.delete(state.outstanding, transmitted)}
-      |> maybe_send_initial_state()
+    burst = %{
+      burst
+      | pending: nil,
+        answered: burst.answered + 1,
+        best: best_sample(burst.best, {measurement, max_error, t4})
+    }
+
+    state = cancel_time_timer(put_in(state.time_sync.burst, burst))
+
+    if burst.answered >= @time_burst_size do
+      state |> complete_time_burst() |> maybe_send_initial_state()
     else
-      {:ok, state}
+      {:ok, send_time_request(state)}
     end
+  end
+
+  defp handle_server_time(state, _payload), do: {:ok, state}
+
+  # The lowest `max_error` above 0 (`ClockFilter` discards the rest anyway).
+  defp best_sample(best, {_measurement, max_error, _t4}) when max_error <= 0, do: best
+
+  defp best_sample({_measurement, best_error, _t4} = best, {_, max_error, _})
+       when best_error <= max_error,
+       do: best
+
+  defp best_sample(_best, sample), do: sample
+
+  # A valid burst: feed its best measurement and schedule the next burst one
+  # interval after this one started.
+  defp complete_time_burst(%__MODULE__{time_sync: %{burst: burst} = time_sync} = state) do
+    filter =
+      case burst.best do
+        {measurement, max_error, t4} ->
+          ClockFilter.update_measurement(state.filter, measurement, max_error, t4)
+
+        nil ->
+          Logger.debug(
+            "Audio.Input.Source #{inspect(state.key)} client/time burst had no sample " <>
+              "with max_error above 0; it fed the clock filter nothing"
+          )
+
+          state.filter
+      end
+
+    time_sync = %{time_sync | burst: nil, retry_ms: state.time_reply_timeout_ms}
+
+    %{state | filter: filter, time_sync: time_sync}
+    |> schedule_next_burst(burst.started_ms, state.time_burst_ms)
+  end
+
+  # A reply timed out: the burst ends there and feeds the filter nothing. The
+  # next one starts after the retry delay if that is sooner than its schedule.
+  defp abandon_time_burst(%__MODULE__{time_sync: %{burst: burst, retry_ms: retry}} = state) do
+    Logger.debug(
+      "Audio.Input.Source #{inspect(state.key)} client/time #{burst.answered + 1}/" <>
+        "#{@time_burst_size} got no reply; burst dropped"
+    )
+
+    time_sync = %{state.time_sync | burst: nil, retry_ms: min(2 * retry, state.time_burst_ms)}
+
+    %{state | time_sync: time_sync}
+    |> schedule_next_burst(burst.started_ms, retry)
+  end
+
+  defp schedule_next_burst(state, started_ms, max_delay) do
+    due_in = started_ms + state.time_burst_ms - now_ms()
+    schedule_time_tick(state, due_in |> max(0) |> min(max_delay))
   end
 
   # `messaging.md` "Clock synchronization": an active source sends its initial
@@ -2240,30 +2387,23 @@ defmodule UniversalProxy.Audio.Input.Source do
 
   defp maybe_send_initial_state(state), do: {:ok, state}
 
-  defp time_interval(state) do
-    if ClockFilter.converged?(state.filter) do
-      error = ClockFilter.error(state.filter)
-
-      Enum.find_value(@time_intervals, state.time_burst_ms, fn {threshold, interval} ->
-        error != :infinity and error < threshold and interval
-      end)
-    else
-      state.time_burst_ms
-    end
-  end
-
   # Start the clock-sync loop if it is not already running.
-  defp ensure_time_loop(%__MODULE__{time_timer: nil} = state), do: schedule_time_tick(state, 0)
+  defp ensure_time_loop(%__MODULE__{time_sync: %{timer: nil}} = state),
+    do: schedule_time_tick(state, 0)
+
   defp ensure_time_loop(state), do: state
 
   defp schedule_time_tick(state, delay) do
     state = cancel_time_timer(state)
-    %{state | time_timer: Process.send_after(self(), :time_tick, delay)}
+    put_in(state.time_sync.timer, Process.send_after(self(), :time_tick, delay))
   end
 
-  defp cancel_time_timer(%__MODULE__{time_timer: nil} = state), do: state
+  # The timer is either the next burst's `:time_tick` or the pending message's
+  # `{:time_reply_timeout, transmitted}`, which carries its message so a stale
+  # one is ignored.
+  defp cancel_time_timer(%__MODULE__{time_sync: %{timer: nil}} = state), do: state
 
-  defp cancel_time_timer(%__MODULE__{time_timer: timer} = state) do
+  defp cancel_time_timer(%__MODULE__{time_sync: %{timer: timer}} = state) do
     _ = Process.cancel_timer(timer)
 
     # A tick that fired before the cancel is already queued; drop it so it
@@ -2274,8 +2414,10 @@ defmodule UniversalProxy.Audio.Input.Source do
       0 -> :ok
     end
 
-    %{state | time_timer: nil}
+    put_in(state.time_sync.timer, nil)
   end
+
+  defp now_ms, do: System.monotonic_time(:millisecond)
 
   defp now_us, do: System.monotonic_time(:microsecond)
 
@@ -2596,7 +2738,8 @@ defmodule UniversalProxy.Audio.Input.Source do
         # A fresh connection means a fresh server clock and a fresh local
         # basis; the filter must not carry an offset across it.
         filter: ClockFilter.reset(state.filter),
-        outstanding: [],
+        time_sync: new_time_sync(state.time_reply_timeout_ms),
+        received_us: nil,
         start_requested: false
     }
   end

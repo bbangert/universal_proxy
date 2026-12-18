@@ -4,23 +4,17 @@ defmodule UniversalProxy.Sendspin.ClockFilter do
   synchronisation with a Sendspin server.
 
   A pure struct + functions; no process. The connection GenServer owns
-  one filter per connection, feeds it every `server/time` reply, and
-  uses `server_time/2` to stamp outgoing audio frames.
+  one filter per connection, feeds it the best measurement of each valid
+  `client/time` burst, and uses `server_time/2` to stamp outgoing audio
+  frames.
 
-  ## Reference implementations
+  ## Reference
 
-  Ported 1:1 from the upstream filter rather than tuned locally:
-
-  * `aiosendspin/client/time_sync.py` (`SendspinTimeFilter`) and
-    `aiosendspin/client/connection.py` (`_handle_server_time`,
-    `is_time_synchronized`) — github.com/Sendspin/aiosendspin @ `main`,
-    read 2026-08-16.
-  * `src/time_filter.{h,cpp}` (`sendspin::SendspinTimeFilter`) —
-    github.com/Sendspin/sendspin-cpp @ tag `v0.7.2`.
-
-  The two agree on state model, noise parameters and conversions;
-  aiosendspin is treated as authoritative where they differ (see
-  "Deviations" below).
+  Implements `messaging.md` "Time filter" of the Sendspin spec
+  (1.0.0-rc2), which defines the algorithm exactly: the measurement
+  derivation, the parameter defaults, the update steps and the
+  conversions. Cross-checked against `src/time_filter.cpp` in
+  sendspin-cpp.
 
   ## Model
 
@@ -29,13 +23,14 @@ defmodule UniversalProxy.Sendspin.ClockFilter do
       server_time(t) = t + offset + drift * (t - last_update)
 
   `drift` is dimensionless (µs of offset per µs of elapsed time).
-  Each `server/time` exchange yields an NTP measurement pair
+  Each `server/time` exchange yields a measurement pair
 
       measurement = ((T2 - T1) + (T3 - T4)) / 2
       max_error   = ((T4 - T1) - (T3 - T2)) / 2
 
   with T1 = client_transmitted, T2 = server_received,
-  T3 = server_transmitted, T4 = client_received.
+  T3 = server_transmitted, T4 = client_received, and `/ 2` integer
+  division truncating toward zero (`measure/4`).
 
   ## Outlier handling
 
@@ -46,9 +41,9 @@ defmodule UniversalProxy.Sendspin.ClockFilter do
   Kalman gain and barely moves the estimate. Once `:min_samples`
   history exists, a residual beyond `:adaptive_cutoff * max_error`
   additionally inflates the covariances by `:forget_factor ** 2` so the
-  filter can re-converge after a genuine server clock step. Out-of-order
-  or duplicate measurements (`time_added` not strictly increasing) are
-  dropped outright.
+  filter can re-converge after a genuine server clock step. A
+  measurement whose `time_added` does not strictly advance, or whose
+  `max_error` is not positive, is discarded.
 
   ## Clock basis
 
@@ -56,20 +51,16 @@ defmodule UniversalProxy.Sendspin.ClockFilter do
   The caller must use ONE basis for both the `client/time` exchange
   (T1/T4) and for frame stamping. The connection GenServer uses
   `System.monotonic_time(:microsecond)` — monotonic, never slewed by
-  NTP, which matches aiosendspin's `CLOCK_MONOTONIC_RAW` clock and is
-  what keeps the drift term meaningful.
+  NTP, which is what keeps the drift term meaningful.
 
-  ## Deviations from aiosendspin
+  ## Deviations from the spec text
 
   * `last_update` starts as `nil` rather than `0`. BEAM monotonic time
-    legitimately starts negative, and the reference's `time_added <= 0`
-    guard would reject every sample on such a clock.
-  * Unbounded initial offset covariance is `nil` rather than `math.inf`
-    (no float infinity on the BEAM); `error/1` returns `:infinity`
-    there instead of raising.
-  * `update/5` folds the connection-level measurement derivation
-    (`_handle_server_time`) into this module; `update_measurement/4` is
-    the reference's raw `update` entry point.
+    legitimately starts negative, and the spec's `time_added <= 0`
+    discard would reject every sample on such a clock. On a positive
+    clock the two are equivalent.
+  * The unbounded initial offset covariance is `nil` rather than
+    infinity (no float infinity on the BEAM).
   """
 
   @type t :: %__MODULE__{
@@ -158,15 +149,41 @@ defmodule UniversalProxy.Sendspin.ClockFilter do
         server_transmitted_us,
         client_received_us
       ) do
+    {measurement, max_error} =
+      measure(
+        client_transmitted_us,
+        server_received_us,
+        server_transmitted_us,
+        client_received_us
+      )
+
+    update_measurement(filter, measurement, max_error, client_received_us)
+  end
+
+  @doc """
+  Derive `{measurement, max_error}` from one exchange's four timestamps
+  (T1..T4, as in `update/5`), with `/ 2` truncating toward zero.
+  """
+  @spec measure(integer(), integer(), integer(), integer()) :: {integer(), integer()}
+  def measure(
+        client_transmitted_us,
+        server_received_us,
+        server_transmitted_us,
+        client_received_us
+      ) do
     measurement =
-      (server_received_us - client_transmitted_us + (server_transmitted_us - client_received_us)) /
+      div(
+        server_received_us - client_transmitted_us + (server_transmitted_us - client_received_us),
         2
+      )
 
     max_error =
-      (client_received_us - client_transmitted_us - (server_transmitted_us - server_received_us)) /
+      div(
+        client_received_us - client_transmitted_us - (server_transmitted_us - server_received_us),
         2
+      )
 
-    update_measurement(filter, round(measurement), round(max_error), client_received_us)
+    {measurement, max_error}
   end
 
   @doc """
@@ -174,13 +191,14 @@ defmodule UniversalProxy.Sendspin.ClockFilter do
 
   `measurement` is the estimated server-minus-local offset in µs,
   `max_error` half the round-trip delay in µs, and `time_added` the
-  local timestamp the measurement belongs to. Measurements whose
-  `time_added` does not strictly advance are ignored.
+  local timestamp the measurement belongs to. A measurement whose
+  `time_added` does not strictly advance, or whose `max_error` is not
+  positive, is discarded.
   """
   @spec update_measurement(t(), integer(), integer(), integer()) :: t()
   def update_measurement(%__MODULE__{} = filter, measurement, max_error, time_added)
       when is_integer(measurement) and is_integer(max_error) and is_integer(time_added) do
-    if stale?(filter, time_added) do
+    if max_error <= 0 or stale?(filter, time_added) do
       filter
     else
       do_update(filter, measurement, max_error, time_added)
@@ -212,26 +230,6 @@ defmodule UniversalProxy.Sendspin.ClockFilter do
   def client_time(%__MODULE__{last_update: last_update} = filter, server_us) do
     drift = effective_drift(filter)
     round((server_us - filter.offset + drift * last_update) / (1.0 + drift))
-  end
-
-  @doc """
-  True once the estimate is usable: at least two measurements folded in
-  and a bounded offset covariance (upstream `is_synchronized`).
-  """
-  @spec converged?(t()) :: boolean()
-  def converged?(%__MODULE__{count: count, offset_covariance: covariance}) do
-    count >= 2 and is_float(covariance)
-  end
-
-  @doc """
-  Standard deviation of the offset estimate in µs, or `:infinity`
-  before the first measurement.
-  """
-  @spec error(t()) :: non_neg_integer() | :infinity
-  def error(%__MODULE__{offset_covariance: nil}), do: :infinity
-
-  def error(%__MODULE__{offset_covariance: covariance}) do
-    round(:math.sqrt(max(covariance, 0.0)))
   end
 
   @doc "Current filtered offset estimate in µs."
@@ -323,10 +321,10 @@ defmodule UniversalProxy.Sendspin.ClockFilter do
     {count, {drift_covariance, offset_drift_covariance, offset_covariance}} =
       forget(filter, residual, max_error, covariances)
 
-    # Denominator floored so a zero-error loopback peer cannot divide by zero.
-    uncertainty = 1.0 / max(offset_covariance + variance, 1.0e-9)
-    offset_gain = offset_covariance * uncertainty
-    drift_gain = offset_drift_covariance * uncertainty
+    # `variance` > 0 (a measurement with `max_error <= 0` never gets here).
+    innovation_variance = offset_covariance + variance
+    offset_gain = offset_covariance / innovation_variance
+    drift_gain = offset_drift_covariance / innovation_variance
 
     drift = filter.drift + drift_gain * residual
     new_drift_covariance = drift_covariance - drift_gain * offset_drift_covariance

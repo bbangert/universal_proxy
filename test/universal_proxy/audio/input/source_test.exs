@@ -22,6 +22,9 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
   # clock filter, never from passing the capture timestamp straight out.
   @clock_offset_us 1_000_000_000
 
+  # A `client/time` reply wait no test run outlasts.
+  @no_reply_timeout 60_000
+
   setup do
     path =
       Path.join(
@@ -84,8 +87,10 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
       |> Keyword.put_new(:store, ctx.store)
       |> Keyword.put_new(:owner, self())
       |> Keyword.put_new(:port, 0)
-      # A 20 ms burst cadence reaches `ClockFilter.converged?/1` (two
-      # measurements) fast enough for a test without changing any behaviour.
+      # Bursts 20 ms apart give the filter its measurements fast enough for a
+      # test without changing any behaviour. A burst takes longer than that, so
+      # unless a test sets its own interval the next one starts as soon as the
+      # last ends.
       |> Keyword.put_new(:time_burst_ms, 20)
 
     pid = start_supervised!({Source, opts})
@@ -117,7 +122,7 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
 
   # Activate and wait for the initial `client/state`, which the source holds
   # until its clock filter has a measurement: `await_client_state!/1` answers
-  # the `client/time` in flight until it lands.
+  # each `client/time` until a full burst has landed.
   defp connect_available!(port, opts) do
     peer = connect_activated!(port, opts)
     {state, peer} = Peer.await_client_state!(peer)
@@ -164,6 +169,39 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
     after
       0 -> :ok
     end
+  end
+
+  defp time_sync(source), do: :sys.get_state(source).time_sync
+
+  # Milliseconds until the source's clock-sync timer fires.
+  defp timer_left(source) do
+    left = Process.read_timer(time_sync(source).timer)
+    assert is_integer(left)
+    left
+  end
+
+  # Deliver the reply timeout for `payload`'s `client_transmitted` now, and
+  # wait until the source has handled it.
+  defp time_out!(source, %{"client_transmitted" => transmitted}) do
+    send(source, {:time_reply_timeout, transmitted})
+    _ = :sys.get_state(source)
+    :ok
+  end
+
+  # A stand-in challenger socket: the source only monitors it and sends it
+  # `{:sendspin_ws_close, reason}`. Returns once the source has handled it.
+  defp open_challenger!(source) do
+    challenger =
+      spawn(fn ->
+        receive do
+          {:sendspin_ws_close, _reason} -> :ok
+        end
+      end)
+
+    on_exit(fn -> Process.exit(challenger, :kill) end)
+    send(source, {:sendspin_ws_open, challenger})
+    _ = :sys.get_state(source)
+    challenger
   end
 
   # An active role's `server/command` object is validated: a malformed one
@@ -385,10 +423,11 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
 
     test "time-syncs while idle-activated and activates already-converged", ctx do
       psk = pair!(ctx)
-      # A slower burst than the default so serve_time!/3 answers each client/time
-      # before the next tick fires: that keeps the exchange count exact for the
-      # "no further exchange after activation" assertion below.
-      {source, port} = start_source!(ctx, time_burst_ms: 200)
+      # No second burst within the test: that keeps the exchange count exact for
+      # the "no further exchange after activation" assertion below.
+      {source, port} =
+        start_source!(ctx, time_burst_ms: 60_000, time_reply_timeout_ms: @no_reply_timeout)
+
       assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
 
       peer = Peer.connect!(port, clock_offset_us: @clock_offset_us, psk: psk)
@@ -399,16 +438,18 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
 
       # No role has activated, yet the source already sends client/time and
       # processes server/time: the periodic exchange keeps MA's connection alive
-      # while it sits unpaired. Three exchanges converge the filter.
+      # while it sits unpaired. One burst gives the filter its measurement.
       assert Source.status(source) == :awaiting_activate
-      peer = Peer.serve_time!(peer, 3)
-      assert peer.time_exchanges >= 3
+      peer = Peer.serve_time!(peer, Peer.burst_size())
+      peer = peer |> Peer.barrier!(source, answer_time: false) |> Peer.assert_no_stray!()
+      assert time_sync(source).burst == nil
+      assert :sys.get_state(source).filter.count == 1
       refute_received {:source_event, @key, :activated}
       refute_received {:source_event, @key, :disconnected}
       assert Source.status(source) == :awaiting_activate
 
       # Activating now reports available with NO further time exchange: the
-      # filter converged during :awaiting_activate and activation does not reset
+      # filter synced during :awaiting_activate and activation does not reset
       # it (before the fix the loop only started here, forcing a re-converge).
       before = peer.time_exchanges
       peer = Peer.activate!(peer)
@@ -418,6 +459,458 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
       assert initial["available"] == true
       assert peer.time_exchanges == before
       assert Source.status(source) == :ready
+    end
+  end
+
+  # `messaging.md` "Clock synchronization" (1.0.0-rc2). Each test sets a reply
+  # wait no run can outlast, so a burst ends early only when the test delivers
+  # its `{:time_reply_timeout, t1}` itself (`time_out!/2`).
+  describe "client/time bursts" do
+    test "each client/time waits for the previous reply", ctx do
+      psk = pair!(ctx)
+
+      {source, port} =
+        start_source!(ctx, time_burst_ms: 60_000, time_reply_timeout_ms: @no_reply_timeout)
+
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+
+      peer = connect_activated!(port, psk: psk)
+      {first, peer} = Peer.await_unanswered_time!(peer)
+
+      # Unanswered, nothing more is sent.
+      peer = peer |> Peer.barrier!(source, answer_time: false) |> Peer.assert_no_stray!()
+
+      peer = Peer.answer_time!(peer, first)
+      {second, _peer} = Peer.await_unanswered_time!(peer)
+      assert second["client_transmitted"] > first["client_transmitted"]
+    end
+
+    test "a full burst feeds the filter once, from its lowest max_error, timed at the socket",
+         ctx do
+      psk = pair!(ctx)
+
+      {source, port} =
+        start_source!(ctx, time_burst_ms: 60_000, time_reply_timeout_ms: @no_reply_timeout)
+
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+      peer = connect_activated!(port, psk: psk)
+
+      # Each reply observes offset `offset` with `max_error` `delay`, via the T4
+      # the test hands in as the socket's receive time. The first two carry
+      # max_error 0 and -2, which never count as best. The fifth has the lowest
+      # max_error; the seventh ties it, and the earlier sample stays best.
+      samples = [
+        {0, 5_000_000},
+        {-2, 6_000_000},
+        {900, 1_000_000},
+        {500, 1_000_000},
+        {40, 777_777},
+        {600, 1_000_000},
+        {40, 888_888},
+        {800, 1_000_000}
+      ]
+
+      {peer, best_t4} =
+        samples
+        |> Enum.with_index(1)
+        |> Enum.reduce({peer, nil}, fn {{delay, offset}, index}, {peer, best_t4} ->
+          {payload, peer} = Peer.await_unanswered_time!(peer)
+          t1 = payload["client_transmitted"]
+          t4 = t1 + 2 * delay
+
+          peer =
+            Peer.inject_time_reply!(peer, source, payload,
+              server_received: t1 + offset + delay,
+              server_transmitted: t1 + offset + delay,
+              received_us: t4
+            )
+
+          # The status call queues behind the injected reply: no client/state
+          # may have left before the burst's last reply.
+          if index < Peer.burst_size(), do: assert(Source.status(source) == :syncing)
+
+          {peer, if(offset == 777_777, do: t4, else: best_t4)}
+        end)
+
+      # The initial client/state follows the burst's last reply, and the burst
+      # ends there: no ninth client/time.
+      {state, peer} = Peer.await_client_state!(peer)
+      assert state["available"] == true
+      _peer = peer |> Peer.barrier!(source, answer_time: false) |> Peer.assert_no_stray!()
+      assert time_sync(source).burst == nil
+
+      filter = :sys.get_state(source).filter
+      assert filter.count == 1
+      assert filter.offset == 777_777.0
+      assert filter.last_update == best_t4
+      assert filter.offset_covariance == 400.0
+    end
+
+    test "a valid burst whose samples all have max_error <= 0 feeds nothing", ctx do
+      psk = pair!(ctx)
+
+      {source, port} =
+        start_source!(ctx, time_burst_ms: 60_000, time_reply_timeout_ms: @no_reply_timeout)
+
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+      peer = connect_activated!(port, psk: psk)
+      Logger.put_module_level(Source, :debug)
+      on_exit(fn -> Logger.delete_module_level(Source) end)
+
+      {peer, log} =
+        with_log([level: :debug], fn ->
+          peer =
+            Enum.reduce([0, -1, -2, 0, -3, 0, -1, 0], peer, fn delay, peer ->
+              {payload, peer} = Peer.await_unanswered_time!(peer)
+              t1 = payload["client_transmitted"]
+
+              Peer.inject_time_reply!(peer, source, payload,
+                server_received: t1 + delay,
+                server_transmitted: t1 + delay,
+                received_us: t1 + 2 * delay
+              )
+            end)
+
+          Peer.barrier!(peer, source, answer_time: false)
+        end)
+
+      assert log =~ "fed the clock filter nothing"
+
+      # The burst was valid (no retry backoff) but the first state stays
+      # withheld, and the next burst waits for the interval.
+      _peer = Peer.assert_no_stray!(peer)
+      assert Source.status(source) == :syncing
+      assert :sys.get_state(source).filter.count == 0
+      sync = time_sync(source)
+      assert sync.burst == nil
+      assert sync.retry_ms == @no_reply_timeout
+      assert timer_left(source) <= 60_000
+    end
+
+    test "seven replies and a timeout feed nothing", ctx do
+      psk = pair!(ctx)
+
+      {source, port} =
+        start_source!(ctx, time_burst_ms: 600_000, time_reply_timeout_ms: @no_reply_timeout)
+
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+      peer = connect_activated!(port, psk: psk)
+
+      peer = Peer.serve_time!(peer, Peer.burst_size() - 1)
+      {last, peer} = Peer.await_unanswered_time!(peer)
+      time_out!(source, last)
+
+      _peer = peer |> Peer.barrier!(source, answer_time: false) |> Peer.assert_no_stray!()
+      assert Source.status(source) == :syncing
+      assert :sys.get_state(source).filter.count == 0
+      assert time_sync(source).burst == nil
+    end
+
+    test "a timed-out reply drops the burst and its late reply is ignored", ctx do
+      psk = pair!(ctx)
+
+      {source, port} =
+        start_source!(ctx, time_burst_ms: 600_000, time_reply_timeout_ms: @no_reply_timeout)
+
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+      peer = connect_activated!(port, psk: psk)
+
+      # The server answers three, then drops the fourth. The burst ends with
+      # nothing sent, and the next one waits for the (doubled) retry delay.
+      peer = Peer.serve_time!(peer, 3)
+      {lost, peer} = Peer.await_unanswered_time!(peer)
+      time_out!(source, lost)
+
+      peer = peer |> Peer.barrier!(source, answer_time: false) |> Peer.assert_no_stray!()
+      sync = time_sync(source)
+      assert sync.burst == nil
+      assert sync.retry_ms == 2 * @no_reply_timeout
+      assert timer_left(source) <= @no_reply_timeout
+      assert :sys.get_state(source).filter.count == 0
+
+      # The lost one's reply turns up late: it feeds nothing and sends nothing.
+      peer = peer |> Peer.answer_time!(lost) |> Peer.barrier!(source, answer_time: false)
+      peer = Peer.assert_no_stray!(peer)
+      assert time_sync(source).burst == nil
+      assert :sys.get_state(source).filter.count == 0
+
+      # Nor does it stand in for the reply the next burst is waiting for.
+      send(source, :time_tick)
+      {first, peer} = Peer.await_unanswered_time!(peer)
+      peer = peer |> Peer.answer_time!(lost) |> Peer.barrier!(source, answer_time: false)
+      peer = Peer.assert_no_stray!(peer)
+      assert %{answered: 0, pending: pending} = time_sync(source).burst
+      assert pending == first["client_transmitted"]
+
+      # The new burst completes, only it feeds the filter, and a valid burst
+      # resets the retry delay.
+      peer = peer |> Peer.answer_time!(first) |> Peer.serve_time!(Peer.burst_size() - 1)
+      {_state, _peer} = Peer.await_client_state!(peer)
+      state = :sys.get_state(source)
+      assert state.filter.count == 1
+      assert state.time_sync.retry_ms == @no_reply_timeout
+    end
+
+    test "a duplicate or unmatched reply neither advances nor stalls the burst", ctx do
+      psk = pair!(ctx)
+
+      {source, port} =
+        start_source!(ctx, time_burst_ms: 600_000, time_reply_timeout_ms: @no_reply_timeout)
+
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+      peer = connect_activated!(port, psk: psk)
+
+      {first, peer} = Peer.await_unanswered_time!(peer)
+      peer = Peer.answer_time!(peer, first)
+      {second, peer} = Peer.await_unanswered_time!(peer)
+
+      # The first one's reply again, then a reply to a message never sent.
+      peer =
+        peer
+        |> Peer.answer_time!(first)
+        |> Peer.answer_time!(%{"client_transmitted" => second["client_transmitted"] - 1})
+        |> Peer.barrier!(source, answer_time: false)
+        |> Peer.assert_no_stray!()
+
+      assert %{answered: 1, pending: pending} = time_sync(source).burst
+      assert pending == second["client_transmitted"]
+
+      # The real reply still moves the burst on.
+      peer = Peer.answer_time!(peer, second)
+      {third, _peer} = Peer.await_unanswered_time!(peer)
+      assert %{answered: 2, pending: pending} = time_sync(source).burst
+      assert pending == third["client_transmitted"]
+    end
+
+    test "the retry delay doubles per invalid burst up to the interval, and resets", ctx do
+      psk = pair!(ctx)
+      interval = 300_000
+      timeout = @no_reply_timeout
+
+      {source, port} =
+        start_source!(ctx, time_burst_ms: interval, time_reply_timeout_ms: timeout)
+
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+      peer = connect_activated!(port, psk: psk)
+
+      # {retry_ms after the abandon, the delay that abandon schedules}. The
+      # delay is the retry before doubling, or the interval's remainder once
+      # that is sooner.
+      steps = [{2 * timeout, timeout}, {4 * timeout, 2 * timeout}, {interval, 4 * timeout}]
+
+      peer =
+        Enum.reduce(steps ++ [{interval, interval}], peer, fn {retry_ms, delay}, peer ->
+          {pending, peer} = Peer.await_unanswered_time!(peer)
+          time_out!(source, pending)
+
+          sync = time_sync(source)
+          assert sync.burst == nil
+          assert sync.retry_ms == retry_ms
+          left = timer_left(source)
+          assert left <= delay
+          assert left > div(delay, 2)
+
+          # Start the next burst now rather than wait the delay out.
+          send(source, :time_tick)
+          peer
+        end)
+
+      {_state, _peer} = Peer.await_client_state!(peer)
+      assert time_sync(source).retry_ms == timeout
+    end
+
+    test "bursts are scheduled from the start of the previous burst", ctx do
+      psk = pair!(ctx)
+
+      {source, port} =
+        start_source!(ctx, time_burst_ms: 60_000, time_reply_timeout_ms: @no_reply_timeout)
+
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+      peer = connect_activated!(port, psk: psk)
+
+      # Make the running burst 30 s old, as if its replies had been slow.
+      {first, peer} = Peer.await_unanswered_time!(peer)
+
+      :sys.replace_state(source, fn state ->
+        update_in(state.time_sync.burst.started_ms, &(&1 - 30_000))
+      end)
+
+      peer = peer |> Peer.answer_time!(first) |> Peer.serve_time!(Peer.burst_size() - 1)
+      {_state, _peer} = Peer.await_client_state!(peer)
+
+      # Measured from the burst's end the next one would be ~60 s away.
+      assert timer_left(source) <= 30_000
+    end
+
+    test "a re-handshake drops the burst in flight without counting a timeout", ctx do
+      psk = pair!(ctx)
+
+      {source, port} =
+        start_source!(ctx, time_burst_ms: 600_000, time_reply_timeout_ms: @no_reply_timeout)
+
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+      peer = connect_activated!(port, psk: psk)
+
+      peer = Peer.serve_time!(peer, 3)
+      {in_flight, peer} = Peer.await_unanswered_time!(peer)
+
+      # Nothing but Noise message 2 until the activation (`rehandshake!` is
+      # strict). The burst and its timer are gone, the old message's timeout
+      # counts nothing, and a stray tick sends nothing.
+      peer = Peer.rehandshake!(peer, psk)
+      assert %{burst: nil, timer: nil} = time_sync(source)
+      time_out!(source, in_flight)
+      send(source, :time_tick)
+      peer = peer |> Peer.barrier!(source, answer_time: false) |> Peer.assert_no_stray!()
+      assert time_sync(source) == %{burst: nil, timer: nil, retry_ms: @no_reply_timeout}
+
+      # The activation starts a fresh burst at once; the old message's reply,
+      # arriving now, is ignored.
+      peer = Peer.activate!(peer)
+      {first, peer} = Peer.await_unanswered_time!(peer)
+      assert first["client_transmitted"] > in_flight["client_transmitted"]
+
+      peer = peer |> Peer.answer_time!(in_flight) |> Peer.barrier!(source, answer_time: false)
+      peer = Peer.assert_no_stray!(peer)
+
+      peer = peer |> Peer.answer_time!(first) |> Peer.serve_time!(Peer.burst_size() - 1)
+      {state, _peer} = Peer.await_client_state!(peer)
+      assert state["available"] == true
+      assert :sys.get_state(source).filter.count == 1
+    end
+
+    test "a disconnect clears the burst; a reconnect starts afresh", ctx do
+      psk = pair!(ctx)
+
+      {source, port} =
+        start_source!(ctx, time_burst_ms: 600_000, time_reply_timeout_ms: @no_reply_timeout)
+
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+      peer = connect_activated!(port, psk: psk)
+
+      # One invalid burst (retry doubled), then a second burst in flight.
+      {lost, peer} = Peer.await_unanswered_time!(peer)
+      time_out!(source, lost)
+      send(source, :time_tick)
+      {_in_flight, peer} = Peer.await_unanswered_time!(peer)
+      old_socket = :sys.get_state(source).socket
+
+      :ok = Peer.close!(peer)
+      assert_receive {:source_event, @key, :disconnected}, 2_000
+
+      state = :sys.get_state(source)
+      assert state.time_sync == %{timer: nil, burst: nil, retry_ms: @no_reply_timeout}
+      assert state.received_us == nil
+      assert state.filter.count == 0
+
+      peer = connect_activated!(port, psk: psk)
+      {first, peer} = Peer.await_unanswered_time!(peer)
+
+      # A frame from the old socket is ignored, whatever it carries.
+      send(source, {:sendspin_ws_in, old_socket, :binary, "stale", 0})
+      assert Source.status(source) == :syncing
+      assert %{answered: 0, pending: pending} = time_sync(source).burst
+      assert pending == first["client_transmitted"]
+
+      peer = peer |> Peer.answer_time!(first) |> Peer.serve_time!(Peer.burst_size() - 1)
+      {state, _peer} = Peer.await_client_state!(peer)
+      assert state["available"] == true
+    end
+
+    test "a liveness probe during a burst sends nothing more", ctx do
+      psk = pair!(ctx)
+
+      {source, port} =
+        start_source!(ctx,
+          time_burst_ms: 600_000,
+          time_reply_timeout_ms: @no_reply_timeout,
+          incumbent_probe_ms: @no_reply_timeout
+        )
+
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+      peer = connect_activated!(port, psk: psk)
+      {first, peer} = Peer.await_unanswered_time!(peer)
+
+      # The pending client/time already is the probe.
+      challenger = open_challenger!(source)
+      state = :sys.get_state(source)
+      assert state.parked_socket == challenger
+      assert state.liveness_timer != nil
+      assert state.time_sync.burst.pending == first["client_transmitted"]
+      peer = peer |> Peer.barrier!(source, answer_time: false) |> Peer.assert_no_stray!()
+
+      # Its reply proves the incumbent alive: the challenger is dropped and the
+      # burst carries on.
+      ref = Process.monitor(challenger)
+      peer = Peer.answer_time!(peer, first)
+      {_second, _peer} = Peer.await_unanswered_time!(peer)
+      assert_receive {:DOWN, ^ref, :process, ^challenger, _reason}, 2_000
+      assert :sys.get_state(source).parked_socket == nil
+      assert time_sync(source).burst.answered == 1
+    end
+
+    test "a liveness probe between bursts starts the next burst early", ctx do
+      psk = pair!(ctx)
+
+      {source, port} =
+        start_source!(ctx,
+          time_burst_ms: 600_000,
+          time_reply_timeout_ms: @no_reply_timeout,
+          incumbent_probe_ms: @no_reply_timeout
+        )
+
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+      peer = connect_available!(port, psk: psk)
+      peer = peer |> Peer.barrier!(source, answer_time: false) |> Peer.assert_no_stray!()
+      assert time_sync(source).burst == nil
+
+      _challenger = open_challenger!(source)
+      {probe, peer} = Peer.await_unanswered_time!(peer)
+      assert %{answered: 0, pending: pending, started_ms: started_ms} = time_sync(source).burst
+      assert pending == probe["client_transmitted"]
+      assert is_integer(started_ms)
+
+      # The early burst runs to completion and leaves one tick, one interval
+      # after its own start, with no retry backoff.
+      peer = peer |> Peer.answer_time!(probe) |> Peer.serve_time!(Peer.burst_size() - 1)
+      _peer = peer |> Peer.barrier!(source, answer_time: false) |> Peer.assert_no_stray!()
+      sync = time_sync(source)
+      assert sync.burst == nil
+      assert sync.retry_ms == @no_reply_timeout
+      assert timer_left(source) <= 600_000
+      assert :sys.get_state(source).filter.count == 2
+    end
+
+    test "a malformed server/time closes the connection", ctx do
+      psk = pair!(ctx)
+
+      {source, port} =
+        start_source!(ctx, time_burst_ms: 600_000, time_reply_timeout_ms: @no_reply_timeout)
+
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+      peer = connect_activated!(port, psk: psk)
+      {pending, peer} = Peer.await_unanswered_time!(peer)
+
+      peer =
+        Peer.send_message!(peer, "server/time", %{
+          "client_transmitted" => pending["client_transmitted"]
+        })
+
+      assert_receive {:source_event, @key, {:error, {:missing_field, "server_received"}}}, 2_000
+      assert_receive {:source_event, @key, :disconnected}, 2_000
+      assert Peer.closed?(peer, 2_000)
+      assert Source.status(source) == :listening
+    end
+
+    test "the socket stamps the receive time before handing the frame on" do
+      before = System.monotonic_time(:microsecond)
+      state = %{source: self(), monitor: nil}
+      assert {:ok, ^state} = Source.Socket.handle_in({"frame", opcode: :binary}, state)
+      after_us = System.monotonic_time(:microsecond)
+
+      assert_received {:sendspin_ws_in, socket, :binary, "frame", received_us}
+      assert socket == self()
+      assert received_us >= before and received_us <= after_us
     end
   end
 
@@ -609,16 +1102,21 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
          ctx do
       arecord = write_fake_arecord!()
       psk = pair!(ctx)
-      {source, port} = start_source!(ctx, capture_opts: [arecord_path: arecord])
+
+      {source, port} =
+        start_source!(ctx,
+          capture_opts: [arecord_path: arecord],
+          time_reply_timeout_ms: @no_reply_timeout
+        )
+
       assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
 
       peer = connect_activated!(port, psk: psk)
       assert_receive {:source_event, @key, :activated}, 2_000
 
-      # With no server/time answered the filter stays empty: client/time keeps
-      # coming (at the injected 20 ms burst cadence), but no client/state.
-      {_time, peer} = Peer.await_unanswered_time!(peer, 2_000)
-      {_time, peer} = Peer.await_unanswered_time!(peer, 2_000)
+      # With the burst's first client/time unanswered the filter stays empty,
+      # so no client/state.
+      {pending, peer} = Peer.await_unanswered_time!(peer, 2_000)
 
       # A start before the server has our state is a non-conforming server:
       # ignored, visibly, and not remembered.
@@ -628,10 +1126,10 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
         end)
 
       assert log =~ "ignoring start: the initial client/state has not been sent"
-      peer = Peer.assert_no_stray!(peer, ["client/time"])
+      peer = Peer.assert_no_stray!(peer)
       assert Source.status(source) == :syncing
 
-      {state, peer} = Peer.await_client_state!(peer)
+      {state, peer} = peer |> Peer.answer_time!(pending) |> Peer.await_client_state!()
       assert state == %{"available" => true, "source" => %{"signal" => "present"}}
       assert Source.status(source) == :ready
 
