@@ -213,8 +213,8 @@ defmodule UniversalProxy.Audio.Input.Server do
   end
 
   @doc """
-  Close the open "allow pairing" window on the live `Source` for `key`,
-  ending any attempt it admitted (`Source.cancel_pairing/1`). Returns `:ok`
+  Cancel pairing on the live `Source` for `key` (`Source.cancel_pairing/1`):
+  close its open "allow pairing" window and end a code attempt. Returns `:ok`
   whether or not a source is running or a window is open.
   """
   @spec cancel_pairing(GenServer.server(), key()) :: :ok
@@ -905,9 +905,14 @@ defmodule UniversalProxy.Audio.Input.Server do
   end
 
   # The operator cancelled the attempt: the same state as a failed one, but
-  # nothing went wrong, so no error banner.
+  # nothing went wrong, so no error banner, and an earlier one is cleared.
   defp handle_source_event(state, key, {:pairing_failed, :user_cancelled}) do
-    update_input_state(state, key, %{status: :pairing, pin: nil, awaiting_pairing_offer: true})
+    update_input_state(state, key, %{
+      status: :pairing,
+      pin: nil,
+      last_error: nil,
+      awaiting_pairing_offer: true
+    })
   end
 
   # A failed attempt leaves the connection up: MA retries by offering the

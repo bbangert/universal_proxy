@@ -97,8 +97,9 @@ defmodule UniversalProxy.Audio.Input.Source do
       with `client/pair-pending` until the operator opens a new one. On top
       of that, attempts are capped at 3 per connection with a backoff
       between them. The operator can close an open window early
-      (`cancel_pairing/1`); an attempt it admitted, running, queued or held,
-      ends with `pair/abort` `user_cancelled`. A source has no server-driven
+      (`cancel_pairing/1`); a code attempt, running, queued or held, ends
+      with `pair/abort` `user_cancelled` unless it has already sent
+      `client/pair-finalize`. A source has no server-driven
       output, so the spec's out-channel hold has nothing to suspend.
 
   Either method stores a **pairing record** for the server (up to 8 per
@@ -515,7 +516,7 @@ defmodule UniversalProxy.Audio.Input.Source do
     # A monotonic counter stamped into every cross-connection-risky timer
     # message (`:consent_wait_timeout`, `:pairing_timeout`,
     # `:incumbent_liveness_timeout`, `:bring_up_timeout`,
-    # `:pairing_window_timeout`).
+    # `:pairing_window_timeout`, `:open_pairing_attempt`).
     # `Process.cancel_timer/1` cannot retract an already-queued message, so a
     # teardown+reconnect can leave a stale timeout from an old connection in
     # the mailbox; the handlers drop any whose gen no longer matches the armed
@@ -615,13 +616,17 @@ defmodule UniversalProxy.Audio.Input.Source do
   def allow_pairing(server), do: GenServer.cast(server, :allow_pairing)
 
   @doc """
-  Close an open "allow pairing" window early (the operator's cancel gesture,
-  `pairing.md` "Pairing window"). An attempt the window admitted on the live
-  connection — exchanging, queued behind the retry backoff, or held for an
-  exhausted window — ends with `pair/abort` `user_cancelled`, and the server
-  pairing messages still in flight are dropped as after any abort of ours.
-  A no-op when no window is open. A later `allow_pairing/1` opens a fresh
-  window.
+  The operator's cancel gesture (`pairing.md` "Pairing window"): close an open
+  "allow pairing" window early. A dynamic-code attempt on the live connection
+  — exchanging, queued behind the retry backoff, or held for an exhausted
+  window — ends with `pair/abort` `user_cancelled`, and the server pairing
+  messages still in flight are dropped as after any abort of ours. A code
+  attempt still exchanging after its window expired is ended the same way.
+
+  Left to finish: an attempt that has already sent `client/pair-finalize`
+  (the server may have stored the pairing), and a Pairing PSK (token)
+  attempt, which no window gates. A held offer with no window open is left
+  held. A later `allow_pairing/1` opens a fresh window.
   """
   @spec cancel_pairing(GenServer.server()) :: :ok
   def cancel_pairing(server), do: GenServer.cast(server, :cancel_pairing)
@@ -875,7 +880,14 @@ defmodule UniversalProxy.Audio.Input.Source do
     {:noreply, state}
   end
 
-  def handle_info({:open_pairing_attempt, params}, state) do
+  # Only the retry armed now may open: every path that ends an attempt or its
+  # offer (`discard_pairing/1`) clears `pairing_attempt_timer`, so a retry that
+  # fired before it could be cancelled, from a withdrawn offer or an earlier
+  # connection, finds no matching gen and is dropped.
+  def handle_info(
+        {:open_pairing_attempt, gen, params},
+        %{pairing_attempt_timer: {_timer, gen}} = state
+      ) do
     if can_open_pairing?(state, params) do
       case open_pairing_now(%{state | pairing_attempt_timer: nil}, params) do
         {:ok, state} -> {:noreply, state}
@@ -885,6 +897,8 @@ defmodule UniversalProxy.Audio.Input.Source do
       {:noreply, %{state | pairing_attempt_timer: nil}}
     end
   end
+
+  def handle_info({:open_pairing_attempt, _gen, _params}, state), do: {:noreply, state}
 
   # While a pairing attempt is actively exchanging (`pairing != nil`, i.e. from
   # `client/pair-init` until the attempt resolves), MA drives a strict sequential
@@ -2022,8 +2036,9 @@ defmodule UniversalProxy.Audio.Input.Source do
         # Back off before a retry so a wrong-code loop can't be hammered.
         state = put_in(state.conn.pairing_attempts, attempt)
         delay = state.pairing_timing.backoff * (attempt - 1)
-        timer = Process.send_after(self(), {:open_pairing_attempt, params}, delay)
-        {:ok, %{state | pairing_attempt_timer: timer}}
+        {gen, state} = next_timer_gen(state)
+        timer = Process.send_after(self(), {:open_pairing_attempt, gen, params}, delay)
+        {:ok, %{state | pairing_attempt_timer: {timer, gen}}}
 
       true ->
         open_pairing_now(put_in(state.conn.pairing_attempts, attempt), params)
@@ -2097,9 +2112,14 @@ defmodule UniversalProxy.Audio.Input.Source do
     %{state | pairing_window: nil}
   end
 
-  # The operator closed the window (`pairing.md` "Pairing window": a window
-  # closes on "cancellation by an operator gesture on the client"). With no
-  # window open there is nothing to cancel.
+  # The operator's cancel gesture (`pairing.md` "Pairing window": a window
+  # closes on "cancellation by an operator gesture on the client"). It closes
+  # the window and ends the dynamic-code attempt the window admitted. A code
+  # attempt can outlive its window, so with none open the gesture still ends
+  # a running one; a held offer with no window has nothing to cancel.
+  defp cancel_by_operator(%__MODULE__{pairing_window: nil, pairing: %Pairing{}} = state),
+    do: end_attempt_by_operator(state)
+
   defp cancel_by_operator(%__MODULE__{pairing_window: nil} = state), do: state
 
   defp cancel_by_operator(state) do
@@ -2107,22 +2127,50 @@ defmodule UniversalProxy.Audio.Input.Source do
     state |> end_attempt_by_operator() |> close_pairing_window()
   end
 
-  # An attempt exchanging under the window: abort it as any client-ended
-  # attempt is (`pair/abort`, then drop the server's in-flight messages).
-  defp end_attempt_by_operator(%__MODULE__{pairing: %Pairing{}} = state) do
-    case state.pairing |> Pairing.abort(:user_cancelled) |> apply_pairing_step(state) do
-      {:ok, state} -> state
-      {:error, reason, state} -> fail(state, reason)
+  # A dynamic-code attempt exchanging: abort it as any client-ended attempt is
+  # (`pair/abort`, then drop the server's in-flight messages). Once
+  # `client/pair-finalize` is out the server may already have stored the
+  # record, and an abort would leave it paired with us not, so the attempt
+  # runs to its own end, as aiosendspin's client does.
+  defp end_attempt_by_operator(
+         %__MODULE__{pairing: %Pairing{method: :dynamic_pairing_code} = pairing} = state
+       ) do
+    if Pairing.stage(pairing) == :awaiting_pair_finalize do
+      Logger.info(
+        "Audio.Input.Source #{inspect(state.key)} pairing cancel came after " <>
+          "client/pair-finalize; letting the attempt finish"
+      )
+
+      state
+    else
+      case pairing |> Pairing.abort(:user_cancelled) |> apply_pairing_step(state) do
+        {:ok, state} -> state
+        {:error, reason, state} -> fail(state, reason)
+      end
     end
   end
 
-  # An offer this connection is still holding, or whose attempt is queued
+  # A Pairing PSK (token) attempt: the window never gated it, so it finishes.
+  defp end_attempt_by_operator(%__MODULE__{pairing: %Pairing{}} = state), do: state
+
+  # A code offer this connection is still holding, or whose attempt is queued
   # behind the retry backoff: `pair/abort` covers an attempt "started or not"
   # (`pairing.md` `pair/abort`), so end it the same way.
   defp end_attempt_by_operator(
-         %__MODULE__{fsm: :pairing_required, last_pairing_params: %{}, socket: socket} = state
+         %__MODULE__{fsm: :pairing_required, last_pairing_params: %{} = params, socket: socket} =
+           state
        )
        when not is_nil(socket) do
+    if offered_method(state, params) == :dynamic_pairing_code do
+      abort_held_offer(state)
+    else
+      state
+    end
+  end
+
+  defp end_attempt_by_operator(state), do: state
+
+  defp abort_held_offer(state) do
     case send_json(state, Wire.encode_pair_abort(:user_cancelled)) do
       :ok ->
         state
@@ -2134,8 +2182,6 @@ defmodule UniversalProxy.Audio.Input.Source do
         fail(state, reason)
     end
   end
-
-  defp end_attempt_by_operator(state), do: state
 
   defp open_attempt(state, params) do
     opts = [
@@ -2381,7 +2427,7 @@ defmodule UniversalProxy.Audio.Input.Source do
 
   defp cancel_pairing_attempt_timer(%__MODULE__{pairing_attempt_timer: nil} = state), do: state
 
-  defp cancel_pairing_attempt_timer(%__MODULE__{pairing_attempt_timer: timer} = state) do
+  defp cancel_pairing_attempt_timer(%__MODULE__{pairing_attempt_timer: {timer, _gen}} = state) do
     _ = Process.cancel_timer(timer)
     %{state | pairing_attempt_timer: nil}
   end

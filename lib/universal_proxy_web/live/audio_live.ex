@@ -42,10 +42,12 @@ defmodule UniversalProxyWeb.AudioLive do
   Assistant — never the other way around. `:pairing` status therefore renders
   one of: the "Allow pairing" button (offer pending, no window), an active
   "waiting" state (window open), or the PIN (once derived). While the window
-  is open a "Cancel pairing" button closes it (`Audio.Input.cancel_pairing/1`),
-  ending any attempt and clearing the PIN. After a failed attempt the button
-  stays, with a note that Music Assistant has to start pairing again: each of
-  its offers admits one attempt.
+  is open, or a PIN shows, a "Cancel pairing" button closes the window and
+  ends the code attempt, clearing the PIN (`Audio.Input.cancel_pairing/1`);
+  if the input server does not answer, an error flash says so. After a
+  failed attempt the "Allow pairing" button stays, with a note that Music
+  Assistant has to start pairing again: each of its offers admits one
+  attempt.
 
   Each input card's "Pairing" disclosure can reveal its Sendspin pairing
   token, read on demand through `Audio.Input.pairing_token/1` exactly like an
@@ -551,15 +553,16 @@ defmodule UniversalProxyWeb.AudioLive do
     {:noreply, socket}
   end
 
-  # Operator cancel gesture: closes the source's open window and ends any
-  # attempt it admitted. The card updates from the source's events.
+  # Operator cancel gesture: closes the source's open window and ends a code
+  # attempt. The card updates from the source's events; a server too busy to
+  # answer may not have cancelled, so say so rather than look done.
   def handle_event("cancel_pairing", %{"id" => id}, socket) do
-    case decode_key(id) do
-      {:ok, key} -> input_facade().cancel_pairing(key)
-      {:error, _} -> :ok
+    with {:ok, key} <- decode_key(id),
+         {:error, :timeout} <- input_facade().cancel_pairing(key) do
+      {:noreply, put_flash(socket, :error, "Could not cancel pairing. Try again.")}
+    else
+      _ -> {:noreply, socket}
     end
-
-    {:noreply, socket}
   end
 
   @impl true
@@ -915,6 +918,7 @@ defmodule UniversalProxyWeb.AudioLive do
 
         <div
           :if={@input.status == :pairing and @input.pin}
+          id={"input-pin-#{@id}"}
           class="mt-4 px-3.5 py-3 rounded-md bg-accent-soft text-accent"
         >
           <div class="text-xs font-semibold mb-2">Enter this PIN in Music Assistant</div>
@@ -925,6 +929,7 @@ defmodule UniversalProxyWeb.AudioLive do
              window open → show the active waiting state. --%>
         <button
           :if={@input.status == :pairing and is_nil(@input.pin) and not @pairing_window_active?}
+          id={"input-allow-pairing-#{@id}"}
           type="button"
           phx-click="allow_pairing"
           phx-value-id={@id}
@@ -946,6 +951,7 @@ defmodule UniversalProxyWeb.AudioLive do
 
         <div
           :if={@input.status == :pairing and is_nil(@input.pin) and @pairing_window_active?}
+          id={"input-pairing-waiting-#{@id}"}
           class="mt-4 px-3.5 py-3 rounded-md bg-accent-soft text-accent flex items-center gap-2.5"
         >
           <span class="w-3.5 h-3.5 rounded-full border-2 border-accent border-t-transparent bt-spin">
@@ -955,11 +961,12 @@ defmodule UniversalProxyWeb.AudioLive do
           </div>
         </div>
 
-        <%!-- An open window can be closed early: while it waits for Music
-             Assistant, while the PIN shows, and after Music Assistant has left
-             pairing (the window still admits its next offer). --%>
+        <%!-- Pairing can be cancelled while a window is open (waiting for Music
+             Assistant, after it left pairing, or with the PIN showing) and
+             while a PIN shows after the window ran out: an attempt can outlive
+             its window. --%>
         <button
-          :if={@pairing_window_active?}
+          :if={@pairing_window_active? or (@input.status == :pairing and not is_nil(@input.pin))}
           id={"input-cancel-pairing-#{@id}"}
           type="button"
           phx-click="cancel_pairing"
