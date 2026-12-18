@@ -44,12 +44,15 @@ defmodule UniversalProxy.Audio.Input.Source do
                             re-offered
       :awaiting_rehandshake pairing completed; waiting for the server to
                             re-run the Noise handshake in band
-      :syncing              source@v1 active; reports available once the
-                            (already-running) clock filter converges
-      :ready                converged and available; not streaming
+      :syncing              source@v1 active; sends its initial client/state
+                            once the (already-running) clock filter has a
+                            measurement
+      :ready                initial client/state sent (available); not
+                            streaming
       :streaming            capture running, audio frames going out
       :degraded             connected and active, but capture cannot start
-                            (no arecord binary / spawn failure)
+                            (no arecord binary / spawn failure); every start
+                            is declined
 
   Exactly one MA connection at a time. A second inbound connection
   **replaces** the first (see "Protocol decisions" below).
@@ -126,7 +129,25 @@ defmodule UniversalProxy.Audio.Input.Source do
   error). So capture is spawned and `client-stream/start` sent only on that
   command, and `stop` tears both down again with a `client-stream/end`. Both
   directions are idempotent. Every `client/state` an active source sends
-  carries the (full) `source` object.
+  carries the (full) `source` object, and the first one waits for a clock
+  measurement.
+
+  A `start` is acted on only while `playback` is among the connection's
+  `server/activate` activities (MA declares it around each stream); an
+  activation that drops `playback` or the role ends the stream. A `start` we
+  cannot serve — capture missing or failing, or `pcm` not among
+  `server/hello`'s `source@v1_support` codecs (a hello without that object
+  offers none: the server does not support the role) — is declined with a
+  `client-stream/end` that opens no stream. While the role is inactive its
+  `server/command` object is ignored unvalidated.
+
+  The `source` object rides one `client/state` per activation that adds (or
+  re-adds) the role; an activation keeping it — a re-affirm, or the one after
+  a re-handshake — needs none. Between a re-handshake's Noise message 1 and
+  the following `server/activate` a `start` is ignored (the server may not
+  send one, and we could neither open nor decline it), and a start authorized
+  earlier whose capture was still being released is held until that
+  activation.
 
   Audio frames are stamped in the **server's** clock domain:
   `ClockFilter.server_time/2` maps our local capture time forward. Both the
@@ -334,7 +355,9 @@ defmodule UniversalProxy.Audio.Input.Source do
     unpaired_rehandshakes: 0,
     pairing_attempts: 0,
     record_id: nil,
-    stream_end_pending: false
+    stream_end_pending: false,
+    activities: [],
+    source_codecs: nil
   }
 
   @derive {Inspect, except: [:keypair]}
@@ -390,7 +413,10 @@ defmodule UniversalProxy.Audio.Input.Source do
     # `client-stream/end` due at that activation in `stream_end_pending`; the
     # two counters bound unpaired re-handshakes and pairing attempts; and
     # `record_id` is the `psk_id` of the pairing record (or pairing PSK) keying
-    # the session, `nil` under the Sentinel.
+    # the session, `nil` under the Sentinel; `activities` are the latest
+    # `server/activate`'s; `source_codecs` is `server/hello`'s
+    # `source@v1_support.supported_codecs` (`nil` when it sent no such
+    # object, i.e. the server does not support the role).
     conn: @conn_defaults,
     # The operator's open "allow pairing" consent window, `nil` when closed:
     # its timer and the code rounds emitted under it (`pairing.md` "Rounds" —
@@ -779,6 +805,18 @@ defmodule UniversalProxy.Audio.Input.Source do
   # a re-handshake are dropped: the server MUST NOT receive chunks outside an
   # open stream, and nothing but the handshake may go out while re-keying.
   def handle_info({:capture_frame, _ts_us, _frame}, state), do: {:noreply, state}
+
+  # `{:capture_exit, _}` carries no pid, but a capture sends it before its own
+  # `{:EXIT, _}`, so with no current capture it can only come from one we
+  # already asked to stop — whose exit is no news and must not cancel a start
+  # deferred behind it.
+  def handle_info({:capture_exit, status}, %{capture: nil} = state) do
+    Logger.debug(
+      "Audio.Input.Source #{inspect(state.key)} stopping capture exited with status #{status}"
+    )
+
+    {:noreply, state}
+  end
 
   def handle_info({:capture_exit, status}, state) do
     Logger.warning(
@@ -1316,7 +1354,7 @@ defmodule UniversalProxy.Audio.Input.Source do
   # -- Transport-mode dispatch --
 
   defp handle_transport_frame(state, {:json, body}) do
-    case Wire.decode_message(body) do
+    case Wire.decode_message(body, inactive_roles: inactive_roles(state)) do
       {:ok, {tag, payload}} -> handle_message(state, tag, payload)
       {:unknown, type, _payload} -> {:ok, log_unknown(state, type)}
       {:error, reason} -> {:error, reason, state}
@@ -1326,6 +1364,11 @@ defmodule UniversalProxy.Audio.Input.Source do
   # A server never sends the source-audio binary type, and 13-15 are reserved.
   defp handle_transport_frame(state, _frame), do: {:ok, state}
 
+  # Role objects the client must ignore unvalidated (`messaging.md`
+  # `server/activate`): `source` whenever `source@v1` is not active.
+  defp inactive_roles(%__MODULE__{fsm: fsm}) when fsm in @active_states, do: []
+  defp inactive_roles(_state), do: ["source"]
+
   defp log_unknown(state, type) do
     Logger.debug(
       "Audio.Input.Source #{inspect(state.key)} ignoring message type #{truncate_text(type)}"
@@ -1334,10 +1377,15 @@ defmodule UniversalProxy.Audio.Input.Source do
     state
   end
 
-  defp handle_message(%{fsm: :awaiting_server_hello} = state, :server_hello, _payload) do
+  defp handle_message(%{fsm: :awaiting_server_hello} = state, :server_hello, payload) do
+    codecs = get_in(payload, [:source_v1_support, :supported_codecs])
+
     case send_client_hello(state) do
-      :ok -> {:ok, %{state | fsm: :awaiting_activate}}
-      {:error, reason} -> {:error, reason, state}
+      :ok ->
+        {:ok, %{state | fsm: :awaiting_activate, conn: %{state.conn | source_codecs: codecs}}}
+
+      {:error, reason} ->
+        {:error, reason, state}
     end
   end
 
@@ -1358,16 +1406,22 @@ defmodule UniversalProxy.Audio.Input.Source do
         state
       end
 
-    cond do
-      state.fsm in @active_states and state.trust != :user ->
-        handle_activate(deactivate_source(state), payload)
+    result =
+      cond do
+        state.fsm in @active_states and state.trust != :user ->
+          handle_activate(deactivate_source(state), payload)
 
-      state.fsm in @active_states ->
-        reaffirm_activate(state, payload)
+        state.fsm in @active_states ->
+          reaffirm_activate(state, payload)
 
-      true ->
-        handle_activate(state, payload)
-    end
+        true ->
+          handle_activate(state, payload)
+      end
+
+    # A start authorized before Noise message 1 whose capture was still being
+    # released could not open while re-keying; it opens now if this activation
+    # kept it (one dropping `playback` or the role has already cleared it).
+    with {:ok, state} <- result, do: maybe_start_streaming(state)
   end
 
   # A second (third, …) pairing `server/activate` is how the server retries
@@ -1378,9 +1432,10 @@ defmodule UniversalProxy.Audio.Input.Source do
   # The `client/time` clock-sync loop starts at the first activation — the
   # client may send nothing before it (`messaging.md` "Communication") — and
   # runs for the rest of the connection: time sync is connection-level and
-  # role-independent, a `source@v1` must converge before it reports available,
-  # and the `server/time` replies keep a live-but-idle (connected-yet-unpaired)
-  # session from tripping Cowboy's idle timeout.
+  # role-independent, a `source@v1` must have a clock measurement before it
+  # sends its initial `client/state`, and the `server/time` replies keep a
+  # live-but-idle (connected-yet-unpaired) session from tripping Cowboy's idle
+  # timeout.
   defp handle_message(%{fsm: fsm} = state, :server_activate, payload)
        when fsm in [:awaiting_activate, :pairing_required] do
     handle_activate(ensure_time_loop(state), payload)
@@ -1474,6 +1529,7 @@ defmodule UniversalProxy.Audio.Input.Source do
     roles = roles || []
     pairing? = :pairing in activities
     state = if pairing?, do: state, else: leave_pairing(state)
+    state = put_in(state.conn.activities, activities)
 
     cond do
       # Not an allowed activity set for any key we hold: one we don't know, or
@@ -1514,7 +1570,9 @@ defmodule UniversalProxy.Audio.Input.Source do
   #
   #   * `source@v1` still present (or `active_roles` omitted, which keeps the
   #     previous roles) — a benign re-affirmation: don't tear down a healthy
-  #     stream or reset the converged clock filter.
+  #     stream or reset the clock filter. Only the activities change; one
+  #     without `playback` ends any stream (`apply_activities/2`). MA toggles
+  #     `playback` this way around each `start`/`stop`.
   #   * `source@v1` absent — the role was revoked. Stop capture and, if
   #     streaming, send `client-stream/end`; rewind to `:awaiting_activate`
   #     holding the connection, then apply the rest of the activation (which
@@ -1525,25 +1583,28 @@ defmodule UniversalProxy.Audio.Input.Source do
         goodbye(state, :unauthorized)
 
       is_nil(roles) or @source_role in roles ->
-        {:ok, state}
+        {:ok, apply_activities(state, payload.activities)}
 
       true ->
         handle_activate(deactivate_source(state), payload)
     end
   end
 
+  # `roles/source/v1.md`: an activation dropping `playback` clears any pending
+  # start authorization and ends an open input stream with `client-stream/end`.
+  defp apply_activities(state, activities) do
+    state = put_in(state.conn.activities, activities)
+    if :playback in activities, do: state, else: end_stream(state)
+  end
+
   defp activate(state) do
     # The server holds the role until it has the `source` object this
-    # activation requires, and `available` must stay false until the clock
-    # filter converges. The `client/time` loop has been running since the first
-    # activation, so the filter may already be converged: do NOT reset it, drop
-    # in-flight measurements, or re-start the tick loop (that would re-run
-    # convergence from zero). Just move to `:syncing` and re-check availability,
-    # so an already-converged filter reports available promptly.
-    case send_json(state, client_state(false)) do
-      :ok -> maybe_become_available(%{state | fsm: :syncing})
-      {:error, reason} -> {:error, reason, state}
-    end
+    # activation requires, and that initial `client/state` may only go out
+    # once the clock filter has a measurement. The `client/time` loop has been
+    # running since the first activation, so the filter may already have one:
+    # do NOT reset it, drop in-flight measurements, or re-start the tick loop.
+    # Just move to `:syncing` and re-check, so a synced filter reports promptly.
+    maybe_send_initial_state(%{state | fsm: :syncing})
   end
 
   defp unknown_activity?(activities), do: Enum.any?(activities, &match?({:unknown, _}, &1))
@@ -1560,9 +1621,9 @@ defmodule UniversalProxy.Audio.Input.Source do
   # Full state only: every `client/state` an active source sends carries the
   # complete `source` object. `signal` is required and has no "unknown"
   # value; without line sensing (a later change) the input always reports
-  # audio to offer.
-  defp client_state(available),
-    do: Wire.encode_client_state(available, %{signal: :present})
+  # audio to offer. `available: false` means taken over by a non-Sendspin
+  # system, which never happens to a capture card, so it is always `true`.
+  defp client_state, do: Wire.encode_client_state(true, %{signal: :present})
 
   # Say why, then close (`messaging.md` `client/goodbye`).
   defp goodbye(state, reason) do
@@ -2158,16 +2219,18 @@ defmodule UniversalProxy.Audio.Input.Source do
       filter = ClockFilter.update(state.filter, transmitted, received, replied, now_us())
 
       %{state | filter: filter, outstanding: List.delete(state.outstanding, transmitted)}
-      |> maybe_become_available()
+      |> maybe_send_initial_state()
     else
       {:ok, state}
     end
   end
 
-  defp maybe_become_available(%{fsm: :syncing} = state) do
-    if ClockFilter.converged?(state.filter) do
-      case send_json(state, client_state(true)) do
-        :ok -> maybe_start_streaming(%{state | fsm: :ready})
+  # `messaging.md` "Clock synchronization": an active source sends its initial
+  # `client/state` only once the time filter's `count` is at least 1.
+  defp maybe_send_initial_state(%{fsm: :syncing} = state) do
+    if ClockFilter.count(state.filter) >= 1 do
+      case send_json(state, client_state()) do
+        :ok -> {:ok, %{state | fsm: :ready}}
         {:error, reason} -> {:error, reason, state}
       end
     else
@@ -2175,7 +2238,7 @@ defmodule UniversalProxy.Audio.Input.Source do
     end
   end
 
-  defp maybe_become_available(state), do: {:ok, state}
+  defp maybe_send_initial_state(state), do: {:ok, state}
 
   defp time_interval(state) do
     if ClockFilter.converged?(state.filter) do
@@ -2218,12 +2281,59 @@ defmodule UniversalProxy.Audio.Input.Source do
 
   # -- Streaming --
 
+  # `roles/source/v1.md` "Source command semantics". A `start` authorizes at
+  # most one opening: one arriving while a start is pending or the stream is
+  # open has no effect, and one we cannot serve is declined.
   defp handle_source_command(state, %{command: :start}) do
-    maybe_start_streaming(%{state | start_requested: true})
+    cond do
+      # `connection.md` "Re-handshake": after Noise message 1 the server starts
+      # no new application message but `server/activate`, and we may send
+      # nothing but the handshake, so neither open nor decline. The activation
+      # that ends the window replaces the activities; a start still wanted
+      # needs a new command after it.
+      state.conn.rekeying ->
+        ignore_start(state, "a re-handshake is in progress", :warning)
+
+      :playback not in state.conn.activities ->
+        ignore_start(state, "playback is not among the activities", :debug)
+
+      # The server MUST NOT start before it has our initial `client/state`, so
+      # this is a non-conforming server; nothing is remembered for later.
+      state.fsm == :syncing ->
+        ignore_start(state, "the initial client/state has not been sent", :warning)
+
+      state.start_requested ->
+        {:ok, state}
+
+      state.fsm == :degraded ->
+        decline_start(state, :capture_unavailable)
+
+      state.conn.source_codecs == nil ->
+        decline_start(state, :source_role_not_supported)
+
+      @codec not in state.conn.source_codecs ->
+        decline_start(state, {:codec_not_offered, @codec, state.conn.source_codecs})
+
+      true ->
+        maybe_start_streaming(%{state | start_requested: true})
+    end
+  end
+
+  # Our one format (pcm, 48 kHz, 16-bit, stereo) is within the set every
+  # server MUST accept, so the spec's answer — announce a format from that set
+  # on the next start — is what we already do: handle it as a stop, and say so.
+  defp handle_source_command(state, %{command: :stop, unsupported_format: true}) do
+    Logger.warning(
+      "Audio.Input.Source #{inspect(state.key)} server rejected the #{@codec} " <>
+        "#{@sample_rate}/#{@bit_depth}/#{@channels} input format"
+    )
+
+    notify(state, {:error, :unsupported_format})
+    {:ok, end_stream(state)}
   end
 
   defp handle_source_command(state, %{command: :stop}) do
-    {:ok, end_stream(%{state | start_requested: false})}
+    {:ok, end_stream(state)}
   end
 
   defp handle_source_command(state, nil), do: {:ok, state}
@@ -2246,16 +2356,37 @@ defmodule UniversalProxy.Audio.Input.Source do
     {:ok, state}
   end
 
-  # `start` is idempotent and may legitimately arrive before we are available
-  # — remember it and open the stream as soon as the filter converges.
+  # Likewise held while re-keying, when neither `client-stream/start` nor a
+  # decline may go out; the activation ending the window re-runs this.
+  defp maybe_start_streaming(%{conn: %{rekeying: true}} = state), do: {:ok, state}
+
   defp maybe_start_streaming(%{fsm: :ready, start_requested: true} = state) do
     case start_capture(state) do
       {:ok, state} -> open_stream(state)
-      {:degraded, state} -> {:ok, state}
+      {:degraded, state} -> decline_start(state, :capture_unavailable)
     end
   end
 
   defp maybe_start_streaming(state), do: {:ok, state}
+
+  defp ignore_start(state, why, level) do
+    Logger.log(level, "Audio.Input.Source #{inspect(state.key)} ignoring start: #{why}")
+    {:ok, state}
+  end
+
+  # `roles/source/v1.md`: a client declines a pending start by clearing the
+  # authorization and sending `client-stream/end` without opening a stream, so
+  # the server is not left waiting on it.
+  defp decline_start(state, why) do
+    Logger.warning(
+      "Audio.Input.Source #{inspect(state.key)} declining start: #{truncate_reason(why)}"
+    )
+
+    case send_json(state, Wire.encode_client_stream_end()) do
+      :ok -> {:ok, %{state | start_requested: false}}
+      {:error, reason} -> {:error, reason, state}
+    end
+  end
 
   defp open_stream(state) do
     case send_json(state, stream_start_message()) do
@@ -2324,24 +2455,25 @@ defmodule UniversalProxy.Audio.Input.Source do
   # a later `server/activate` re-activates without a reconnect. `end_stream/1`
   # emits `client-stream/end` + `:stopped` only when a stream was actually open.
   # Trust and the Noise session are kept — and so are the `client/time` loop and
-  # the (converged) filter: time sync is connection-level, so it must keep
-  # running here both to hold the connection and to leave the filter ready for a
-  # prompt re-activation (the loop and filter reset only on a re-handshake or
-  # teardown).
+  # the clock filter: time sync is connection-level, so it must keep running
+  # here both to hold the connection and to leave the filter's measurements in
+  # place, so a re-activation sends its `client/state` at once (the filter
+  # resets only at teardown; a re-handshake just pauses the loop).
   defp deactivate_source(state) do
     Logger.info(
       "Audio.Input.Source #{inspect(state.key)} source@v1 role removed mid-session; deactivating"
     )
 
-    %{end_stream(state) | fsm: :awaiting_activate, start_requested: false}
+    %{end_stream(state) | fsm: :awaiting_activate}
   end
 
-  # Closes an open stream if there is one; a no-op otherwise, so both a
-  # redundant `stop` command and a capture crash land here safely.
-  # While re-keying nothing but the handshake may go out, so the
-  # `client-stream/end` is held until the activation that follows.
+  # Clears any pending start authorization and closes an open stream if there
+  # is one; a no-op otherwise, so both a redundant `stop` command and a capture
+  # crash land here safely. After the `client-stream/end` only a new `start`
+  # may reopen the stream. While re-keying nothing but the handshake may go
+  # out, so the `client-stream/end` is held until the activation that follows.
   defp end_stream(%{fsm: :streaming} = state) do
-    state = stop_capture(state)
+    state = stop_capture(%{state | start_requested: false})
 
     state =
       if state.conn.rekeying do
@@ -2355,7 +2487,7 @@ defmodule UniversalProxy.Audio.Input.Source do
     %{state | fsm: :ready}
   end
 
-  defp end_stream(state), do: stop_capture(state)
+  defp end_stream(state), do: stop_capture(%{state | start_requested: false})
 
   defp stop_capture(%__MODULE__{capture: nil} = state), do: state
 

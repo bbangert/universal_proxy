@@ -30,7 +30,9 @@ defmodule UniversalProxy.SendspinSourcePeer do
   `:time_exchanges`), stashes audio frames in `:audio` and other messages in
   `:messages`, and returns only when the message it was waiting for arrives.
   `serve_time!/3` is the exception — it waits for `client/time` itself so a
-  test can drive the filter to convergence deliberately.
+  test can drive the filter to convergence deliberately. Because pumping
+  never flags a frame it did not wait for, a test that cares uses
+  `barrier!/3` and then `take_stray/1` or `assert_no_stray!/2`.
   """
 
   import ExUnit.Assertions
@@ -280,15 +282,29 @@ defmodule UniversalProxy.SendspinSourcePeer do
     send_ws!(peer, {:binary, ciphertext})
   end
 
-  @doc "Send `server/hello`."
-  def hello!(peer, name \\ "Music Assistant") do
-    send_message!(peer, "server/hello", %{"name" => name})
+  @doc """
+  Send `server/hello`. Like aiosendspin 14, it lists the codecs accepted for
+  `source@v1` input (`["flac", "pcm"]` unless `:supported_codecs` says
+  otherwise; `supported_codecs: nil` omits `source@v1_support`).
+  """
+  def hello!(peer, name \\ "Music Assistant", opts \\ []) do
+    support =
+      case Keyword.get(opts, :supported_codecs, ["flac", "pcm"]) do
+        nil -> nil
+        codecs -> %{"supported_codecs" => codecs}
+      end
+
+    send_message!(
+      peer,
+      "server/hello",
+      maybe_put(%{"name" => name}, "source@v1_support", support)
+    )
   end
 
   @doc """
-  Send `server/activate`. `opts[:roles]` defaults to activating `source@v1`;
-  pass `roles: []` plus `activities: ["pairing"]` to exercise the
-  pairing-required path.
+  Send `server/activate`. `opts[:roles]` defaults to activating `source@v1`
+  and `opts[:activities]` to `["playback"]`; pass `roles: []` plus
+  `activities: ["pairing"]` to exercise the pairing-required path.
   """
   def activate!(peer, opts \\ []) do
     payload =
@@ -299,6 +315,15 @@ defmodule UniversalProxy.SendspinSourcePeer do
       |> maybe_put("pairing", Keyword.get(opts, :pairing))
 
     send_message!(peer, "server/activate", payload)
+  end
+
+  @doc """
+  Re-send `server/activate` with only `activities`, keeping the active roles,
+  as aiosendspin 14 does when it declares `playback` before a `start` and
+  drops it after a `stop`.
+  """
+  def set_activities!(peer, activities) do
+    send_message!(peer, "server/activate", %{"activities" => activities})
   end
 
   @doc """
@@ -327,9 +352,12 @@ defmodule UniversalProxy.SendspinSourcePeer do
     end
   end
 
-  @doc "Send `server/command` with a source `start`/`stop`."
-  def command!(peer, command) when command in ["start", "stop"] do
-    send_message!(peer, "server/command", %{"source" => %{"command" => command}})
+  @doc """
+  Send `server/command` with a source `start`/`stop`; `fields` adds to the
+  source object (e.g. `%{"unsupported_format" => true}`).
+  """
+  def command!(peer, command, fields \\ %{}) when command in ["start", "stop"] do
+    send_message!(peer, "server/command", %{"source" => Map.put(fields, "command", command)})
   end
 
   @doc """
@@ -491,24 +519,21 @@ defmodule UniversalProxy.SendspinSourcePeer do
   end
 
   @doc """
-  Pump until a `client/state` whose `available` flag equals `available?`,
-  answering `client/time` (and so advancing the clock filter) along the way.
-
-  Robust to the source having started time-syncing before activation: whether
-  the filter converges before or after the role activates, this keeps answering
-  `client/time` until the desired `client/state` arrives. Returns
+  Pump until the next `client/state`, answering `client/time` along the way,
+  which is what lets the source send it: an active source holds its initial
+  `client/state` until its clock filter has a measurement. Returns
   `{payload, peer}`.
   """
-  def await_client_state!(peer, available?, timeout \\ @default_timeout) do
-    {{:json, "client/state", payload}, peer} =
-      pump!(
-        peer,
-        fn
-          {:json, "client/state", payload} -> Map.get(payload, "available") == available?
-          _event -> false
-        end,
-        timeout
-      )
+  def await_client_state!(peer, timeout \\ @default_timeout),
+    do: await_json!(peer, "client/state", timeout)
+
+  @doc """
+  Wait for one `client/time` and leave it unanswered, stashing anything else
+  in `:messages`, so a test can hold the source's clock filter empty.
+  """
+  def await_unanswered_time!(peer, timeout \\ @default_timeout) do
+    {{:json, "client/time", payload}, peer} =
+      pump!(peer, fn event -> match?({:json, "client/time", _}, event) end, timeout, false)
 
     {payload, peer}
   end
@@ -534,6 +559,66 @@ defmodule UniversalProxy.SendspinSourcePeer do
       reply_time!(peer, payload)
     end)
   end
+
+  @doc """
+  An ordering barrier that changes no Sendspin state: on return the source has
+  handled every frame this peer sent before the call, and everything it sent
+  in response is in `:messages` / `:audio`.
+
+  It rides websocket ping/pong, which Cowboy answers in the socket process
+  without involving the source:
+
+    1. a pong proves the socket process has read every earlier frame, and so
+       has already forwarded it into `source`'s mailbox;
+    2. `Source.status/1` then queues behind those frames, so its reply proves
+       the source has handled them and pushed whatever they caused to the
+       socket process;
+    3. a second pong is written by the socket process only after those
+       pushes, so pumping up to it collects them.
+
+  Each step is causally after the last, and local sends are enqueued at send
+  time, so the ordering holds without any timing window. `client/time` met on
+  the way is answered unless `answer_time: false` (keep the clock filter
+  untouched, e.g. while a source is syncing).
+  """
+  def barrier!(peer, source, opts \\ []) do
+    answer_time? = Keyword.get(opts, :answer_time, true)
+    timeout = Keyword.get(opts, :timeout, @default_timeout)
+
+    peer = ping_pong!(peer, answer_time?, timeout)
+    _fsm = UniversalProxy.Audio.Input.Source.status(source)
+    ping_pong!(peer, answer_time?, timeout)
+  end
+
+  defp ping_pong!(peer, answer_time?, timeout) do
+    token = Integer.to_string(System.unique_integer([:positive]))
+    peer = send_ws!(peer, {:ping, token})
+
+    {{:pong, ^token}, peer} =
+      pump!(peer, &match?({:pong, ^token}, &1), timeout, answer_time?)
+
+    peer
+  end
+
+  @doc """
+  The non-audio frames pumped past so far (oldest first), and the peer with
+  them cleared, so a test can check exactly what one step produced.
+  """
+  def take_stray(peer), do: {Enum.reverse(peer.messages), %{peer | messages: []}}
+
+  @doc """
+  Flunk if any non-audio frame other than one of `allowed` types was pumped
+  past and stashed; returns the peer with `:messages` cleared.
+  """
+  def assert_no_stray!(peer, allowed \\ []) do
+    {stray, peer} = take_stray(peer)
+    unexpected = Enum.reject(stray, &allowed?(&1, allowed))
+    assert unexpected == [], "unexpected frames from the source: #{inspect(unexpected)}"
+    peer
+  end
+
+  defp allowed?({:json, type, _payload}, allowed), do: type in allowed
+  defp allowed?(_frame, _allowed), do: false
 
   @doc "Close the underlying TCP connection without a websocket close frame."
   def close!(peer) do

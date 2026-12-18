@@ -112,7 +112,7 @@ defmodule UniversalProxy.Sendspin.WireTest do
     end
   end
 
-  describe "decode_message/1 dispatch + forward compatibility" do
+  describe "decode_message/2 dispatch + forward compatibility" do
     test "dispatches every known type to a tagged, parsed result" do
       text = Wire.encode_client_time(42)
       assert {:ok, {:client_time, %{client_transmitted: 42}}} = Wire.decode_message(text)
@@ -129,6 +129,21 @@ defmodule UniversalProxy.Sendspin.WireTest do
     test "a malformed known-type payload still surfaces as an error" do
       text = Jason.encode!(%{"type" => "client/time", "payload" => %{}})
       assert {:error, {:missing_field, "client_transmitted"}} = Wire.decode_message(text)
+    end
+
+    test "inactive_roles leaves their server/command objects unvalidated" do
+      bad = Jason.encode!(%{"type" => "server/command", "payload" => %{"source" => "garbage"}})
+
+      assert {:ok, {:server_command, %{source: nil}}} =
+               Wire.decode_message(bad, inactive_roles: ["source"])
+
+      assert {:error, {:invalid_field, "source"}} = Wire.decode_message(bad)
+
+      # An active role's object is still validated and decoded.
+      start = Wire.encode_server_command(%{command: :start})
+
+      assert {:ok, {:server_command, %{source: %{command: :start}}}} =
+               Wire.decode_message(start, inactive_roles: [])
     end
   end
 

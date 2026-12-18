@@ -78,15 +78,17 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
   end
 
   # After the in-band re-handshake the server's next message is server/activate
-  # (no hellos are replayed); activate source@v1 and converge to :ready.
+  # (no hellos are replayed); activate source@v1 and report the initial state.
   defp activate_ready!(peer, source) do
     peer = Peer.activate!(peer)
     assert_receive {:source_event, @key, :activated}, 2_000
-    {initial, peer} = Peer.await_client_state!(peer, false)
-    assert initial == %{"available" => false, "source" => %{"signal" => "present"}}
-    {available, peer} = Peer.await_client_state!(peer, true)
-    assert available["available"] == true
+    {initial, peer} = Peer.await_client_state!(peer)
+    assert initial == %{"available" => true, "source" => %{"signal" => "present"}}
     assert Source.status(source) == :ready
+
+    # Exactly one: the activation adds the role once.
+    {stray, peer} = peer |> Peer.barrier!(source) |> Peer.take_stray()
+    refute Enum.any?(stray, &match?({:json, "client/state", _}, &1))
     peer
   end
 

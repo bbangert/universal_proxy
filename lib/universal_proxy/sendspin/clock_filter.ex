@@ -190,9 +190,10 @@ defmodule UniversalProxy.Sendspin.ClockFilter do
   @doc """
   Map a local timestamp (µs) into the server's clock domain.
 
-  Used to stamp outgoing audio frames. Safe before convergence — it
-  degrades to the identity — but per the source@v1 spec a source must
-  not report `available: true` until `converged?/1`.
+  Used to stamp outgoing audio frames. Safe before any measurement — it
+  degrades to the identity — but an active source must not send its
+  initial `client/state` until `count/1` is at least 1 (`messaging.md`
+  "Clock synchronization").
   """
   @spec server_time(t(), integer()) :: integer()
   def server_time(%__MODULE__{last_update: nil}, local_us), do: local_us
