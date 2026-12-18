@@ -979,7 +979,9 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
       {_hello, peer} = connect_hello!(port, psk: psk)
 
       peer =
-        peer |> Peer.activate!(roles: [], activities: ["playback"]) |> Peer.barrier!(source)
+        peer
+        |> Peer.activate!(roles: [], activities: ["playback"])
+        |> Peer.barrier!(source, answer_time: false)
 
       assert %{trust: :user, conn: %{activated: true, activities: [:playback]}} =
                :sys.get_state(source)

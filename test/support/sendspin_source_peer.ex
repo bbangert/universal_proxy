@@ -750,15 +750,19 @@ defmodule UniversalProxy.SendspinSourcePeer do
   end
 
   defp await_close_loop(peer, deadline, timeout, nil) do
-    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+    remaining = deadline - System.monotonic_time(:millisecond)
 
-    case Mint.WebSocket.recv(peer.conn, 0, remaining) do
-      {:ok, conn, responses} ->
-        peer |> absorb_responses(conn, responses) |> await_close_loop(deadline, timeout, nil)
+    if remaining <= 0 do
+      await_close_loop(peer, deadline, timeout, :timeout)
+    else
+      case Mint.WebSocket.recv(peer.conn, 0, remaining) do
+        {:ok, conn, responses} ->
+          peer |> absorb_responses(conn, responses) |> await_close_loop(deadline, timeout, nil)
 
-      # Responses read before the error are kept: the close may be among them.
-      {:error, conn, error, responses} ->
-        peer |> absorb_responses(conn, responses) |> await_close_loop(deadline, timeout, error)
+        # Responses read before the error are kept: the close may be among them.
+        {:error, conn, error, responses} ->
+          peer |> absorb_responses(conn, responses) |> await_close_loop(deadline, timeout, error)
+      end
     end
   end
 
