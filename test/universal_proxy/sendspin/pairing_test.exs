@@ -371,6 +371,31 @@ defmodule UniversalProxy.Sendspin.PairingTest do
       assert Server.psk(server) == @kat_psk
     end
 
+    # The test server's own check: the source-level tests lean on it to catch a
+    # client that hands back a key the session already uses.
+    test "the test server rejects a long-term PSK equal to the Sentinel or pairing PSK" do
+      pairing_psk = Pairing.generate_psk()
+      opts = client_opts(method: :pairing_psk)
+
+      for reused <- [UniversalProxy.Sendspin.Noise.sentinel_psk(), pairing_psk] do
+        server =
+          Server.start(server_opts(opts) ++ [method: :pairing_psk, pairing_psk: pairing_psk])
+
+        {:ok, server} = Server.handle(server, "client/pair-init", %{"pairing_index" => 1})
+
+        assert {:error, :reused_psk} =
+                 Server.handle(server, "client/pair-finalize", %{"long_term_psk" => b64(reused)})
+      end
+
+      server = Server.start(server_opts(opts) ++ [method: :pairing_psk, pairing_psk: pairing_psk])
+      fresh = Pairing.generate_psk()
+
+      assert {:send, [{"server/pair-finalize", %{}}], server} =
+               Server.handle(server, "client/pair-finalize", %{"long_term_psk" => b64(fresh)})
+
+      assert Server.psk(server) == fresh
+    end
+
     test "a server reply other than server/pair-finalize is a protocol error" do
       {:ok, _msgs, client} = Pairing.start(client_opts(method: :pairing_psk))
 

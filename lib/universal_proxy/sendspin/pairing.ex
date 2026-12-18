@@ -1,7 +1,7 @@
 defmodule UniversalProxy.Sendspin.Pairing do
   @moduledoc """
   Sendspin pairing — the client half (CPace party B / responder), per
-  Sendspin 1.0.0-rc1 `pairing.md`.
+  Sendspin 1.0.0-rc2 `pairing.md`, interoperating with aiosendspin 14.0.0.
 
   Pairing runs *inside* an established Noise session: the server grants the
   `pairing` activity in `server/activate`, we open the attempt, and both
@@ -38,7 +38,10 @@ defmodule UniversalProxy.Sendspin.Pairing do
   another **round** with a `server/pair-init` carrying no nonce: the code is
   unchanged, but each round runs a fresh CPace under its own `sid` (the round
   number is part of it). At `:max_rounds` we abort with
-  `pairing_code_mismatch` instead of retrying.
+  `pairing_code_mismatch` instead of retrying. The spec's round limit counts
+  failed rounds per **pairing window**, which the caller owns: it passes the
+  rounds the window has left as `:max_rounds`. Gating every code attempt on
+  an open window is also the caller's job.
 
   **Static pairing code** (`:static_pairing_code`) is the same exchange
   minus `server/pair-init`, `commit_B`, `wrapped_nonce_B` and retries; the
@@ -92,8 +95,8 @@ defmodule UniversalProxy.Sendspin.Pairing do
   @dynamic_code_digits 6
   @static_code_digits 8
 
-  # `pairing.md` "Rounds": after 20 rounds since the last verified
-  # `server_kc` the client MUST abort rather than retry.
+  # `pairing.md` "Rounds": after 20 failed rounds within a pairing window the
+  # client MUST abort rather than retry.
   @round_limit 20
 
   @attempt_timeout_ms 120_000
@@ -377,7 +380,7 @@ defmodule UniversalProxy.Sendspin.Pairing do
   @spec attempt_timeout_ms() :: pos_integer()
   def attempt_timeout_ms, do: @attempt_timeout_ms
 
-  @doc "The spec's round limit since the last verified `server_kc`."
+  @doc "The spec's round limit: failed code rounds per pairing window."
   @spec round_limit() :: pos_integer()
   def round_limit, do: @round_limit
 

@@ -1404,7 +1404,7 @@ defmodule UniversalProxy.Sendspin.Wire do
   @doc """
   Encode `client/pair-pending`: we are holding the selected attempt back
   (awaiting the operator's local gesture). `message` is an optional short
-  operator-facing sentence (at most 200 characters).
+  operator-facing sentence (at most 200 bytes in UTF-8).
   """
   @spec encode_client_pair_pending(non_neg_integer(), String.t() | nil) :: binary()
   def encode_client_pair_pending(pairing_index, message \\ nil) when is_integer(pairing_index) do

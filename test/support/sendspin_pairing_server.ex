@@ -2,8 +2,8 @@ defmodule UniversalProxy.SendspinPairingServer do
   @moduledoc """
   A scripted Music-Assistant-side pairing peer — CPace party A (initiator).
 
-  Written straight from the Sendspin 1.0.0-rc1 `pairing.md` (and
-  aiosendspin's server side) rather than by mirroring
+  Written straight from the Sendspin 1.0.0-rc2 `pairing.md` (and
+  aiosendspin 14.0.0's server side) rather than by mirroring
   `UniversalProxy.Sendspin.Pairing`, so a round-trip test exercises both
   halves of the exchange. It shares the client's protocol primitives
   (`sid/3`, `derive_pairing_code/3`, `mac_key/2`, …)
@@ -14,6 +14,7 @@ defmodule UniversalProxy.SendspinPairingServer do
   """
 
   alias UniversalProxy.Sendspin.CPace
+  alias UniversalProxy.Sendspin.Noise
   alias UniversalProxy.Sendspin.Pairing
 
   @enforce_keys [:method, :handshake_hash, :pairing_index, :sid, :suite, :nonce_a]
@@ -32,6 +33,7 @@ defmodule UniversalProxy.SendspinPairingServer do
     :isk,
     :mac_key,
     :psk,
+    :pairing_psk,
     round: 1
   ]
 
@@ -42,7 +44,11 @@ defmodule UniversalProxy.SendspinPairingServer do
   `:suite`, `:method` (`:dynamic_pairing_code` by default,
   `:static_pairing_code` or `:pairing_psk`), plus `:nonce_a` and `:pin` (the
   code an operator typed; required up front for `:static_pairing_code`,
-  supplied later via `submit_pin/2` for `:dynamic_pairing_code`).
+  supplied later via `submit_pin/2` for `:dynamic_pairing_code`), and
+  `:pairing_psk` — the pairing PSK keying the session, if it is.
+
+  Like aiosendspin it does not cap rounds: past 20 it would only flag the
+  client as noncompliant, where the spec has the server abort.
   """
   def start(opts) do
     hash = Keyword.fetch!(opts, :handshake_hash)
@@ -55,7 +61,8 @@ defmodule UniversalProxy.SendspinPairingServer do
       sid: Pairing.sid(hash, index, 1),
       suite: Keyword.fetch!(opts, :suite),
       nonce_a: Keyword.get_lazy(opts, :nonce_a, &Pairing.generate_nonce/0),
-      pin: Keyword.get(opts, :pin)
+      pin: Keyword.get(opts, :pin),
+      pairing_psk: Keyword.get(opts, :pairing_psk)
     }
   end
 
@@ -112,7 +119,7 @@ defmodule UniversalProxy.SendspinPairingServer do
   def handle(%__MODULE__{method: :pairing_psk} = server, "client/pair-finalize", payload) do
     refute_key(payload, "wrapped_psk")
     {:ok, psk} = decode(payload["long_term_psk"], 32)
-    {:send, [{"server/pair-finalize", %{}}], %{server | psk: psk}}
+    finalize(server, psk)
   end
 
   def handle(%__MODULE__{} = server, "client/pair-finalize", payload) do
@@ -120,11 +127,18 @@ defmodule UniversalProxy.SendspinPairingServer do
     wrap_key = Pairing.wrap_key(server.sid, server.isk)
 
     case Pairing.unwrap(server.suite, wrap_key, wrapped) do
-      {:ok, psk} ->
-        {:send, [{"server/pair-finalize", %{}}], %{server | psk: psk}}
+      {:ok, psk} -> finalize(server, psk)
+      {:error, reason} -> {:error, reason}
+    end
+  end
 
-      {:error, reason} ->
-        {:error, reason}
+  # `pairing.md` "Protocol errors": a delivered long-term PSK equal to the
+  # Sentinel or to the pairing PSK keying the session persists nothing.
+  defp finalize(server, psk) do
+    if psk in [Noise.sentinel_psk(), server.pairing_psk] do
+      {:error, :reused_psk}
+    else
+      {:send, [{"server/pair-finalize", %{}}], %{server | psk: psk}}
     end
   end
 

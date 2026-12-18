@@ -4,8 +4,11 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
   # growing the atom table per test.
   use ExUnit.Case, async: false
 
+  import ExUnit.CaptureLog
+
   alias UniversalProxy.Audio.Input.Source
   alias UniversalProxy.Audio.Input.Store
+  alias UniversalProxy.Sendspin.Noise
   alias UniversalProxy.Sendspin.Pairing
   alias UniversalProxy.SendspinSourcePeer, as: Peer
 
@@ -43,6 +46,9 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
       |> Keyword.put_new(:owner, self())
       |> Keyword.put_new(:port, 0)
       |> Keyword.put_new(:time_burst_ms, 20)
+      # A later attempt on one connection opens at once instead of after the
+      # production backoff, so no test races that timer; one test sets it back.
+      |> Keyword.put_new(:pairing_backoff_ms, 0)
 
     pid = start_supervised!({Source, opts})
     port = Source.port(pid)
@@ -198,6 +204,7 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
       assert_receive {:source_event, @key, {:pairing_failed, {:peer_abort, :user_cancelled}}},
                      2_000
 
+      assert_receive {:source_event, @key, :pairing_left}, 2_000
       assert Source.status(source) == :awaiting_activate
 
       # A LATER operator "Allow pairing" must NOT drive `client/pair-init` for the
@@ -389,11 +396,12 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
       # a small CI-load window where a stray tick could slip in unnoticed.
       time_exchanges_before = peer.time_exchanges
 
-      # Let several keepalive intervals elapse while the attempt is live. Without
-      # the fix a `client/time` would land between `client/pair-init` and
-      # `client/pair-auth` — the exact interleave that made real MA raise
-      # "malformed message awaiting ClientPairAuthMessage".
-      Process.sleep(60)
+      # Keepalive ticks land while the attempt is live (delivered directly, as
+      # the timer would). Without the fix a `client/time` would land between
+      # `client/pair-init` and `client/pair-auth` — the exact interleave that
+      # made real MA raise "malformed message awaiting ClientPairAuthMessage".
+      for _tick <- 1..3, do: send(source, :time_tick)
+      peer = peer |> Peer.barrier!(source, answer_time: false) |> Peer.assert_no_stray!()
 
       peer = peer |> Peer.submit_pin!(pin) |> Peer.serve_pair_auth!()
       {psk, peer} = Peer.serve_pair_finalize!(peer)
@@ -476,10 +484,11 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
       assert_receive {:source_event, @key, :paired}, 2_000
       assert Source.status(source) == :awaiting_rehandshake
 
-      # Let several keepalive intervals elapse inside the window before driving
-      # the re-handshake, so a stray tick queued when the loop was cancelled would
-      # have emitted `client/time` by now if the window weren't suppressed.
-      Process.sleep(60)
+      # Keepalive ticks land inside the window before the re-handshake
+      # (delivered directly, as a tick queued when the loop was cancelled
+      # would be): none may emit `client/time`.
+      for _tick <- 1..3, do: send(source, :time_tick)
+      peer = peer |> Peer.barrier!(source, answer_time: false) |> Peer.assert_no_stray!()
 
       time_exchanges_before = peer.time_exchanges
       peer = Peer.rehandshake!(peer, psk)
@@ -748,6 +757,464 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
     end
   end
 
+  describe "rc2 pairing window and sequence" do
+    test "client/pair-pending carries the server's pairing_index and a short message", ctx do
+      {_source, port} = start_source!(ctx)
+      {_hello, peer} = connect_hello!(port)
+
+      peer = Peer.activate!(peer, roles: [], activities: ["pairing"], pairing: @pairing_params)
+      assert_receive {:source_event, @key, {:pairing_required, _params}}, 2_000
+
+      {message, _peer} = Peer.await_pair_pending!(peer)
+      assert message =~ "Allow pairing"
+      assert byte_size(message) <= 200
+    end
+
+    test "a failed attempt consumes its activation; the next one pairs on the same connection",
+         ctx do
+      {source, port} = start_source!(ctx, time_reply_timeout_ms: @no_reply_timeout)
+      {_hello, peer} = connect_hello!(port)
+      :ok = Source.allow_pairing(source)
+      {1, peer} = offer_pairing!(peer)
+      _pin = await_pin!()
+
+      peer = Peer.abort_pairing!(peer, "user_cancelled")
+
+      assert_receive {:source_event, @key, {:pairing_failed, {:peer_abort, :user_cancelled}}},
+                     2_000
+
+      # A fresh gesture opens a window but cannot reopen the aborted attempt:
+      # its `server/activate` admitted one attempt only, and nothing is queued.
+      :ok = Source.allow_pairing(source)
+      peer = peer |> Peer.barrier!(source) |> Peer.assert_no_stray!(["client/time"])
+      refute_received {:source_event, @key, :pairing_started}
+
+      assert %{fsm: :pairing_required, last_pairing_params: nil, pairing_attempt_timer: nil} =
+               :sys.get_state(source)
+
+      # aiosendspin leaves pairing, then offers again: the open window admits
+      # that activation's attempt, the connection's second, which the client
+      # schedules itself (no stale `client/pair-init` for the first one).
+      peer = peer |> Peer.leave_pairing!() |> Peer.barrier!(source)
+      assert_receive {:source_event, @key, :pairing_left}, 2_000
+      assert Source.status(source) == :awaiting_activate
+
+      peer = Peer.activate!(peer, roles: [], activities: ["pairing"], pairing: @pairing_params)
+      assert_receive {:source_event, @key, {:pairing_required, _params}}, 2_000
+      assert_receive {:source_event, @key, :pairing_started}, 2_000
+      {2, peer} = Peer.await_pair_init!(peer, strict: true)
+
+      # It pairs, and the record is stored.
+      pin = await_pin!()
+      peer = peer |> Peer.submit_pin!(pin) |> Peer.serve_pair_auth!()
+      {psk, _peer} = Peer.serve_pair_finalize!(peer)
+      assert_receive {:source_event, @key, :paired}, 2_000
+      assert [%{psk: ^psk}] = records(ctx.store)
+    end
+
+    test "a second attempt on a connection backs off before it opens", ctx do
+      {source, port} =
+        start_source!(ctx, pairing_backoff_ms: 60_000, time_reply_timeout_ms: @no_reply_timeout)
+
+      {_hello, peer} = connect_hello!(port)
+      :ok = Source.allow_pairing(source)
+      {1, peer} = offer_pairing!(peer)
+      peer = Peer.abort_pairing!(peer, "user_cancelled")
+      assert_receive {:source_event, @key, {:pairing_failed, _}}, 2_000
+
+      peer = Peer.leave_pairing!(peer)
+      peer = Peer.activate!(peer, roles: [], activities: ["pairing"], pairing: @pairing_params)
+      assert_receive {:source_event, @key, {:pairing_required, _params}}, 2_000
+
+      # The attempt is scheduled, not sent.
+      _peer = peer |> Peer.barrier!(source) |> Peer.assert_no_stray!(["client/time"])
+      refute_received {:source_event, @key, :pairing_started}
+
+      assert %{pairing_attempt_timer: timer, conn: %{pairing_attempts: 2}} =
+               :sys.get_state(source)
+
+      assert Process.read_timer(timer) > 0
+    end
+
+    test "the pairing window survives a failed attempt and a dropped connection", ctx do
+      {source, port} = start_source!(ctx)
+      {_hello, peer} = connect_hello!(port)
+      :ok = Source.allow_pairing(source)
+      {1, peer} = offer_pairing!(peer)
+      _pin = await_pin!()
+
+      peer = Peer.abort_pairing!(peer, "user_cancelled")
+      assert_receive {:source_event, @key, {:pairing_failed, _}}, 2_000
+      :ok = Peer.close!(peer)
+      assert_receive {:source_event, @key, :disconnected}, 2_000
+      assert %{pairing_window: %{}} = :sys.get_state(source)
+
+      # A new connection's offer opens at once: no second gesture.
+      {_hello, peer} = connect_hello!(port)
+      {1, peer} = offer_pairing!(peer)
+      pin = await_pin!()
+      peer = peer |> Peer.submit_pin!(pin) |> Peer.serve_pair_auth!()
+      {psk, _peer} = Peer.serve_pair_finalize!(peer)
+      assert_receive {:source_event, @key, :paired}, 2_000
+      assert [%{psk: ^psk}] = records(ctx.store)
+    end
+
+    test "a failed attempt, a re-handshake, then an activation without pairing leave pairing",
+         ctx do
+      {source, port} = start_source!(ctx, time_reply_timeout_ms: @no_reply_timeout)
+      {_hello, peer} = connect_hello!(port)
+      :ok = Source.allow_pairing(source)
+      {1, peer} = offer_pairing!(peer)
+      _pin = await_pin!()
+
+      peer = Peer.abort_pairing!(peer, "user_cancelled")
+      assert_receive {:source_event, @key, {:pairing_failed, _}}, 2_000
+      assert Source.status(source) == :pairing_required
+
+      # The re-handshake ends pairing even though the failed attempt left no
+      # offer behind.
+      peer =
+        peer
+        |> Peer.rehandshake!(Noise.sentinel_psk(), category: :sentinel, tolerate_time: true)
+        |> Peer.barrier!(source)
+
+      assert_receive {:source_event, @key, :pairing_left}, 2_000
+
+      assert %{fsm: :awaiting_activate, pairing: nil, last_pairing_params: nil} =
+               :sys.get_state(source)
+
+      peer = peer |> Peer.leave_pairing!() |> Peer.barrier!(source)
+      assert Source.status(source) == :awaiting_activate
+      refute_received {:source_event, @key, {:error, _}}
+      refute_received {:source_event, @key, :disconnected}
+
+      # The connection pairs again from the start of the new session's count.
+      peer = Peer.activate!(peer, roles: [], activities: ["pairing"], pairing: @pairing_params)
+      assert_receive {:source_event, @key, :pairing_started}, 2_000
+      {1, _peer} = Peer.await_pair_init!(peer, strict: true)
+    end
+
+    test "a server pairing message outside an attempt is a protocol error", ctx do
+      {source, port} = start_source!(ctx)
+      {_hello, peer} = connect_hello!(port)
+
+      # Held for a gesture: the server must not start a round before our
+      # `client/pair-init`.
+      peer = Peer.activate!(peer, roles: [], activities: ["pairing"], pairing: @pairing_params)
+      {_message, peer} = Peer.await_pair_pending!(peer)
+      nonce = Base.url_encode64(Pairing.generate_nonce(), padding: false)
+      _peer = Peer.send_message!(peer, "server/pair-init", %{"nonce_A" => nonce})
+
+      assert_receive {:source_event, @key,
+                      {:error,
+                       {:pairing_error,
+                        {:unexpected_message, :server_pair_init, :pairing_required}}}},
+                     2_000
+
+      assert_receive {:source_event, @key, :disconnected}, 2_000
+      assert Source.status(source) == :listening
+      refute_paired!(ctx.store)
+    end
+
+    test "a server pairing message on an idle connection that never paired is an error", ctx do
+      {source, port} = start_source!(ctx)
+      {_hello, peer} = connect_hello!(port)
+      peer = peer |> Peer.leave_pairing!() |> Peer.barrier!(source)
+      _peer = stray_pair_init!(peer)
+
+      assert_receive {:source_event, @key,
+                      {:error,
+                       {:pairing_error,
+                        {:unexpected_message, :server_pair_init, :awaiting_activate}}}},
+                     2_000
+
+      assert_receive {:source_event, @key, :disconnected}, 2_000
+    end
+
+    test "after our pair/abort, server pairing messages are dropped until server/activate",
+         ctx do
+      {source, port} = start_source!(ctx)
+      {_hello, peer} = connect_hello!(port)
+      :ok = Source.allow_pairing(source)
+      {1, peer} = offer_pairing!(peer)
+      pin = await_pin!()
+
+      # The attempt timeout fires (delivered directly) and we abort.
+      send(source, {:pairing_timeout, :sys.get_state(source).pairing_timer_gen})
+      {"attempt_timeout", peer} = Peer.await_pair_abort!(peer)
+      assert_receive {:source_event, @key, {:pairing_failed, :attempt_timeout}}, 2_000
+
+      # The operator had already typed the code: that `server/pair-auth` was in
+      # flight before the server saw our abort, so it is silently dropped.
+      peer = peer |> Peer.submit_pin!(pin) |> Peer.barrier!(source)
+      refute_received {:source_event, @key, {:error, _}}
+      assert Source.status(source) == :pairing_required
+
+      # Once the server has left pairing, the same message is out of sequence.
+      peer = peer |> Peer.leave_pairing!() |> Peer.barrier!(source)
+      assert_receive {:source_event, @key, :pairing_left}, 2_000
+      _peer = Peer.submit_pin!(peer, pin)
+
+      assert_receive {:source_event, @key,
+                      {:error,
+                       {:pairing_error,
+                        {:unexpected_message, :server_pair_auth, :awaiting_activate}}}},
+                     2_000
+
+      assert_receive {:source_event, @key, :disconnected}, 2_000
+      refute_paired!(ctx.store)
+    end
+
+    test "a window at the round limit is exhausted until the operator opens a new one", ctx do
+      {source, port} = start_source!(ctx)
+      {_hello, peer} = connect_hello!(port)
+      :ok = Source.allow_pairing(source)
+      {1, peer} = offer_pairing!(peer)
+      pin = await_pin!()
+
+      # 19 failed rounds ask for another round, each showing the same code.
+      peer =
+        Enum.reduce(1..(Pairing.round_limit() - 1), peer, fn _round, peer ->
+          peer = peer |> Peer.submit_pin!(mistype(pin)) |> Peer.serve_pair_auth!()
+          peer = Peer.serve_pair_retry!(peer)
+          assert ^pin = await_pin!()
+          peer
+        end)
+
+      # The 20th failed round in the window aborts instead of retrying (the
+      # key-confirmation failure that ends an attempt), and no 21st round starts.
+      peer = peer |> Peer.submit_pin!(mistype(pin)) |> Peer.serve_pair_auth!()
+      {"pairing_code_mismatch", peer} = Peer.await_pair_abort!(peer)
+      assert_receive {:source_event, @key, {:pairing_failed, :pairing_code_mismatch}}, 2_000
+      peer = peer |> Peer.barrier!(source) |> Peer.assert_no_stray!(["client/time"])
+      refute_paired!(ctx.store)
+
+      # The server's next round and its own `pair/abort` crossed ours: both are
+      # dropped without effect.
+      peer =
+        peer |> Peer.send_message!("server/pair-init") |> Peer.abort_pairing!("user_cancelled")
+
+      peer = peer |> Peer.barrier!(source) |> Peer.assert_no_stray!(["client/time"])
+      refute_received {:source_event, @key, {:error, _}}
+      refute_received {:source_event, @key, {:pairing_failed, _}}
+      assert Source.status(source) == :pairing_required
+
+      # The window stays open but exhausted: the next offer is held, with no
+      # `client/pair-init`.
+      peer = Peer.leave_pairing!(peer)
+      peer = Peer.activate!(peer, roles: [], activities: ["pairing"], pairing: @pairing_params)
+      assert_receive {:source_event, @key, {:pairing_required, _params}}, 2_000
+      {_message, peer} = Peer.await_pair_pending!(peer)
+      peer = peer |> Peer.barrier!(source) |> Peer.assert_no_stray!(["client/time"])
+      refute_received {:source_event, @key, :pairing_started}
+
+      # A new gesture opens a fresh window, which admits the held attempt with
+      # a full round budget: a mistyped code retries instead of aborting.
+      :ok = Source.allow_pairing(source)
+      assert_receive {:source_event, @key, :pairing_started}, 2_000
+      {2, peer} = Peer.await_pair_init!(peer, strict: true)
+      pin = await_pin!()
+      peer = peer |> Peer.submit_pin!(mistype(pin)) |> Peer.serve_pair_auth!()
+      _peer = Peer.serve_pair_retry!(peer)
+      assert ^pin = await_pin!()
+      refute_received {:source_event, @key, {:pairing_failed, _}}
+    end
+  end
+
+  describe "silent discard after our own pair/abort" do
+    # Every way the client ends an attempt (or declines a held offer) by
+    # sending `pair/abort` while the connection stays up. The round limit (the
+    # only key-confirmation failure that ends an attempt) is covered above.
+    @client_endings [
+      :consent_wait_timeout,
+      :hold_budget_exhausted,
+      :attempt_timeout,
+      :method_not_supported
+    ]
+
+    for ending <- @client_endings do
+      test "after #{ending}, late server pairing messages and pair/abort are dropped", ctx do
+        {source, port} = start_source!(ctx, time_reply_timeout_ms: @no_reply_timeout)
+        {_hello, peer} = connect_hello!(port)
+        peer = end_by_client!(unquote(ending), source, peer)
+        peer = peer |> Peer.barrier!(source) |> Peer.assert_no_stray!(["client/time"])
+        status = Source.status(source)
+
+        # Sent before the server saw our abort: dropped, the connection survives.
+        peer =
+          peer
+          |> stray_pair_init!()
+          |> Peer.send_message!("server/pair-finalize")
+          |> Peer.abort_pairing!("user_cancelled")
+          |> Peer.barrier!(source)
+          |> Peer.assert_no_stray!(["client/time"])
+
+        refute_received {:source_event, @key, {:error, _}}
+        refute_received {:source_event, @key, {:pairing_failed, _}}
+        refute_received {:source_event, @key, :pairing_left}
+        refute_received {:source_event, @key, :disconnected}
+        assert Source.status(source) == status
+
+        # Still live: the next activation is handled.
+        _peer = peer |> Peer.leave_pairing!() |> Peer.barrier!(source)
+        assert Source.status(source) == :awaiting_activate
+        refute_received {:source_event, @key, :disconnected}
+      end
+    end
+
+    test "the discard ends at the next pairing server/activate", ctx do
+      {source, port} = start_source!(ctx, time_reply_timeout_ms: @no_reply_timeout)
+      {_hello, peer} = connect_hello!(port)
+      peer = end_by_client!(:method_not_supported, source, peer)
+
+      # A new code offer, held for a gesture: no attempt is open, so a server
+      # pairing message is out of sequence again.
+      peer = Peer.activate!(peer, roles: [], activities: ["pairing"], pairing: @pairing_params)
+      {_message, peer} = Peer.await_pair_pending!(peer)
+      _peer = stray_pair_init!(peer)
+
+      assert_receive {:source_event, @key,
+                      {:error,
+                       {:pairing_error,
+                        {:unexpected_message, :server_pair_init, :pairing_required}}}},
+                     2_000
+
+      assert_receive {:source_event, @key, :disconnected}, 2_000
+    end
+
+    test "the discard ends at a re-handshake", ctx do
+      {source, port} = start_source!(ctx, time_reply_timeout_ms: @no_reply_timeout)
+      {_hello, peer} = connect_hello!(port)
+      peer = end_by_client!(:attempt_timeout, source, peer)
+
+      # After Noise message 1 the server may send only the handshake and
+      # `server/activate`, so nothing from before our abort is still due.
+      peer =
+        peer
+        |> Peer.rehandshake!(Noise.sentinel_psk(), category: :sentinel, tolerate_time: true)
+        |> Peer.barrier!(source)
+
+      assert %{fsm: :awaiting_activate, conn: %{pairing_discard: false}} = :sys.get_state(source)
+      _peer = stray_pair_init!(peer)
+
+      assert_receive {:source_event, @key,
+                      {:error,
+                       {:pairing_error,
+                        {:unexpected_message, :server_pair_init, :awaiting_activate}}}},
+                     2_000
+
+      assert_receive {:source_event, @key, :disconnected}, 2_000
+    end
+
+    test "the discard does not carry over a reconnect", ctx do
+      {source, port} = start_source!(ctx, time_reply_timeout_ms: @no_reply_timeout)
+      {_hello, peer} = connect_hello!(port)
+      peer = end_by_client!(:method_not_supported, source, peer)
+      assert %{conn: %{pairing_discard: true}} = :sys.get_state(source)
+
+      :ok = Peer.close!(peer)
+      assert_receive {:source_event, @key, :disconnected}, 2_000
+
+      # Before its first activation a new connection rejects any pairing message
+      # anyway; the flag itself must start clear.
+      {_hello, _peer} = connect_hello!(port)
+      assert %{conn: %{pairing_discard: false, activated: false}} = :sys.get_state(source)
+    end
+
+    test "a persist failure aborts and closes the connection", ctx do
+      {source, port} = start_source!(ctx)
+      {_hello, peer} = connect_hello!(port)
+      :ok = Source.allow_pairing(source)
+      {1, peer} = offer_pairing!(peer)
+      pin = await_pin!()
+
+      # The store goes away before the new record can be written.
+      :ok = stop_supervised(Store)
+
+      {{psk, peer}, log} =
+        with_log(fn ->
+          peer = peer |> Peer.submit_pin!(pin) |> Peer.serve_pair_auth!()
+          {psk, peer} = Peer.serve_pair_finalize!(peer)
+          {"user_cancelled", peer} = Peer.await_pair_abort!(peer)
+
+          # Only the exit's atom reason: the failed call carried the new PSK.
+          assert_receive {:source_event, @key,
+                          {:error, {:persist_failed, {:store_unavailable, :noproc}}}},
+                         2_000
+
+          {psk, peer}
+        end)
+
+      assert log =~ "pairing persist failed"
+      refute log =~ inspect(psk)
+      assert_receive {:source_event, @key, :disconnected}, 2_000
+      refute_received {:source_event, @key, :paired}
+      assert Peer.closed?(peer, 2_000)
+    end
+  end
+
+  # Have the client end the pairing attempt (or decline a held offer) with its
+  # own `pair/abort`, consuming the events that produces.
+  defp end_by_client!(:consent_wait_timeout, source, peer) do
+    peer = Peer.activate!(peer, roles: [], activities: ["pairing"], pairing: @pairing_params)
+    {_message, peer} = Peer.await_pair_pending!(peer)
+    send(source, {:consent_wait_timeout, :sys.get_state(source).consent_wait_gen})
+    {"user_cancelled", peer} = Peer.await_pair_abort!(peer)
+    assert_receive {:source_event, @key, :pairing_declined}, 2_000
+    peer
+  end
+
+  # Three held offers use up the budget; the fourth is declined at once.
+  defp end_by_client!(:hold_budget_exhausted, _source, peer) do
+    peer =
+      Enum.reduce(1..3, peer, fn _hold, peer ->
+        peer = Peer.activate!(peer, roles: [], activities: ["pairing"], pairing: @pairing_params)
+        {_message, peer} = Peer.await_pair_pending!(peer)
+        Peer.leave_pairing!(peer)
+      end)
+
+    peer = Peer.activate!(peer, roles: [], activities: ["pairing"], pairing: @pairing_params)
+    {"user_cancelled", peer} = Peer.await_pair_abort!(peer)
+    assert_receive {:source_event, @key, :pairing_declined}, 2_000
+    flush_pairing_left()
+    peer
+  end
+
+  defp end_by_client!(:attempt_timeout, source, peer) do
+    :ok = Source.allow_pairing(source)
+    {1, peer} = offer_pairing!(peer)
+    _pin = await_pin!()
+    send(source, {:pairing_timeout, :sys.get_state(source).pairing_timer_gen})
+    {"attempt_timeout", peer} = Peer.await_pair_abort!(peer)
+    assert_receive {:source_event, @key, {:pairing_failed, :attempt_timeout}}, 2_000
+    peer
+  end
+
+  defp end_by_client!(:method_not_supported, _source, peer) do
+    peer = Peer.activate!(peer, roles: [], activities: ["pairing"], pairing: @psk_pairing_params)
+    {"method_not_supported", peer} = Peer.await_pair_abort!(peer)
+
+    assert_receive {:source_event, @key, {:pairing_failed, {:unsupported_method, :pairing_psk}}},
+                   2_000
+
+    peer
+  end
+
+  defp flush_pairing_left do
+    receive do
+      {:source_event, @key, :pairing_left} -> flush_pairing_left()
+    after
+      0 -> :ok
+    end
+  end
+
+  # A `server/pair-init` opening a round, as a server that had not yet seen
+  # our `pair/abort` would send it.
+  defp stray_pair_init!(peer) do
+    nonce = Base.url_encode64(Pairing.generate_nonce(), padding: false)
+    Peer.send_message!(peer, "server/pair-init", %{"nonce_A" => nonce})
+  end
+
   describe "Pairing PSK" do
     # The operator pasted the input's pairing token into MA: no consent
     # gesture, no code — the handshake under the pairing PSK authenticated both
@@ -803,6 +1270,31 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
       assert %{psk_category: :pairing, pairing_index: 0} = :sys.get_state(source)
 
       {1, long_term, peer} = serve_pairing_psk!(peer)
+      peer = Peer.rehandshake!(peer, long_term)
+      _peer = activate_ready!(peer, source)
+    end
+
+    test "a token pairing succeeds after a failed code attempt on the same connection", ctx do
+      {source, port} = start_source!(ctx)
+      pairing_psk = pairing_psk!(ctx)
+
+      {_hello, peer} = connect_hello!(port)
+      :ok = Source.allow_pairing(source)
+      {1, peer} = offer_pairing!(peer)
+      _pin = await_pin!()
+      peer = Peer.abort_pairing!(peer, "user_cancelled")
+      assert_receive {:source_event, @key, {:pairing_failed, _}}, 2_000
+
+      # The operator pastes the token instead: MA leaves pairing, re-keys to
+      # the pairing PSK and offers `pairing_psk`, the connection's second attempt.
+      peer =
+        peer
+        |> Peer.leave_pairing!()
+        |> Peer.rehandshake!(pairing_psk, category: :pairing, tolerate_time: true)
+
+      {1, long_term, peer} = serve_pairing_psk!(peer)
+      assert [%{psk: ^long_term}] = records(ctx.store)
+
       peer = Peer.rehandshake!(peer, long_term)
       _peer = activate_ready!(peer, source)
     end
@@ -901,7 +1393,7 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
       {_hello, peer} = connect_hello!(port)
       peer = Peer.activate!(peer, roles: [], activities: [])
 
-      sentinel = UniversalProxy.Sendspin.Noise.sentinel_psk()
+      sentinel = Noise.sentinel_psk()
       pairing_psk = pairing_psk!(ctx)
 
       # Three token attempts that each switch to the pairing PSK and are

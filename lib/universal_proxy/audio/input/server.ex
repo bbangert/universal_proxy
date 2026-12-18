@@ -144,7 +144,8 @@ defmodule UniversalProxy.Audio.Input.Server do
           pin: String.t() | nil,
           port: :inet.port_number() | nil,
           last_error: String.t() | nil,
-          pairing_window: integer() | nil
+          pairing_window: integer() | nil,
+          awaiting_pairing_offer: boolean()
         }
 
   @default_input_state %{
@@ -154,7 +155,10 @@ defmodule UniversalProxy.Audio.Input.Server do
     port: nil,
     last_error: nil,
     # Unix-second expiry of an open "allow pairing" consent window, or `nil`.
-    pairing_window: nil
+    pairing_window: nil,
+    # A pairing attempt failed and the server has not offered a new one yet:
+    # "Allow pairing" can only open the window for that next offer.
+    awaiting_pairing_offer: false
   }
 
   # -- Client API --
@@ -828,7 +832,7 @@ defmodule UniversalProxy.Audio.Input.Server do
     state
     |> sync_source_port(key, port)
     |> register_mdns(key, port)
-    |> update_input_state(key, %{status: :waiting, port: port})
+    |> update_input_state(key, %{status: :waiting, port: port, awaiting_pairing_offer: false})
   end
 
   defp handle_source_event(state, key, :connected) do
@@ -836,15 +840,15 @@ defmodule UniversalProxy.Audio.Input.Server do
   end
 
   defp handle_source_event(state, key, :activated) do
-    update_input_state(state, key, %{status: :paired, pin: nil})
+    update_input_state(state, key, %{status: :paired, pin: nil, awaiting_pairing_offer: false})
   end
 
   defp handle_source_event(state, key, {:pairing_required, _params}) do
-    update_input_state(state, key, %{status: :pairing, pin: nil})
+    update_input_state(state, key, %{status: :pairing, pin: nil, awaiting_pairing_offer: false})
   end
 
   defp handle_source_event(state, key, :pairing_started) do
-    update_input_state(state, key, %{status: :pairing, pin: nil})
+    update_input_state(state, key, %{status: :pairing, pin: nil, awaiting_pairing_offer: false})
   end
 
   # The operator opened (or the window closed / expired on) the "allow pairing"
@@ -854,7 +858,7 @@ defmodule UniversalProxy.Audio.Input.Server do
   end
 
   defp handle_source_event(state, key, {:pairing_pin, pin}) when is_binary(pin) do
-    update_input_state(state, key, %{status: :pairing, pin: pin})
+    update_input_state(state, key, %{status: :pairing, pin: pin, awaiting_pairing_offer: false})
   end
 
   # The PSK landed in DETS, so the cached row's `paired` flag is now stale —
@@ -863,7 +867,7 @@ defmodule UniversalProxy.Audio.Input.Server do
   defp handle_source_event(state, key, :paired) do
     state
     |> refresh_config(key)
-    |> update_input_state(key, %{status: :paired, pin: nil})
+    |> update_input_state(key, %{status: :paired, pin: nil, awaiting_pairing_offer: false})
     |> publish_pairings(key)
   end
 
@@ -874,16 +878,23 @@ defmodule UniversalProxy.Audio.Input.Server do
 
   # A failed attempt leaves the connection up: MA retries by offering the
   # pairing activity again, so we stay in `:pairing` with the stale PIN
-  # cleared.
+  # cleared. Each offer admits one attempt, so until the next one arrives the
+  # card says it is waiting for Music Assistant.
   defp handle_source_event(state, key, {:pairing_failed, reason}) do
-    update_input_state(state, key, %{status: :pairing, pin: nil, last_error: describe(reason)})
+    update_input_state(state, key, %{
+      status: :pairing,
+      pin: nil,
+      last_error: describe(reason),
+      awaiting_pairing_offer: true
+    })
   end
 
-  # A held pairing offer expired without operator consent: the source declined
-  # it and is back connected-and-idle, so clear the pairing affordance and fall
-  # back to `:waiting` (the connection is still up).
-  defp handle_source_event(state, key, :pairing_declined) do
-    update_input_state(state, key, %{status: :waiting, pin: nil})
+  # A held pairing offer expired without operator consent (the source declined
+  # it), or the server left pairing: the source is back connected-and-idle, so
+  # clear the pairing affordance and fall back to `:waiting` (the connection is
+  # still up).
+  defp handle_source_event(state, key, event) when event in [:pairing_declined, :pairing_left] do
+    update_input_state(state, key, %{status: :waiting, pin: nil, awaiting_pairing_offer: false})
   end
 
   # A stream that opened supersedes an earlier stream-level error (a rejected
@@ -900,7 +911,12 @@ defmodule UniversalProxy.Audio.Input.Server do
   # The listener stays up and keeps its advertisement — MA redials the same
   # port — so only the connection-derived half of the state resets.
   defp handle_source_event(state, key, :disconnected) do
-    update_input_state(state, key, %{status: :waiting, connection: :disconnected, pin: nil})
+    update_input_state(state, key, %{
+      status: :waiting,
+      connection: :disconnected,
+      pin: nil,
+      awaiting_pairing_offer: false
+    })
   end
 
   defp handle_source_event(state, key, {:capture_missing, path}) do

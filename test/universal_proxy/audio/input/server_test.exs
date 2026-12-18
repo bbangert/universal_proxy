@@ -587,8 +587,41 @@ defmodule UniversalProxy.Audio.Input.ServerTest do
       # MA retries by offering the pairing activity again, so the connection
       # is still up and the badge must not fall back to "waiting".
       :ok = SourceStub.emit(source, {:pairing_failed, :mcf_mismatch})
-      assert_receive {:input_state, @usb_key, %{status: :pairing, pin: nil, last_error: err}}
+
+      assert_receive {:input_state, @usb_key,
+                      %{status: :pairing, pin: nil, last_error: err, awaiting_pairing_offer: true}}
+
       assert err =~ "mcf_mismatch"
+
+      # The failed attempt used up its offer: the card waits for the next one,
+      # and that offer ends the wait.
+      :ok =
+        SourceStub.emit(
+          source,
+          {:pairing_required, %{method: :dynamic_pairing_code, format: :digits}}
+        )
+
+      assert_receive {:input_state, @usb_key, %{status: :pairing, awaiting_pairing_offer: false}}
+    end
+
+    test "the server leaving pairing after a failed attempt falls back to :waiting", %{
+      source: source
+    } do
+      :ok = SourceStub.emit(source, :connected)
+      assert_receive {:input_state, @usb_key, %{connection: :connected}}
+
+      :ok = SourceStub.emit(source, {:pairing_failed, {:peer_abort, :user_cancelled}})
+      assert_receive {:input_state, @usb_key, %{status: :pairing, awaiting_pairing_offer: true}}
+
+      :ok = SourceStub.emit(source, :pairing_left)
+
+      assert_receive {:input_state, @usb_key,
+                      %{
+                        status: :waiting,
+                        connection: :connected,
+                        pin: nil,
+                        awaiting_pairing_offer: false
+                      }}
     end
 
     test "a held pairing offer surfaces as :pairing, and a declined offer falls back to :waiting",

@@ -73,25 +73,31 @@ defmodule UniversalProxy.Audio.Input.Source do
 
   ## Pairing
 
-  We offer two methods (`client/hello` `supported_pair_methods`):
+  Pairing follows Sendspin 1.0.0-rc2 `pairing.md`, as served by aiosendspin
+  14.0.0. We offer two methods (`client/hello` `supported_pair_methods`):
 
     * **Pairing PSK** — the operator pastes the input's pairing token into
       Music Assistant, which (re-)handshakes to the pairing PSK and offers
       `pairing_psk`. Holding the token is the authorization, so the attempt
       opens at once: `client/pair-init` + `client/pair-finalize
       {long_term_psk}`.
-    * **Dynamic pairing code** (`digits`, shown on the Audio tab). This is
-      gated on an explicit **local operator gesture** (`allow_pairing/1`, a
-      button on the Audio tab). A peer-sent offer on its own does **not** open
-      an attempt: we **hold** it in `:pairing_required` and tell the server so
-      with `client/pair-pending`, surfacing the "Allow pairing" affordance. Only
-      once the operator opens a time-boxed (120 s) window do we send
-      `client/pair-init` and drive `UniversalProxy.Sendspin.Pairing` through
-      the CPace exchange. If the operator never consents, a consent-wait
-      timeout (also 120 s) sends `pair/abort` and returns the connection to
-      idle — an un-consented offer never pairs. Attempts are capped at 3 per
-      connection with a backoff between them, and mistyped codes retry in
-      further rounds up to the spec's 20-round limit per consent window.
+    * **Dynamic pairing code** (`digits`, shown on the Audio tab). Every
+      attempt is gesture-gated by a **pairing window** (`allow_pairing/1`, a
+      button on the Audio tab — a surface no server can drive). A peer-sent
+      offer on its own does **not** open an attempt: we **hold** it in
+      `:pairing_required` and tell the server so with `client/pair-pending`,
+      surfacing the "Allow pairing" affordance. Only once the operator opens
+      a time-boxed (120 s) window do we send `client/pair-init` and drive
+      `UniversalProxy.Sendspin.Pairing` through the CPace exchange; the code
+      only ever appears inside such an attempt. If the operator never
+      consents, a consent-wait timeout (also 120 s) sends `pair/abort` and
+      returns the connection to idle — an un-consented offer never pairs.
+      Mistyped codes retry in further rounds up to the 20-round limit per
+      window; a window at the limit is exhausted and answers the next offer
+      with `client/pair-pending` until the operator opens a new one. On top
+      of that, attempts are capped at 3 per connection with a backoff
+      between them. A source has no server-driven output, so the spec's
+      out-channel hold has nothing to suspend.
 
   Either method stores a **pairing record** for the server (up to 8 per
   input, `Store.save_pairing/4`): it replaces that server's earlier record or
@@ -116,9 +122,15 @@ defmodule UniversalProxy.Audio.Input.Source do
   the keys, the matched PSK and the pairing counter change.
 
   An attempt that fails — a `pair/abort` from the server, our round limit, or
-  our own 120 s window expiring — leaves the connection up and the FSM back in
+  our own 120 s attempt timeout — leaves the connection up and the FSM back in
   `:pairing_required`, because the server retries by sending another pairing
-  `server/activate` and each one increments `pairing_index`.
+  `server/activate` and each one increments `pairing_index`. Each activation
+  admits one attempt, so a failed one is never reopened. When the server then
+  leaves pairing (an activation without it, or a re-handshake) the FSM returns
+  to `:awaiting_activate`. After our own `pair/abort`, server pairing messages
+  still in flight are dropped until the next `server/activate` or
+  re-handshake; any other server pairing message outside an attempt is a
+  protocol error and closes the connection.
 
   ## Streaming lifecycle
 
@@ -179,6 +191,10 @@ defmodule UniversalProxy.Audio.Input.Source do
                                   consent; we sent `pair/abort` and are back
                                   connected-and-idle
       {:pairing_failed, reason}   attempt abandoned; MA may offer another
+      :pairing_left               the server left pairing (an activation
+                                  without it, or a re-handshake) or withdrew
+                                  a held offer: no offer is pending and we
+                                  are back connected-and-idle
       :streaming                  capture up, client-stream/start sent
       :stopped                    streaming ended (server stop or capture exit)
       :disconnected               connection gone; the listener stays up
@@ -321,7 +337,7 @@ defmodule UniversalProxy.Audio.Input.Source do
   @active_states [:syncing, :ready, :streaming, :degraded]
 
   # Shown by the server while we hold a code offer for the operator's gesture
-  # (`client/pair-pending`, at most 200 characters).
+  # (`client/pair-pending`, at most 200 bytes in UTF-8).
   @pair_pending_message "Open the Audio tab on the device and click Allow pairing."
 
   # In-band re-handshakes an unpaired session may drive per connection. Each of
@@ -339,6 +355,8 @@ defmodule UniversalProxy.Audio.Input.Source do
   # window are capped at the spec's round limit — bounding an online code
   # brute force.
   @max_pairing_attempts 3
+  # Overridable per source (`:pairing_backoff_ms`) only as a test seam: the
+  # `Audio.Input.Server` never passes it.
   @pairing_backoff_ms 300
   @pairing_window_ms 120_000
 
@@ -395,7 +413,8 @@ defmodule UniversalProxy.Audio.Input.Source do
     activities: [],
     source_codecs: nil,
     activated: false,
-    bring_up: nil
+    bring_up: nil,
+    pairing_discard: false
   }
 
   @derive {Inspect, except: [:keypair]}
@@ -430,7 +449,6 @@ defmodule UniversalProxy.Audio.Input.Source do
     :stopping_capture,
     :pairing,
     :pairing_timer,
-    :pairing_timeout_ms,
     :listen_ip,
     :parked_socket,
     :parked_monitor,
@@ -441,7 +459,9 @@ defmodule UniversalProxy.Audio.Input.Source do
     :consent_wait_gen,
     :pairing_timer_gen,
     :liveness_gen,
-    :pairing_window_ms,
+    # Pairing durations, in ms: `window` (the consent window, and how long a
+    # held offer waits for it), `attempt_timeout` and the per-retry `backoff`.
+    :pairing_timing,
     :incumbent_probe_ms,
     fsm: :listening,
     trust: :none,
@@ -457,11 +477,15 @@ defmodule UniversalProxy.Audio.Input.Source do
     # object, i.e. the server does not support the role); `activated` is set
     # by the first `server/activate`, before which the server may send
     # nothing else; `bring_up` is the `{timer, gen}` that drops the connection
-    # if that activation does not arrive in time.
+    # if that activation does not arrive in time; `pairing_discard` holds from
+    # our own `pair/abort` to the next `server/activate` or re-handshake,
+    # while server pairing messages still in flight are dropped instead of
+    # closing the connection.
     conn: @conn_defaults,
-    # The operator's open "allow pairing" consent window, `nil` when closed:
-    # its timer and the code rounds emitted under it (`pairing.md` "Rounds" —
-    # opening a window is the operator action that resets the count).
+    # The operator's open "allow pairing" consent window (`pairing.md`
+    # "Pairing window"), `nil` when closed: its timer and the code rounds
+    # emitted under it. The round limit counts per window, so a new window
+    # starts at zero, and one at the limit is exhausted.
     pairing_window: nil,
     reassembler: nil,
     filter: nil,
@@ -510,6 +534,7 @@ defmodule UniversalProxy.Audio.Input.Source do
           | :unpaired
           | {:pairing_failed, term()}
           | :pairing_declined
+          | :pairing_left
           | :streaming
           | :stopped
           | :disconnected
@@ -614,8 +639,11 @@ defmodule UniversalProxy.Audio.Input.Source do
       time_burst_ms: Keyword.get(opts, :time_burst_ms, @time_burst_ms),
       time_reply_timeout_ms: reply_timeout,
       time_sync: new_time_sync(reply_timeout),
-      pairing_timeout_ms: Keyword.get(opts, :pairing_timeout_ms, Pairing.attempt_timeout_ms()),
-      pairing_window_ms: Keyword.get(opts, :pairing_window_ms, @pairing_window_ms),
+      pairing_timing: %{
+        window: Keyword.get(opts, :pairing_window_ms, @pairing_window_ms),
+        attempt_timeout: Keyword.get(opts, :pairing_timeout_ms, Pairing.attempt_timeout_ms()),
+        backoff: Keyword.get(opts, :pairing_backoff_ms, @pairing_backoff_ms)
+      },
       incumbent_probe_ms: Keyword.get(opts, :incumbent_probe_ms, @incumbent_probe_ms),
       listen_ip: Keyword.get(opts, :listen_ip, :any),
       reassembler: Wire.Reassembler.new(),
@@ -1527,9 +1555,11 @@ defmodule UniversalProxy.Audio.Input.Source do
   defp in_sequence?(%{conn: %{activated: true}}, _tag), do: true
   defp in_sequence?(_state, tag), do: tag in [:server_activate, :noise_handshake]
 
+  # Every `server/activate` also ends the silent discard that follows our own
+  # `pair/abort` (`pairing.md` "Entering and leaving pairing").
   defp note_activation(state, :server_activate) do
     state = cancel_bring_up_timer(state)
-    put_in(state.conn.activated, true)
+    %{state | conn: %{state.conn | activated: true, pairing_discard: false}}
   end
 
   defp note_activation(state, _tag), do: state
@@ -1909,7 +1939,7 @@ defmodule UniversalProxy.Audio.Input.Source do
   defp arm_consent_wait(state) do
     state = cancel_consent_wait_timer(state)
     {gen, state} = next_timer_gen(state)
-    timer = Process.send_after(self(), {:consent_wait_timeout, gen}, state.pairing_window_ms)
+    timer = Process.send_after(self(), {:consent_wait_timeout, gen}, state.pairing_timing.window)
     %{state | consent_wait_timer: timer, consent_wait_gen: gen}
   end
 
@@ -1930,10 +1960,15 @@ defmodule UniversalProxy.Audio.Input.Source do
 
     state = cancel_consent_wait_timer(state)
     _ = send_json(state, Wire.encode_pair_abort(:user_cancelled))
-    state = %{state | fsm: :awaiting_activate, last_pairing_params: nil}
+    state = %{note_own_abort(state) | fsm: :awaiting_activate, last_pairing_params: nil}
     notify(state, :pairing_declined)
     state
   end
+
+  # We sent `pair/abort`: pairing messages the server sent before it saw it
+  # are dropped until the next `server/activate` (`pairing.md` "Entering and
+  # leaving pairing").
+  defp note_own_abort(state), do: put_in(state.conn.pairing_discard, true)
 
   # Attempts are capped at `@max_pairing_attempts` per connection to bound an
   # online code brute force; retries back off. The attempt runs under the
@@ -1955,7 +1990,7 @@ defmodule UniversalProxy.Audio.Input.Source do
       attempt > 1 ->
         # Back off before a retry so a wrong-code loop can't be hammered.
         state = put_in(state.conn.pairing_attempts, attempt)
-        delay = @pairing_backoff_ms * (attempt - 1)
+        delay = state.pairing_timing.backoff * (attempt - 1)
         timer = Process.send_after(self(), {:open_pairing_attempt, params}, delay)
         {:ok, %{state | pairing_attempt_timer: timer}}
 
@@ -2007,8 +2042,8 @@ defmodule UniversalProxy.Audio.Input.Source do
 
   defp arm_pairing_window(state) do
     state = cancel_pairing_window(state)
-    timer = Process.send_after(self(), :pairing_window_timeout, state.pairing_window_ms)
-    expires_at = System.system_time(:second) + div(state.pairing_window_ms, 1_000)
+    timer = Process.send_after(self(), :pairing_window_timeout, state.pairing_timing.window)
+    expires_at = System.system_time(:second) + div(state.pairing_timing.window, 1_000)
     state = %{state | pairing_window: %{timer: timer, rounds: 0}}
     notify(state, {:pairing_window, expires_at})
     state
@@ -2052,20 +2087,35 @@ defmodule UniversalProxy.Audio.Input.Source do
   # `method_not_supported`, leaving the connection open.
   defp refuse_method(state, params) do
     case send_json(state, Wire.encode_pair_abort(:method_not_supported)) do
-      :ok -> {:ok, pairing_failed(state, {:unsupported_method, pairing_method(params)})}
-      {:error, reason} -> {:error, reason, state}
+      :ok ->
+        reason = {:unsupported_method, pairing_method(params)}
+        {:ok, state |> note_own_abort() |> pairing_failed(reason)}
+
+      {:error, reason} ->
+        {:error, reason, state}
     end
   end
 
   defp pairing_method(%{method: method}), do: method
   defp pairing_method(_params), do: nil
 
-  defp handle_pairing_message(%{pairing: nil} = state, tag, _payload) do
+  # No attempt is open. After our own `pair/abort` the server's messages still
+  # in flight are dropped; any other server pairing message is out of sequence,
+  # a protocol error (`pairing.md` "Messages").
+  defp handle_pairing_message(
+         %{pairing: nil, conn: %{pairing_discard: true}} = state,
+         tag,
+         _payload
+       ) do
     Logger.debug(
-      "Audio.Input.Source #{inspect(state.key)} ignoring #{tag} with no pairing attempt open"
+      "Audio.Input.Source #{inspect(state.key)} discarding #{tag} after our pair/abort"
     )
 
     {:ok, state}
+  end
+
+  defp handle_pairing_message(%{pairing: nil} = state, tag, _payload) do
+    {:error, {:pairing_error, {:unexpected_message, tag, state.fsm}}, state}
   end
 
   defp handle_pairing_message(state, tag, payload) do
@@ -2112,7 +2162,7 @@ defmodule UniversalProxy.Audio.Input.Source do
 
   defp apply_pairing_step({:abort, reason, messages, _pairing}, state) do
     case send_pairing_messages(state, messages) do
-      {:ok, state} -> {:ok, pairing_failed(state, reason)}
+      {:ok, state} -> {:ok, state |> note_own_abort() |> pairing_failed(reason)}
       {:error, reason, state} -> {:error, reason, state}
     end
   end
@@ -2180,13 +2230,15 @@ defmodule UniversalProxy.Audio.Input.Source do
 
   # A failed attempt leaves the connection up in `:pairing_required`: the
   # server retries by sending another pairing `server/activate`, which is also
-  # what advances `pairing_index`.
+  # what advances `pairing_index`. Each such activation admits one attempt
+  # (`pairing.md` "Entering and leaving pairing"), so its params are dropped
+  # and a later `allow_pairing/1` only opens a window for the next one.
   defp pairing_failed(state, reason) do
     Logger.info(
       "Audio.Input.Source #{inspect(state.key)} pairing failed: #{truncate_reason(reason)}"
     )
 
-    state = %{discard_pairing(state) | fsm: :pairing_required}
+    state = %{discard_pairing(state) | fsm: :pairing_required, last_pairing_params: nil}
     notify(state, {:pairing_failed, reason})
     # The attempt just resolved: if a challenger parked (without a liveness probe)
     # during the exchange is still waiting, probe the now-unprotected incumbent so
@@ -2205,19 +2257,24 @@ defmodule UniversalProxy.Audio.Input.Source do
   # consent-wait timer, forget the offer params, and return to connected-idle so
   # the UI drops its "Allow pairing" affordance. No `pair/abort` is echoed back —
   # the peer is the one that aborted.
-  defp abandon_pairing(%__MODULE__{fsm: :pairing_required, pairing: nil} = state, reason) do
+  defp abandon_pairing(
+         %__MODULE__{fsm: :pairing_required, pairing: nil, last_pairing_params: %{}} = state,
+         reason
+       ) do
     state = %{
-      cancel_consent_wait_timer(state)
+      cancel_consent_wait_timer(discard_pairing(state))
       | fsm: :awaiting_activate,
         last_pairing_params: nil
     }
 
     notify(state, {:pairing_failed, reason})
+    notify(state, :pairing_left)
     state
   end
 
-  # Nothing pending at all (truly idle, no consent-wait): a stray abort is a
-  # harmless no-op.
+  # Nothing pending (idle, or the attempt already ended): a `pair/abort`
+  # received after we ended the attempt ourselves has no effect (`pairing.md`
+  # `pair/abort`).
   defp abandon_pairing(state, _reason), do: state
 
   defp count_round(%__MODULE__{pairing_window: %{rounds: rounds} = window} = state),
@@ -2229,19 +2286,22 @@ defmodule UniversalProxy.Audio.Input.Source do
     %{cancel_pairing_attempt_timer(cancel_pairing_timer(state)) | pairing: nil}
   end
 
-  # An activation without `pairing` ends any attempt or held offer: the client
-  # abandons it, discarding all pairing state (`pairing.md` "Entering and
-  # leaving pairing").
-  defp leave_pairing(%__MODULE__{pairing: nil, last_pairing_params: nil} = state), do: state
-
+  # An activation without `pairing`, or a re-handshake, ends any attempt or held
+  # offer: the client abandons it, discarding all pairing state (`pairing.md`
+  # "Entering and leaving pairing"). That includes the `:pairing_required` left
+  # by a failed attempt, which holds no offer of its own.
   defp leave_pairing(state) do
     if state.pairing, do: notify(state, {:pairing_failed, :cancelled})
+    left? = state.fsm == :pairing_required
 
-    %{
+    state = %{
       cancel_consent_wait_timer(discard_pairing(state))
       | last_pairing_params: nil,
-        fsm: if(state.fsm == :pairing_required, do: :awaiting_activate, else: state.fsm)
+        fsm: if(left?, do: :awaiting_activate, else: state.fsm)
     }
+
+    if left?, do: notify(state, :pairing_left)
+    state
   end
 
   defp cancel_pairing_attempt_timer(%__MODULE__{pairing_attempt_timer: nil} = state), do: state
@@ -2254,7 +2314,10 @@ defmodule UniversalProxy.Audio.Input.Source do
   defp arm_pairing_timer(state) do
     state = cancel_pairing_timer(state)
     {gen, state} = next_timer_gen(state)
-    timer = Process.send_after(self(), {:pairing_timeout, gen}, state.pairing_timeout_ms)
+
+    timer =
+      Process.send_after(self(), {:pairing_timeout, gen}, state.pairing_timing.attempt_timeout)
+
     %{state | pairing_timer: timer, pairing_timer_gen: gen}
   end
 
@@ -2270,10 +2333,14 @@ defmodule UniversalProxy.Audio.Input.Source do
   defp resolve_pairing_step({:error, reason, state}), do: {:noreply, fail(state, reason)}
 
   # The record keying this session (if any) is the one eviction must spare.
+  # A `GenServer.call` exit carries the call's arguments, the new PSK among
+  # them, and the reason is logged and shown on the Audio tab: keep only an
+  # atom reason.
   defp save_pairing(state, attrs) do
     Store.save_pairing(state.store, state.key, attrs, protect: state.conn.record_id)
   catch
-    :exit, reason -> {:error, {:store_unavailable, reason}}
+    :exit, {reason, _call} when is_atom(reason) -> {:error, {:store_unavailable, reason}}
+    :exit, _reason -> {:error, :store_unavailable}
   end
 
   # -- Re-handshake --
@@ -2321,9 +2388,13 @@ defmodule UniversalProxy.Audio.Input.Source do
   # an old-key message unanswered — and the activation starts a fresh one.
   #
   # Any pairing attempt or held offer ends (its consent-wait timer must not
-  # fire into the re-keyed session). A session that drops below trust `user`
-  # stops capturing at once; its `client-stream/end` waits for the activation
-  # (`end_stream/1`).
+  # fire into the re-keyed session), and so does the silent discard after our
+  # own `pair/abort`: pairing messages the server sent before Noise message 1
+  # have all arrived ahead of it, and after it the server may send nothing but
+  # the handshake and `server/activate` (`connection.md` "Re-handshake"), so a
+  # pairing message now is a protocol error. A session that drops below trust
+  # `user` stops capturing at once; its `client-stream/end` waits for the
+  # activation (`end_stream/1`).
   defp swap_session(state, session, category, record_id) do
     downgrade? = state.trust == :user and trust_level(category) != :user
     state = state |> cancel_time_timer() |> drop_time_burst() |> leave_pairing()
@@ -2335,7 +2406,7 @@ defmodule UniversalProxy.Audio.Input.Source do
         psk_category: category,
         trust: trust_level(category),
         pairing_index: 0,
-        conn: %{state.conn | rekeying: true, record_id: record_id}
+        conn: %{state.conn | rekeying: true, record_id: record_id, pairing_discard: false}
     }
 
     if downgrade?, do: end_stream(state), else: state
