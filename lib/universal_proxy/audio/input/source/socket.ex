@@ -14,7 +14,12 @@ defmodule UniversalProxy.Audio.Input.Source.Socket do
   Sent to the `Source` (its pid comes in via `init/1`'s options):
 
       {:sendspin_ws_open, socket_pid}
-      {:sendspin_ws_in, socket_pid, :text | :binary, data}
+      {:sendspin_ws_in, socket_pid, :text | :binary, data, received_us}
+
+  `received_us` is `System.monotonic_time(:microsecond)` read as the
+  websocket delivers the message, before the mailbox hop and decryption:
+  the client receive time `messaging.md` "Receive timestamps" requires
+  (the `T4` of a `server/time` reply).
 
   Accepted from the `Source`:
 
@@ -38,7 +43,8 @@ defmodule UniversalProxy.Audio.Input.Source.Socket do
 
   @impl WebSock
   def handle_in({data, opcode: opcode}, state) do
-    send(state.source, {:sendspin_ws_in, self(), opcode, data})
+    received_us = System.monotonic_time(:microsecond)
+    send(state.source, {:sendspin_ws_in, self(), opcode, data, received_us})
     {:ok, state}
   end
 
