@@ -222,15 +222,10 @@ defmodule UniversalProxy.Audio.Input.Source do
       nothing: the challenger is parked, the incumbent is probed for liveness
       (a `client/time` round trip), and the challenger is promoted only if the
       incumbent fails that probe. Accepts are also rate-limited per source.
-      A displaced incumbent whose activities include `pairing` (a held offer,
-      or one whose attempt just ended) is sent `pair/abort`
-      `concurrent_attempt` before the close (`connection.md` "Multiple
-      servers"); a pairing attempt in progress is never displaced. The
-      challenger itself never hears `concurrent_attempt`: rc2 sends it to a
-      *rejected activation*, but this source runs one Noise handshake and one
-      session at a time, so a challenger is parked or refused before its
-      handshake and has neither an activation to reject nor a session to
-      carry an encrypted `pair/abort`. It is closed without a message.
+      A displaced incumbent whose activities include `pairing` is sent
+      `pair/abort` `concurrent_attempt` before the close; a pairing attempt in
+      progress is never displaced. A parked or refused challenger is closed
+      without a message: it has no Noise session to carry one.
     * **No outbound fragmentation.** Every message we send is far below the
       65535-byte Noise transport limit (a 20 ms PCM frame is 3,849 bytes), so
       we only *decode* fragments (type 1, via `Wire.Reassembler`), never emit
@@ -841,19 +836,26 @@ defmodule UniversalProxy.Audio.Input.Source do
         %{liveness_gen: gen, parked_socket: pid} = state
       )
       when not is_nil(gen) and is_pid(pid) do
-    Logger.info(
-      "Audio.Input.Source #{inspect(state.key)} incumbent failed liveness probe; " <>
-        "promoting the parked connection"
-    )
+    if pairing_in_progress?(state) do
+      # Never displace a pairing attempt in progress. Its own pair-init cancels
+      # the probe, so this is defensive: drop the expired timer so the
+      # challenger is re-probed once the attempt resolves (`maybe_probe_parked/1`).
+      {:noreply, cancel_liveness_timer(state)}
+    else
+      Logger.info(
+        "Audio.Input.Source #{inspect(state.key)} incumbent failed liveness probe; " <>
+          "promoting the parked connection"
+      )
 
-    {^pid, state} = take_parked(state)
+      {^pid, state} = take_parked(state)
 
-    state =
-      state
-      |> displace_incumbent(:liveness_failed)
-      |> tap(&notify(&1, :disconnected))
+      state =
+        state
+        |> displace_incumbent(:liveness_failed)
+        |> tap(&notify(&1, :disconnected))
 
-    {:noreply, adopt_socket(state, pid)}
+      {:noreply, adopt_socket(state, pid)}
+    end
   end
 
   # Stale or superseded probe timeout, or one with no challenger still parked:
@@ -1117,9 +1119,22 @@ defmodule UniversalProxy.Audio.Input.Source do
   # `server/activate`, and between a re-handshake and the activation that
   # follows it, the client sends nothing but the handshake. A pairing attempt
   # in progress never reaches here (`pairing_in_progress?/1`).
+  #
+  # The test is the declared activity, not a live offer, as in aiosendspin's
+  # client (`is_pairing`): an abort for an attempt the server already ended,
+  # or after our own abort, has no effect (`pairing.md` `pair/abort`).
   defp displace_incumbent(state, reason) do
     if displaced_pairing?(state.conn) do
-      _ = send_json(state, Wire.encode_pair_abort(:concurrent_attempt))
+      case send_json(state, Wire.encode_pair_abort(:concurrent_attempt)) do
+        :ok ->
+          :ok
+
+        {:error, error} ->
+          Logger.debug(
+            "Audio.Input.Source #{inspect(state.key)} could not send pair/abort " <>
+              "concurrent_attempt to a displaced connection: #{inspect(error)}"
+          )
+      end
     end
 
     teardown_connection(state, reason)

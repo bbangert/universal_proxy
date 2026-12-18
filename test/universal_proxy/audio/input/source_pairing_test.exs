@@ -99,9 +99,31 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
     end
   end
 
+  # Everything the stand-in `challenger` was sent, in order, once the source
+  # has handled every message before this call. The stand-in relays a probe of
+  # ours behind the source's messages, so its echo marks the end.
+  defp drain_challenger!(source, challenger) do
+    _ = :sys.get_state(source)
+    ref = make_ref()
+    send(challenger, {:drained, ref})
+    collect_challenger(challenger, ref, [])
+  end
+
+  defp collect_challenger(challenger, ref, acc) do
+    receive do
+      {:challenger, ^challenger, {:drained, ^ref}} -> Enum.reverse(acc)
+      {:challenger, ^challenger, message} -> collect_challenger(challenger, ref, [message | acc])
+    after
+      2_000 -> flunk("the challenger stand-in did not relay its probe")
+    end
+  end
+
   defp pair_abort_reasons(frames) do
     for {:json, "pair/abort", %{"reason" => reason}} <- frames, do: reason
   end
+
+  defp time?(frame), do: match?({:json, "client/time", _payload}, frame)
+  defp pending?(frame), do: match?({:json, "client/pair-pending", _payload}, frame)
 
   defp await_pin! do
     assert_receive {:source_event, @key, {:pairing_pin, pin}}, 2_000
@@ -720,25 +742,40 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
       assert_receive {:source_event, @key, :connected}, 2_000
 
       # A displaced pairing connection hears `pair/abort` `concurrent_attempt`
-      # as the last frame before the close (`connection.md` "Multiple servers").
-      {frames, _peer} = Peer.await_close!(peer)
+      # once, as the last frame before the close (`connection.md` "Multiple
+      # servers").
+      {frames, {1000, _reason}, _peer} = Peer.await_close!(peer)
       assert List.last(frames) == {:json, "pair/abort", %{"reason" => "concurrent_attempt"}}
       assert pair_abort_reasons(frames) == ["concurrent_attempt"]
+      assert Enum.all?(Enum.drop(frames, -1), &(time?(&1) or pending?(&1)))
 
-      # The promoted challenger is a live connection: client/init flows and it can
-      # complete a fresh handshake and be offered pairing itself.
-      challenger = Peer.handshake!(challenger)
-      challenger = Peer.hello!(challenger)
-      {_hello, _challenger} = Peer.await_json!(challenger, "client/hello")
+      # The promoted challenger is a live connection that hears nothing meant for
+      # the displaced one: client/init flows, it completes a fresh handshake and
+      # can be offered pairing itself.
+      challenger = challenger |> Peer.handshake!() |> Peer.hello!()
+      {_hello, challenger} = Peer.await_json!(challenger, "client/hello")
+
+      _challenger =
+        challenger |> Peer.barrier!(source, answer_time: false) |> Peer.assert_no_stray!()
+
       assert Source.status(source) == :awaiting_activate
+
+      # One disconnect, and no pairing failure: nothing was attempted.
+      refute_received {:source_event, @key, :disconnected}
+      refute_received {:source_event, @key, {:pairing_failed, _reason}}
+      refute_received {:source_event, @key, {:pairing_pin, _pin}}
     end
 
     test "a dead pairing incumbent yields to a challenger once the attempt times out", ctx do
-      # Short pairing + probe windows so the test doesn't wait the production
-      # defaults. The dead exchange is bounded by the pairing timeout, NOT the
-      # liveness probe (which is withheld while an exchange is active so a slow
-      # human PIN entry can't be mistaken for a dead incumbent).
-      {source, port} = start_source!(ctx, pairing_timeout_ms: 100, incumbent_probe_ms: 100)
+      # Every timer is delivered by hand, so the path taken never depends on
+      # how long a connect takes.
+      {source, port} =
+        start_source!(ctx,
+          pairing_timeout_ms: @no_reply_timeout,
+          incumbent_probe_ms: @no_reply_timeout,
+          time_reply_timeout_ms: @no_reply_timeout
+        )
+
       {_hello, peer} = connect_hello!(port)
       :ok = Source.allow_pairing(source)
       {1, peer} = offer_pairing!(peer)
@@ -747,46 +784,232 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
       # The pairing incumbent goes silent mid-exchange (half-open TCP: the MA
       # container restarted). A concurrent connection is parked WITHOUT arming the
       # promote-on-silence probe, so it does not tear the (possibly live) exchange
-      # down. Only once the attempt itself times out — leaving an unprotected held
-      # offer — does the still-parked challenger probe the now-silent incumbent
-      # and get promoted, rather than deadlocking behind a dead pairing socket.
-      challenger = Peer.connect!(port)
+      # down.
+      challenger =
+        port
+        |> Peer.connect!()
+        |> Peer.barrier!(source, answer_time: false)
+        |> Peer.assert_no_stray!()
+
+      assert %{parked_socket: parked, liveness_timer: nil, pairing_timer_gen: attempt_gen} =
+               :sys.get_state(source)
+
+      assert is_pid(parked)
+
+      # Only once the attempt itself times out, leaving a held offer after our
+      # own abort, is the still-parked challenger's incumbent probed.
+      send(source, {:pairing_timeout, attempt_gen})
+
+      assert %{
+               socket: incumbent,
+               parked_socket: ^parked,
+               pairing: nil,
+               liveness_timer: timer,
+               liveness_gen: probe_gen,
+               conn: %{activated: true, pairing_discard: true, activities: activities}
+             } = :sys.get_state(source)
+
+      assert incumbent != parked
+      assert :pairing in activities
+      left = Process.read_timer(timer)
+      assert is_integer(left) and left > 0
+
+      # The probe goes unanswered: the challenger is promoted by the liveness
+      # path, not replaced in on its own open.
+      send(source, {:incumbent_liveness_timeout, probe_gen})
+      assert %{socket: ^parked, parked_socket: nil, liveness_gen: nil} = :sys.get_state(source)
 
       assert_receive {:source_event, @key, {:pairing_failed, :attempt_timeout}}, 2_000
       assert_receive {:source_event, @key, :disconnected}, 2_000
       assert_receive {:source_event, @key, :connected}, 2_000
 
-      # The attempt ended before the displacement, so the incumbent still had
-      # `pairing` in its activities: its own timeout abort is followed by
-      # `concurrent_attempt` as the last frame before the close.
-      {frames, _peer} = Peer.await_close!(peer)
+      # The incumbent still had `pairing` in its activities: its own timeout
+      # abort is followed by `concurrent_attempt` as the last frame before the
+      # close. Anything else it heard is the liveness probe's `client/time`.
+      {frames, {1000, _reason}, _peer} = Peer.await_close!(peer)
       assert List.last(frames) == {:json, "pair/abort", %{"reason" => "concurrent_attempt"}}
       assert pair_abort_reasons(frames) == ["attempt_timeout", "concurrent_attempt"]
+      assert frames |> Enum.reject(&time?/1) |> length() == 2
 
-      # The promoted challenger is a live connection: it gets client/init and can
-      # complete a fresh handshake.
-      challenger = Peer.handshake!(challenger)
-      challenger = Peer.hello!(challenger)
-      {_hello, _challenger} = Peer.await_json!(challenger, "client/hello")
+      # The promoted challenger is a live connection: it gets client/init,
+      # completes a fresh handshake and hears nothing else.
+      challenger = challenger |> Peer.handshake!() |> Peer.hello!()
+      {_hello, challenger} = Peer.await_json!(challenger, "client/hello")
+
+      _challenger =
+        challenger |> Peer.barrier!(source, answer_time: false) |> Peer.assert_no_stray!()
+
       assert Source.status(source) == :awaiting_activate
+
+      # One disconnect and one failure (the timeout's), none for the displacement.
+      refute_received {:source_event, @key, :disconnected}
+      refute_received {:source_event, @key, {:pairing_failed, _reason}}
     end
 
-    test "a displaced connection without the pairing activity hears no pair/abort", ctx do
-      {source, port} = start_source!(ctx)
+    test "a liveness timeout during a pairing attempt never displaces it", ctx do
+      {source, port} = start_source!(ctx, time_reply_timeout_ms: @no_reply_timeout)
+      {_hello, peer} = connect_hello!(port)
+      :ok = Source.allow_pairing(source)
+      {1, peer} = offer_pairing!(peer)
+      pin = await_pin!()
+
+      challenger = open_challenger!(source)
+
+      assert %{parked_socket: ^challenger, liveness_timer: nil, liveness_gen: nil} =
+               :sys.get_state(source)
+
+      # No probe is armed during an attempt, so no timeout can match one today:
+      # force a matching gen to reach the handler's own check.
+      :sys.replace_state(source, &%{&1 | liveness_gen: -1})
+      send(source, {:incumbent_liveness_timeout, -1})
+
+      assert %{socket: socket, parked_socket: ^challenger, liveness_gen: nil, pairing: pairing} =
+               :sys.get_state(source)
+
+      assert is_pid(socket) and socket != challenger
+      assert %Pairing{} = pairing
+      assert drain_challenger!(source, challenger) == []
+      peer = peer |> Peer.barrier!(source) |> Peer.assert_no_stray!()
+      refute_received {:source_event, @key, :disconnected}
+
+      # The attempt completes; its first frame drops the challenger.
+      peer = peer |> Peer.submit_pin!(pin) |> Peer.serve_pair_auth!()
+      {_psk, _peer} = Peer.serve_pair_finalize!(peer)
+      assert_receive {:source_event, @key, :paired}, 2_000
+      assert drain_challenger!(source, challenger) == [{:sendspin_ws_close, :discarded}]
+      refute_received {:source_event, @key, :disconnected}
+    end
+
+    test "a displaced connection without the pairing activity hears nothing", ctx do
+      {source, port} = start_source!(ctx, time_reply_timeout_ms: @no_reply_timeout)
       {_hello, peer} = connect_hello!(port)
 
       # An idle Sentinel activation: trust `none`, activated, no `pairing`.
+      # (Any other activity needs unpaired access at trust `none`; the trusted
+      # test below covers `playback`.)
       peer = Peer.activate!(peer, roles: [], activities: [])
-      peer = Peer.barrier!(peer, source)
+      peer = peer |> Peer.barrier!(source) |> Peer.assert_no_stray!(["client/time"])
+      assert %{conn: %{activated: true}} = :sys.get_state(source)
 
       challenger = Peer.connect!(port)
       assert_receive {:source_event, @key, :disconnected}, 2_000
       assert_receive {:source_event, @key, :connected}, 2_000
 
-      {frames, _peer} = Peer.await_close!(peer)
-      assert pair_abort_reasons(frames) == []
+      # Only the idle `client/time` keepalive came before the close.
+      {frames, {1000, _reason}, _peer} = Peer.await_close!(peer)
+      assert Enum.all?(frames, &time?/1)
 
-      _challenger = Peer.handshake!(challenger)
+      challenger = challenger |> Peer.handshake!() |> Peer.hello!()
+      {_hello, challenger} = Peer.await_json!(challenger, "client/hello")
+
+      _challenger =
+        challenger |> Peer.barrier!(source, answer_time: false) |> Peer.assert_no_stray!()
+    end
+
+    test "a displaced connection before its first activation hears nothing", ctx do
+      {source, port} = start_source!(ctx)
+      {_hello, peer} = connect_hello!(port)
+      peer = peer |> Peer.barrier!(source, answer_time: false) |> Peer.assert_no_stray!()
+      assert %{conn: %{activated: false}} = :sys.get_state(source)
+
+      challenger = Peer.connect!(port)
+      assert_receive {:source_event, @key, :disconnected}, 2_000
+      assert_receive {:source_event, @key, :connected}, 2_000
+
+      assert {[], {1000, _reason}, _peer} = Peer.await_close!(peer)
+
+      challenger = challenger |> Peer.handshake!() |> Peer.hello!()
+      {_hello, _challenger} = Peer.await_json!(challenger, "client/hello")
+    end
+
+    test "a declined held offer displaced after our own abort hears concurrent_attempt too",
+         ctx do
+      {source, port} = start_source!(ctx, time_reply_timeout_ms: @no_reply_timeout)
+      {_hello, peer} = connect_hello!(port)
+
+      peer =
+        Peer.activate!(peer, roles: [], activities: ["pairing"], pairing: @pairing_params)
+
+      assert_receive {:source_event, @key, {:pairing_required, _params}}, 2_000
+      peer = Peer.barrier!(peer, source)
+
+      # The consent wait expires: we abort the held offer ourselves and discard
+      # the server's in-flight pairing frames until its next activation, whose
+      # activities still include `pairing`.
+      %{consent_wait_gen: gen} = :sys.get_state(source)
+      send(source, {:consent_wait_timeout, gen})
+      assert_receive {:source_event, @key, :pairing_declined}, 2_000
+
+      assert %{fsm: :awaiting_activate, conn: %{pairing_discard: true, activities: activities}} =
+               :sys.get_state(source)
+
+      assert :pairing in activities
+
+      # The abort is keyed on the declared activity, as aiosendspin's client
+      # does; a second one for an attempt the server already ended has no
+      # effect there (`pairing.md` `pair/abort`).
+      _challenger = Peer.connect!(port)
+      assert_receive {:source_event, @key, :disconnected}, 2_000
+      assert_receive {:source_event, @key, :connected}, 2_000
+
+      {frames, {1000, _reason}, _peer} = Peer.await_close!(peer)
+      assert List.last(frames) == {:json, "pair/abort", %{"reason" => "concurrent_attempt"}}
+      assert pair_abort_reasons(frames) == ["user_cancelled", "concurrent_attempt"]
+      assert frames |> Enum.reject(&(time?(&1) or pending?(&1))) |> length() == 2
+    end
+
+    test "a trusted incumbent that fails the liveness probe is closed without a message",
+         ctx do
+      {source, port} =
+        start_source!(ctx,
+          incumbent_probe_ms: @no_reply_timeout,
+          time_reply_timeout_ms: @no_reply_timeout
+        )
+
+      psk = Pairing.generate_psk()
+
+      :ok =
+        Store.save_pairing(ctx.store, @key, %{
+          psk: psk,
+          psk_id: Pairing.psk_id_for(psk),
+          psk_category: :long_term,
+          server_id: Peer.default_server_id()
+        })
+
+      {_hello, peer} = connect_hello!(port, psk: psk)
+
+      peer =
+        peer |> Peer.activate!(roles: [], activities: ["playback"]) |> Peer.barrier!(source)
+
+      assert %{trust: :user, conn: %{activated: true, activities: [:playback]}} =
+               :sys.get_state(source)
+
+      # A trust-`user` session cannot hold the `pairing` activity (one offered
+      # it is closed `unauthorized`), so displacing it sends no `pair/abort`:
+      # the parked challenger is promoted only when the probe goes unanswered.
+      challenger =
+        port
+        |> Peer.connect!()
+        |> Peer.barrier!(source, answer_time: false)
+        |> Peer.assert_no_stray!()
+
+      assert %{parked_socket: parked, liveness_gen: gen} = :sys.get_state(source)
+      assert is_pid(parked) and is_integer(gen)
+
+      send(source, {:incumbent_liveness_timeout, gen})
+      assert_receive {:source_event, @key, :disconnected}, 2_000
+      assert_receive {:source_event, @key, :connected}, 2_000
+
+      {frames, {1000, _reason}, _peer} = Peer.await_close!(peer)
+      assert Enum.all?(frames, &time?/1)
+
+      challenger = challenger |> Peer.handshake!() |> Peer.hello!()
+      {_hello, challenger} = Peer.await_json!(challenger, "client/hello")
+
+      _challenger =
+        challenger |> Peer.barrier!(source, answer_time: false) |> Peer.assert_no_stray!()
+
+      refute_received {:source_event, @key, :disconnected}
     end
 
     test "a held offer displaced between a re-handshake and its activation hears nothing",
@@ -799,18 +1022,22 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
         Peer.activate!(peer, roles: [], activities: ["pairing"], pairing: @pairing_params)
 
       {_message, peer} = Peer.await_pair_pending!(peer)
+      {_earlier, peer} = Peer.take_stray(peer)
 
       # After Noise message 1 the client sends nothing but the handshake until
       # the next `server/activate`, so a displacement in that gap is silent even
-      # though the last activation declared `pairing`.
+      # though the last activation declared `pairing`. `client/time` sent before
+      # message 1 is tolerated; once message 2 is in, the barrier does not
+      # answer one, so any later frame would show up below.
       peer = Peer.rehandshake!(peer, pairing_psk, category: :pairing, tolerate_time: true)
-      assert %{conn: %{rekeying: true}} = :sys.get_state(source)
+      peer = Peer.barrier!(peer, source, answer_time: false)
+      assert %{conn: %{rekeying: true, activities: activities}} = :sys.get_state(source)
+      assert :pairing in activities
 
       _challenger = Peer.connect!(port)
       assert_receive {:source_event, @key, :disconnected}, 2_000
 
-      {frames, _peer} = Peer.await_close!(peer)
-      assert frames == []
+      assert {[], {1000, _reason}, _peer} = Peer.await_close!(peer)
     end
 
     test "a challenger during a pairing attempt is closed without a message", ctx do
@@ -825,17 +1052,21 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
       # the close. A second one while the first is parked is refused the same way.
       first = open_challenger!(source)
       second = open_challenger!(source)
-      assert_receive {:challenger, ^second, {:sendspin_ws_close, :busy}}, 2_000
+      assert drain_challenger!(source, second) == [{:sendspin_ws_close, :busy}]
+      assert drain_challenger!(source, first) == []
       assert %{parked_socket: ^first} = :sys.get_state(source)
 
       # The incumbent's attempt is untouched: it hears no `concurrent_attempt`
       # and completes; its first pairing frame drops the parked challenger.
       peer = peer |> Peer.barrier!(source) |> Peer.assert_no_stray!()
       peer = peer |> Peer.submit_pin!(pin) |> Peer.serve_pair_auth!()
-      {_psk, _peer} = Peer.serve_pair_finalize!(peer)
+      {psk, _peer} = Peer.serve_pair_finalize!(peer)
       assert_receive {:source_event, @key, :paired}, 2_000
-      assert_receive {:challenger, ^first, {:sendspin_ws_close, :discarded}}, 2_000
-      refute_received {:challenger, _pid, {:sendspin_ws_push, _frames}}
+      assert [%{psk: ^psk}] = records(ctx.store)
+
+      assert drain_challenger!(source, first) == [{:sendspin_ws_close, :discarded}]
+      assert drain_challenger!(source, second) == []
+      refute_received {:source_event, @key, :disconnected}
     end
 
     test "a server pair/abort concurrent_attempt ends the attempt without an echo", ctx do
@@ -843,11 +1074,14 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
       {_hello, peer} = connect_hello!(port)
       :ok = Source.allow_pairing(source)
       {1, peer} = offer_pairing!(peer)
+      _pin = await_pin!()
 
       # A client-only reason (`pairing.md` `pair/abort`): taken like any other
       # peer abort; the source answers with no `pair/abort` of its own.
       peer = Peer.abort_pairing!(peer, "concurrent_attempt")
 
+      # `pairing_failed` is the event that clears the shown PIN; the source
+      # keeps none.
       assert_receive {:source_event, @key, {:pairing_failed, {:peer_abort, :concurrent_attempt}}},
                      2_000
 
@@ -855,6 +1089,8 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
       {frames, _peer} = Peer.take_stray(peer)
       assert pair_abort_reasons(frames) == []
       assert Source.status(source) == :pairing_required
+      assert %{pairing: nil} = :sys.get_state(source)
+      refute_received {:source_event, @key, :disconnected}
     end
 
     test "a paired reconnect uses the stored PSK, lands at trust user and never pairs", ctx do
