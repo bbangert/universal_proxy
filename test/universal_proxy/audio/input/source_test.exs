@@ -2735,23 +2735,73 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
       assert %{fsm: :awaiting_server_hello, conn: %{bring_up: ^armed}} = :sys.get_state(source)
     end
 
-    # A challenger parked behind a trust-`user` incumbent is not adopted, so it
-    # gets no timer of its own: the incumbent's stays armed, and when it fires
-    # the parked challenger is discarded with the incumbent.
-    test "a parked challenger arms no timer and goes with the incumbent", ctx do
+    # The client may send nothing but `client/goodbye` before the first
+    # `server/activate`, so a challenger cannot make the source probe a
+    # provisional incumbent; the incumbent's activation proves it alive and
+    # drops the challenger, as any inbound frame does.
+    test "a challenger before the first activation sends no liveness probe", ctx do
       {source, peer} = bring_up!(ctx, incumbent_probe_ms: @no_reply_timeout)
-      %{conn: %{bring_up: {_timer, gen} = armed}} = :sys.get_state(source)
+      %{conn: %{bring_up: armed}} = :sys.get_state(source)
 
       challenger = open_challenger!(source)
       ref = Process.monitor(challenger)
-      assert %{parked_socket: ^challenger, conn: %{bring_up: ^armed}} = :sys.get_state(source)
+      peer = peer |> Peer.barrier!(source, answer_time: false) |> Peer.assert_no_stray!()
+
+      assert %{
+               parked_socket: ^challenger,
+               liveness_timer: nil,
+               time_sync: %{burst: nil},
+               conn: %{activated: false, bring_up: ^armed}
+             } = :sys.get_state(source)
+
+      _peer =
+        peer
+        |> Peer.activate!(roles: [], activities: [])
+        |> Peer.barrier!(source)
+        |> Peer.assert_no_stray!(["client/time"])
+
+      assert_receive {:DOWN, ^ref, :process, ^challenger, _reason}, 2_000
+      refute_received {:source_event, @key, :disconnected}
+      refute_received {:source_event, @key, {:error, _}}
+
+      assert %{parked_socket: nil, liveness_timer: nil, conn: %{activated: true}} =
+               :sys.get_state(source)
+    end
+
+    # A challenger parked behind a provisional incumbent is not adopted, so it
+    # gets no timer of its own: the incumbent's stays armed, and when it fires
+    # the challenger takes the slot as a fresh connection.
+    test "a parked challenger arms no timer and is promoted when it fires", ctx do
+      {source, peer} = bring_up!(ctx, incumbent_probe_ms: @no_reply_timeout)
+      %{conn: %{bring_up: {_timer, gen} = armed}} = :sys.get_state(source)
+
+      challenger =
+        source
+        |> Source.port()
+        |> Peer.connect!(psk: peer.psk)
+        |> Peer.barrier!(source, answer_time: false)
+        |> Peer.assert_no_stray!()
+
+      assert %{parked_socket: parked, liveness_timer: nil, conn: %{bring_up: ^armed}} =
+               :sys.get_state(source)
+
+      assert is_pid(parked)
+      _peer = peer |> Peer.barrier!(source, answer_time: false) |> Peer.assert_no_stray!()
 
       send(source, {:bring_up_timeout, gen})
       assert_receive {:source_event, @key, :disconnected}, 2_000
-      assert_receive {:DOWN, ^ref, :process, ^challenger, _reason}, 2_000
+      assert_receive {:source_event, @key, :connected}, 2_000
       refute_received {:source_event, @key, {:error, _}}
       assert Peer.closed?(peer, 2_000)
-      assert %{parked_socket: nil, fsm: :listening} = :sys.get_state(source)
+
+      assert %{socket: ^parked, parked_socket: nil, conn: %{bring_up: {_timer2, new_gen}}} =
+               :sys.get_state(source)
+
+      assert new_gen != gen
+
+      challenger = challenger |> Peer.handshake!() |> Peer.hello!()
+      {_hello, _challenger} = Peer.await_json!(challenger, "client/hello")
+      assert Source.status(source) == :awaiting_activate
     end
   end
 

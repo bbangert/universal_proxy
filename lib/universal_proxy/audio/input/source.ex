@@ -733,17 +733,22 @@ defmodule UniversalProxy.Audio.Input.Source do
 
   # The connection did not reach its first `server/activate` in time. The spec
   # makes this an ordinary drop, not a protocol error: no error event, so the
-  # input card does not show one while the server redials.
+  # input card does not show one while the server redials. A challenger parked
+  # behind it (never probed, see `probe_incumbent/1`) takes the slot.
   def handle_info({:bring_up_timeout, gen}, %{conn: %{bring_up: {_timer, gen}}} = state) do
     Logger.info(
       "Audio.Input.Source #{inspect(state.key)} dropping a connection that sent no " <>
         "server/activate within #{@bring_up_timeout_ms}ms"
     )
 
-    state = teardown_connection(state, :bring_up_timeout)
+    {parked, state} = take_parked(state)
 
-    notify(state, :disconnected)
-    {:noreply, state}
+    state =
+      state
+      |> teardown_connection(:bring_up_timeout)
+      |> tap(&notify(&1, :disconnected))
+
+    {:noreply, if(parked, do: adopt_socket(state, parked), else: state)}
   end
 
   def handle_info({:bring_up_timeout, _gen}, state), do: {:noreply, state}
@@ -773,15 +778,7 @@ defmodule UniversalProxy.Audio.Input.Source do
         "promoting the parked connection"
     )
 
-    if state.parked_monitor, do: Process.demonitor(state.parked_monitor, [:flush])
-
-    state = %{
-      state
-      | parked_socket: nil,
-        parked_monitor: nil,
-        liveness_timer: nil,
-        liveness_gen: nil
-    }
+    {^pid, state} = take_parked(state)
 
     state =
       state
@@ -1060,8 +1057,14 @@ defmodule UniversalProxy.Audio.Input.Source do
   # Promoting on that silence would tear down a live pairing. Park the challenger
   # and let the exchange bound itself (pairing timeout / socket close);
   # `maybe_probe_parked/1` re-probes once the exchange resolves.
+  #
+  # Nor is a provisional incumbent (no first `server/activate` yet) probed: the
+  # client may send nothing but `client/goodbye` before that activation, and the
+  # `server/time` reply would be out of sequence and close the connection. Its
+  # next inbound frame (the activation) proves it alive as usual, and the
+  # bring-up timer bounds the wait, promoting the challenger if it fires.
   defp probe_incumbent(state) do
-    if pairing_in_progress?(state) do
+    if not state.conn.activated or pairing_in_progress?(state) do
       state
     else
       state |> probe_time() |> arm_liveness_timer()
@@ -1110,6 +1113,16 @@ defmodule UniversalProxy.Audio.Input.Source do
 
   defp incumbent_alive(state) do
     state |> cancel_liveness_timer() |> drop_parked()
+  end
+
+  # Detach the parked challenger (if any) for promotion, so the incumbent's
+  # teardown does not discard it.
+  defp take_parked(%__MODULE__{parked_socket: nil} = state), do: {nil, state}
+
+  defp take_parked(%__MODULE__{parked_socket: pid, parked_monitor: monitor} = state) do
+    if monitor, do: Process.demonitor(monitor, [:flush])
+    state = cancel_liveness_timer(state)
+    {pid, %{state | parked_socket: nil, parked_monitor: nil}}
   end
 
   defp drop_parked(%__MODULE__{parked_socket: nil} = state), do: state
