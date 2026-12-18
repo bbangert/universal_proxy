@@ -643,7 +643,7 @@ defmodule UniversalProxy.Sendspin.Wire do
 
   defp parse_server_hello_payload(payload) do
     with {:ok, name} <- fetch_string(payload, "name"),
-         :ok <- check_bytes("name", name, @max_name_bytes),
+         :ok <- check_name_bytes("name", name),
          {:ok, languages} <- parse_optional_languages(payload),
          {:ok, source_support} <- parse_optional_server_source_support(payload) do
       {:ok, %{name: name, languages: languages, source_v1_support: source_support}}
@@ -715,7 +715,7 @@ defmodule UniversalProxy.Sendspin.Wire do
   def encode_client_hello(fields) when is_map(fields) do
     payload =
       %{}
-      |> Map.put("name", fields |> Map.fetch!(:name) |> truncate_utf8(@max_name_bytes))
+      |> Map.put("name", fields |> Map.fetch!(:name) |> truncate_name())
       |> maybe_put("device_info", fields |> Map.get(:device_info) |> encode_device_info())
       |> Map.put("supported_roles", Map.fetch!(fields, :supported_roles))
       |> Map.put(
@@ -760,7 +760,7 @@ defmodule UniversalProxy.Sendspin.Wire do
     |> Enum.map(&{&1, Map.get(info, &1)})
     |> Enum.reject(fn {_key, value} -> is_nil(value) end)
     |> Map.new(fn {key, value} ->
-      {Atom.to_string(key), truncate_utf8(value, @max_name_bytes)}
+      {Atom.to_string(key), truncate_name(value)}
     end)
   end
 
@@ -1008,7 +1008,7 @@ defmodule UniversalProxy.Sendspin.Wire do
   defp encode_client_state_client(%{supported_commands: commands, name: name}) do
     %{
       "supported_commands" => Enum.map(commands, &encode_extra_command/1),
-      "name" => truncate_utf8(name, @max_name_bytes)
+      "name" => truncate_name(name)
     }
   end
 
@@ -1020,7 +1020,7 @@ defmodule UniversalProxy.Sendspin.Wire do
 
     %{"signal" => encode_signal(signal)}
     |> maybe_put("supported_commands", encode_source_commands(commands))
-    |> maybe_put("name", name && truncate_utf8(name, @max_name_bytes))
+    |> maybe_put("name", name && truncate_name(name))
   end
 
   # The source object's list is absent, not empty, when it accepts none.
@@ -1049,7 +1049,7 @@ defmodule UniversalProxy.Sendspin.Wire do
       client when is_map(client) ->
         with {:ok, commands} <- fetch_string_list(client, "supported_commands"),
              {:ok, name} <- fetch_string(client, "name"),
-             :ok <- check_bytes("client.name", name, @max_name_bytes) do
+             :ok <- check_name_bytes("client.name", name) do
           {:ok, %{supported_commands: decode_extra_commands(commands), name: name}}
         end
 
@@ -1095,7 +1095,7 @@ defmodule UniversalProxy.Sendspin.Wire do
         {:ok, nil}
 
       name when is_binary(name) ->
-        with :ok <- check_bytes("source.name", name, @max_name_bytes), do: {:ok, name}
+        with :ok <- check_name_bytes("source.name", name), do: {:ok, name}
 
       _other ->
         {:error, {:invalid_field, "source.name"}}
@@ -1167,7 +1167,7 @@ defmodule UniversalProxy.Sendspin.Wire do
 
       {:ok, "set_name"} ->
         with {:ok, name} <- fetch_string(source, "name"),
-             :ok <- check_bytes("source.name", name, @max_name_bytes) do
+             :ok <- check_name_bytes("source.name", name) do
           {:ok, %{command: :set_name, name: name}}
         end
 
@@ -1725,9 +1725,11 @@ defmodule UniversalProxy.Sendspin.Wire do
     end
   end
 
-  defp check_bytes(field, text, max) do
-    if byte_size(text) <= max, do: :ok, else: {:error, {:out_of_range, field}}
+  defp check_name_bytes(field, text) do
+    if byte_size(text) <= @max_name_bytes, do: :ok, else: {:error, {:out_of_range, field}}
   end
+
+  defp truncate_name(text), do: truncate_utf8(text, @max_name_bytes)
 
   defp maybe_put(map, _key, nil), do: map
   defp maybe_put(map, key, value), do: Map.put(map, key, value)
