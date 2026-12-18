@@ -2773,6 +2773,7 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
     # the challenger takes the slot as a fresh connection.
     test "a parked challenger arms no timer and is promoted when it fires", ctx do
       {source, peer} = bring_up!(ctx, incumbent_probe_ms: @no_reply_timeout)
+      assert_receive {:source_event, @key, :connected}, 2_000
       %{conn: %{bring_up: {_timer, gen} = armed}} = :sys.get_state(source)
 
       challenger =

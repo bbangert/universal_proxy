@@ -722,6 +722,7 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
     test "a challenger during the consent-hold replaces the un-consented held offer", ctx do
       {source, port} = start_source!(ctx)
       {_hello, peer} = connect_hello!(port)
+      assert_receive {:source_event, @key, :connected}, 2_000
 
       # A pairing offer with no consent window open: held in :pairing_required,
       # still trust `none`. The operator has consented to nothing, so this hold
@@ -777,6 +778,7 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
         )
 
       {_hello, peer} = connect_hello!(port)
+      assert_receive {:source_event, @key, :connected}, 2_000
       :ok = Source.allow_pairing(source)
       {1, peer} = offer_pairing!(peer)
       _pin = await_pin!()
@@ -883,6 +885,7 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
     test "a displaced connection without the pairing activity hears nothing", ctx do
       {source, port} = start_source!(ctx, time_reply_timeout_ms: @no_reply_timeout)
       {_hello, peer} = connect_hello!(port)
+      assert_receive {:source_event, @key, :connected}, 2_000
 
       # An idle Sentinel activation: trust `none`, activated, no `pairing`.
       # (Any other activity needs unpaired access at trust `none`; the trusted
@@ -909,6 +912,7 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
     test "a displaced connection before its first activation hears nothing", ctx do
       {source, port} = start_source!(ctx)
       {_hello, peer} = connect_hello!(port)
+      assert_receive {:source_event, @key, :connected}, 2_000
       peer = peer |> Peer.barrier!(source, answer_time: false) |> Peer.assert_no_stray!()
       assert %{conn: %{activated: false}} = :sys.get_state(source)
 
@@ -926,6 +930,7 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
          ctx do
       {source, port} = start_source!(ctx, time_reply_timeout_ms: @no_reply_timeout)
       {_hello, peer} = connect_hello!(port)
+      assert_receive {:source_event, @key, :connected}, 2_000
 
       peer =
         Peer.activate!(peer, roles: [], activities: ["pairing"], pairing: @pairing_params)
@@ -977,6 +982,7 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
         })
 
       {_hello, peer} = connect_hello!(port, psk: psk)
+      assert_receive {:source_event, @key, :connected}, 2_000
 
       peer =
         peer
