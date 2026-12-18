@@ -36,14 +36,18 @@ defmodule UniversalProxyWeb.AudioLive do
   helpers as the outputs above.
 
   Pairing requires an explicit local consent gesture: an "Allow pairing"
-  button opens a time-boxed window on the source (`Audio.Input.allow_pairing/1`)
+  button opens a 5-minute window on the source (`Audio.Input.allow_pairing/1`)
   before it will answer Music Assistant's pairing offer. Once pairing runs, the
   device DISPLAYS the derived PIN and the operator types it into Music
   Assistant — never the other way around. `:pairing` status therefore renders
   one of: the "Allow pairing" button (offer pending, no window), an active
-  "waiting" state (window open), or the PIN (once derived). After a failed
-  attempt the button stays, with a note that Music Assistant has to start
-  pairing again: each of its offers admits one attempt.
+  "waiting" state (window open), or the PIN (once derived). While the window
+  is open, or a PIN shows, a "Cancel pairing" button closes the window and
+  ends the code attempt, clearing the PIN (`Audio.Input.cancel_pairing/1`);
+  if the input server does not answer, an error flash says so. After a
+  failed attempt the "Allow pairing" button stays, with a note that Music
+  Assistant has to start pairing again: each of its offers admits one
+  attempt.
 
   Each input card's "Pairing" disclosure can reveal its Sendspin pairing
   token, read on demand through `Audio.Input.pairing_token/1` exactly like an
@@ -549,6 +553,18 @@ defmodule UniversalProxyWeb.AudioLive do
     {:noreply, socket}
   end
 
+  # Operator cancel gesture: closes the source's open window and ends a code
+  # attempt. The card updates from the source's events; a server too busy to
+  # answer may not have cancelled, so say so rather than look done.
+  def handle_event("cancel_pairing", %{"id" => id}, socket) do
+    with {:ok, key} <- decode_key(id),
+         {:error, :timeout} <- input_facade().cancel_pairing(key) do
+      {:noreply, put_flash(socket, :error, "Could not cancel pairing. Try again.")}
+    else
+      _ -> {:noreply, socket}
+    end
+  end
+
   @impl true
   def handle_info({:sendspin_output_added, output}, socket) do
     card = build_card(output)
@@ -902,6 +918,7 @@ defmodule UniversalProxyWeb.AudioLive do
 
         <div
           :if={@input.status == :pairing and @input.pin}
+          id={"input-pin-#{@id}"}
           class="mt-4 px-3.5 py-3 rounded-md bg-accent-soft text-accent"
         >
           <div class="text-xs font-semibold mb-2">Enter this PIN in Music Assistant</div>
@@ -912,6 +929,7 @@ defmodule UniversalProxyWeb.AudioLive do
              window open → show the active waiting state. --%>
         <button
           :if={@input.status == :pairing and is_nil(@input.pin) and not @pairing_window_active?}
+          id={"input-allow-pairing-#{@id}"}
           type="button"
           phx-click="allow_pairing"
           phx-value-id={@id}
@@ -933,6 +951,7 @@ defmodule UniversalProxyWeb.AudioLive do
 
         <div
           :if={@input.status == :pairing and is_nil(@input.pin) and @pairing_window_active?}
+          id={"input-pairing-waiting-#{@id}"}
           class="mt-4 px-3.5 py-3 rounded-md bg-accent-soft text-accent flex items-center gap-2.5"
         >
           <span class="w-3.5 h-3.5 rounded-full border-2 border-accent border-t-transparent bt-spin">
@@ -941,6 +960,22 @@ defmodule UniversalProxyWeb.AudioLive do
             Pairing allowed — waiting for Music Assistant…
           </div>
         </div>
+
+        <%!-- Pairing can be cancelled while a window is open (waiting for Music
+             Assistant, after it left pairing, or with the PIN showing) and
+             while a PIN shows after the window ran out: an attempt can outlive
+             its window. --%>
+        <button
+          :if={@pairing_window_active? or (@input.status == :pairing and not is_nil(@input.pin))}
+          id={"input-cancel-pairing-#{@id}"}
+          type="button"
+          phx-click="cancel_pairing"
+          phx-value-id={@id}
+          class="mt-2 text-fg-2 text-xs cursor-pointer bg-transparent border-none p-0
+                 hover:text-fg-1"
+        >
+          Cancel pairing
+        </button>
       </div>
 
       <%!-- Home Assistant pairing: at most one output or input at a time --%>

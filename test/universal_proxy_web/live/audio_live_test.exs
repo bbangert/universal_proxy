@@ -1046,6 +1046,11 @@ defmodule UniversalProxyWeb.AudioLiveTest do
         send(Application.get_env(:universal_proxy, :input_token_test_pid), {:regenerate, key})
         Application.get_env(:universal_proxy, :input_action_result, :ok)
       end
+
+      def cancel_pairing(key) do
+        send(Application.get_env(:universal_proxy, :input_token_test_pid), {:cancel_pairing, key})
+        Application.get_env(:universal_proxy, :input_cancel_result, :ok)
+      end
     end
 
     setup do
@@ -1058,6 +1063,7 @@ defmodule UniversalProxyWeb.AudioLiveTest do
         Application.delete_env(:universal_proxy, :input_token_test_pid)
         Application.delete_env(:universal_proxy, :input_token_result)
         Application.delete_env(:universal_proxy, :input_action_result)
+        Application.delete_env(:universal_proxy, :input_cancel_result)
       end)
     end
 
@@ -1081,6 +1087,102 @@ defmodule UniversalProxyWeb.AudioLiveTest do
           %{server_id: @server_b, paired_at: ~U[2026-10-01 10:00:00Z]}
         ]
       })
+    end
+
+    # Mount with one input and put its card in a pairing state.
+    defp mount_pairing_input(conn, patch) do
+      {:ok, view, _html} = live(conn, "/audio")
+
+      Phoenix.PubSub.broadcast(
+        @pubsub,
+        "sendspin:input_added",
+        {:sendspin_input_added, sample_input()}
+      )
+
+      state =
+        Map.merge(
+          %{
+            status: :pairing,
+            connection: :connected,
+            pin: nil,
+            port: 9_928,
+            last_error: nil,
+            pairing_window: nil,
+            awaiting_pairing_offer: false
+          },
+          patch
+        )
+
+      Phoenix.PubSub.broadcast(
+        @pubsub,
+        "sendspin:input_state",
+        {:input_state, @input_key, state}
+      )
+
+      id = encode(@input_key)
+      _ = render(view)
+      {view, id}
+    end
+
+    defp open_window, do: System.system_time(:second) + 300
+    defp expired_window, do: System.system_time(:second) - 1
+
+    test "an offer held with no window offers Allow pairing, not Cancel", %{conn: conn} do
+      {view, id} = mount_pairing_input(conn, %{})
+      assert has_element?(view, "#input-allow-pairing-#{id}")
+      refute has_element?(view, "#input-cancel-pairing-#{id}")
+    end
+
+    test "an open window waiting for Music Assistant offers Cancel", %{conn: conn} do
+      {view, id} = mount_pairing_input(conn, %{pairing_window: open_window()})
+      assert has_element?(view, "#input-pairing-waiting-#{id}")
+      assert has_element?(view, "#input-cancel-pairing-#{id}")
+      refute has_element?(view, "#input-allow-pairing-#{id}")
+    end
+
+    test "a PIN showing offers Cancel, and the click carries the input key", %{conn: conn} do
+      {view, id} = mount_pairing_input(conn, %{pairing_window: open_window(), pin: "482915"})
+      assert has_element?(view, "#input-pin-#{id}")
+
+      view |> element("#input-cancel-pairing-#{id}") |> render_click()
+      assert_received {:cancel_pairing, @input_key}
+      refute has_element?(view, "#flash-error")
+    end
+
+    test "a failed attempt with the window still open keeps Cancel", %{conn: conn} do
+      {view, id} =
+        mount_pairing_input(conn, %{pairing_window: open_window(), awaiting_pairing_offer: true})
+
+      refute has_element?(view, "#input-pin-#{id}")
+      assert has_element?(view, "#input-pairing-waiting-#{id}")
+      assert has_element?(view, "#input-cancel-pairing-#{id}")
+    end
+
+    test "an expired window with no attempt offers Allow pairing, not Cancel", %{conn: conn} do
+      {view, id} = mount_pairing_input(conn, %{pairing_window: expired_window()})
+      assert has_element?(view, "#input-allow-pairing-#{id}")
+      refute has_element?(view, "#input-cancel-pairing-#{id}")
+    end
+
+    test "an attempt still running after its window expired offers Cancel", %{conn: conn} do
+      {view, id} =
+        mount_pairing_input(conn, %{pairing_window: expired_window(), pin: "482915"})
+
+      assert has_element?(view, "#input-pin-#{id}")
+      assert has_element?(view, "#input-cancel-pairing-#{id}")
+
+      view |> element("#input-cancel-pairing-#{id}") |> render_click()
+      assert_received {:cancel_pairing, @input_key}
+    end
+
+    test "a cancel the input server did not answer says so", %{conn: conn} do
+      Application.put_env(:universal_proxy, :input_cancel_result, {:error, :timeout})
+      {view, id} = mount_pairing_input(conn, %{pairing_window: open_window(), pin: "482915"})
+
+      view |> element("#input-cancel-pairing-#{id}") |> render_click()
+      assert_received {:cancel_pairing, @input_key}
+      assert has_element?(view, "#flash-error", "Could not cancel pairing. Try again.")
+      assert has_element?(view, "#input-pin-#{id}")
     end
 
     test "the disclosure starts closed and closing it drops a revealed token", %{conn: conn} do

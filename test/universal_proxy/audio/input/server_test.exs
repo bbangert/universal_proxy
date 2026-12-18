@@ -7,6 +7,7 @@ defmodule UniversalProxy.Audio.Input.ServerTest do
 
   alias UniversalProxy.Audio.Input
   alias UniversalProxy.Audio.Input.{Server, Source, Store}
+  alias UniversalProxy.SendspinSourcePeer, as: Peer
 
   @pubsub UniversalProxy.PubSub
   @store_table :audio_input_server_store_test
@@ -79,10 +80,16 @@ defmodule UniversalProxy.Audio.Input.ServerTest do
     end
 
     def pairings_changed(pid), do: GenServer.cast(pid, :pairings_changed)
+    def cancel_pairing(pid), do: GenServer.cast(pid, :cancel_pairing)
 
     @impl true
     def handle_cast(:pairings_changed, state) do
       record({:pairings_changed, state.key})
+      {:noreply, state}
+    end
+
+    def handle_cast(:cancel_pairing, state) do
+      record({:cancel_pairing, state.key})
       {:noreply, state}
     end
 
@@ -110,6 +117,16 @@ defmodule UniversalProxy.Audio.Input.ServerTest do
     catch
       :exit, _ -> :ok
     end
+  end
+
+  defmodule BareSource do
+    @moduledoc "A source module with no `cancel_pairing/1`."
+    use GenServer, restart: :temporary
+
+    def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
+
+    @impl true
+    def init(_opts), do: {:ok, %{}}
   end
 
   defmodule SourceStubCalls do
@@ -624,6 +641,128 @@ defmodule UniversalProxy.Audio.Input.ServerTest do
                       }}
     end
 
+    test "cancel_pairing/2 reaches the live source, and is :ok without one", %{
+      server: server,
+      source: source
+    } do
+      assert Server.cancel_pairing(server, @usb_key) == :ok
+      # The stub's cast is handled before this call returns.
+      _ = :sys.get_state(source)
+      assert {:cancel_pairing, @usb_key} in SourceStubCalls.calls()
+
+      # An absent input reaches no source and records nothing.
+      assert Server.cancel_pairing(server, {"9-9", 0x1D6B, 0x0105}) == :ok
+      _ = :sys.get_state(source)
+      cancels = Enum.filter(SourceStubCalls.calls(), &match?({:cancel_pairing, _}, &1))
+      assert cancels == [{:cancel_pairing, @usb_key}]
+    end
+
+    test "cancel_pairing/2 is :ok for a source module without cancel_pairing/1", %{
+      store: store
+    } do
+      sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one, name: nil}, id: :bare)
+
+      bare_server =
+        start_supervised!(
+          {Server,
+           name: nil,
+           store: store,
+           enumerate_module: EnumerateStub,
+           start_timer: false,
+           source_supervisor: sup,
+           source_module: BareSource,
+           mdns_module: MdnsStub},
+          id: :bare_server
+        )
+
+      EnumerateStub.set(%{@usb_key => @usb_info})
+      :ok = Server.check_now(bare_server)
+      assert_receive {:sendspin_input_added, _}
+
+      refute function_exported?(BareSource, :cancel_pairing, 1)
+      assert Server.cancel_pairing(bare_server, @usb_key) == :ok
+      assert Process.alive?(bare_server)
+    end
+
+    test "a cancelled window closes and a cancelled attempt clears the PIN without an error", %{
+      source: source
+    } do
+      :ok = SourceStub.emit(source, :connected)
+      assert_receive {:input_state, @usb_key, %{connection: :connected}}
+
+      # An earlier failed attempt left an error on the card.
+      :ok = SourceStub.emit(source, {:pairing_failed, :mcf_mismatch})
+      assert_receive {:input_state, @usb_key, %{last_error: earlier}}
+      assert is_binary(earlier)
+
+      expires = System.system_time(:second) + 300
+      :ok = SourceStub.emit(source, {:pairing_window, expires})
+      assert_receive {:input_state, @usb_key, %{pairing_window: ^expires}}
+
+      :ok = SourceStub.emit(source, {:pairing_pin, "482915"})
+      assert_receive {:input_state, @usb_key, %{status: :pairing, pin: "482915"}}
+
+      # The source reports the operator's cancel as `:user_cancelled`, then
+      # the window closing.
+      :ok = SourceStub.emit(source, {:pairing_failed, :user_cancelled})
+
+      assert_receive {:input_state, @usb_key,
+                      %{
+                        status: :pairing,
+                        pin: nil,
+                        last_error: nil,
+                        awaiting_pairing_offer: true,
+                        pairing_window: ^expires
+                      }}
+
+      :ok = SourceStub.emit(source, {:pairing_window, nil})
+      assert_receive {:input_state, @usb_key, %{pairing_window: nil, pin: nil}}
+
+      # The server then leaves pairing: back to connected-idle.
+      :ok = SourceStub.emit(source, :pairing_left)
+
+      assert_receive {:input_state, @usb_key,
+                      %{status: :waiting, awaiting_pairing_offer: false, pairing_window: nil}}
+    end
+
+    test "cancelling after a failed attempt clears the earlier error", %{
+      server: server,
+      source: source
+    } do
+      :ok = SourceStub.emit(source, {:pairing_failed, :mcf_mismatch})
+      assert_receive {:input_state, @usb_key, %{last_error: earlier}}
+      assert is_binary(earlier)
+
+      expires = System.system_time(:second) + 300
+      :ok = SourceStub.emit(source, {:pairing_window, expires})
+      assert_receive {:input_state, @usb_key, %{pairing_window: ^expires}}
+
+      # The failed attempt used up the source's offer, so it reports only the
+      # window closing.
+      assert Server.cancel_pairing(server, @usb_key) == :ok
+      assert_receive {:input_state, @usb_key, %{last_error: nil, pairing_window: ^expires}}
+      :ok = SourceStub.emit(source, {:pairing_window, nil})
+      assert_receive {:input_state, @usb_key, %{pairing_window: nil, last_error: nil}}
+
+      assert [%{last_error: nil}] = Server.list_inputs(server)
+
+      # An unknown key changes nothing.
+      assert Server.cancel_pairing(server, {"9-9", 0x1D6B, 0x0105}) == :ok
+      refute_receive {:input_state, {"9-9", _, _}, _}, 0
+    end
+
+    test "a window expiring keeps the earlier error", %{source: source} do
+      :ok = SourceStub.emit(source, {:pairing_failed, :mcf_mismatch})
+      assert_receive {:input_state, @usb_key, %{last_error: earlier}}
+
+      expires = System.system_time(:second) + 300
+      :ok = SourceStub.emit(source, {:pairing_window, expires})
+      assert_receive {:input_state, @usb_key, %{pairing_window: ^expires}}
+
+      :ok = SourceStub.emit(source, {:pairing_window, nil})
+      assert_receive {:input_state, @usb_key, %{pairing_window: nil, last_error: ^earlier}}
+    end
+
     test "a held pairing offer surfaces as :pairing, and a declined offer falls back to :waiting",
          %{source: source} do
       :ok = SourceStub.emit(source, :connected)
@@ -864,6 +1003,73 @@ defmodule UniversalProxy.Audio.Input.ServerTest do
       assert Input.pairing_token(@usb_key) == {:error, :unavailable}
       assert Input.unpair(@usb_key, :all) == {:error, :unavailable}
       assert Input.regenerate_pairing_token(@usb_key) == {:error, :unavailable}
+      assert Input.allow_pairing(@usb_key) == :ok
+      assert Input.cancel_pairing(@usb_key) == :ok
+    end
+
+    test "a cancel the input server did not answer in time is an error, not :ok" do
+      timeout = fn -> exit({:timeout, {GenServer, :call, [Server, :cancel, 5_000]}}) end
+      noproc = fn -> exit({:noproc, {GenServer, :call, [Server, :cancel, 5_000]}}) end
+
+      assert Input.cancel_call(timeout) == {:error, :timeout}
+      assert Input.cancel_call(noproc) == :ok
+      assert Input.cancel_call(fn -> :ok end) == :ok
+    end
+  end
+
+  describe "cancel pairing end to end" do
+    test "Input.cancel_pairing/1 aborts a live attempt and clears the card", %{store: store} do
+      # The real `Source` under a real `Server` registered under the façade's
+      # name, in place of the application's own input subtree.
+      :ok = Supervisor.terminate_child(UniversalProxy.Supervisor, Input.Supervisor)
+
+      on_exit(fn ->
+        Supervisor.restart_child(UniversalProxy.Supervisor, Input.Supervisor)
+      end)
+
+      sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one, name: nil}, id: :e2e)
+
+      start_supervised!(
+        {Server,
+         store: store,
+         enumerate_module: EnumerateStub,
+         start_timer: false,
+         source_supervisor: sup,
+         source_module: Source,
+         mdns_module: MdnsStub,
+         port_base: 0},
+        id: :e2e_server
+      )
+
+      EnumerateStub.set(%{@usb_key => @usb_info})
+      :ok = Input.check_now()
+      assert_receive {:sendspin_input_added, _}
+      [{_, source, _, _}] = DynamicSupervisor.which_children(sup)
+
+      peer = source |> Source.port() |> Peer.connect!() |> Peer.handshake!() |> Peer.hello!()
+      {_hello, peer} = Peer.await_json!(peer, "client/hello")
+
+      :ok = Input.allow_pairing(@usb_key)
+      assert_receive {:input_state, @usb_key, %{pairing_window: expires}} when is_integer(expires)
+
+      peer =
+        Peer.activate!(peer,
+          roles: [],
+          activities: ["pairing"],
+          pairing: %{"method" => "dynamic_pairing_code", "format" => "digits"}
+        )
+
+      {1, peer} = Peer.await_pair_init!(peer)
+
+      assert_receive {:input_state, @usb_key, %{status: :pairing, pin: pin}} when is_binary(pin),
+                     2_000
+
+      assert Input.cancel_pairing(@usb_key) == :ok
+      {"user_cancelled", _peer} = Peer.await_pair_abort!(peer)
+
+      assert_receive {:input_state, @usb_key,
+                      %{status: :pairing, pin: nil, last_error: nil, pairing_window: nil}},
+                     2_000
     end
   end
 end

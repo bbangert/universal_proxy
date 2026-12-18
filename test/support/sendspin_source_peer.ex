@@ -505,14 +505,32 @@ defmodule UniversalProxy.SendspinSourcePeer do
   non-pairing frame.
   """
   def serve_pair_finalize!(peer, timeout \\ @default_timeout) do
+    {ack, peer} = await_pair_finalize!(peer, timeout)
+    ack_pair_finalize!(peer, ack)
+  end
+
+  @doc """
+  The first half of `serve_pair_finalize!/2`: verify `client/pair-confirm` and
+  unwrap the PSK from `client/pair-finalize`, but hold back the
+  `server/pair-finalize`, so a test can act while the client waits for it.
+  Returns `{ack, peer}`; pass `ack` to `ack_pair_finalize!/2`.
+  """
+  def await_pair_finalize!(peer, timeout \\ @default_timeout) do
     {confirm, peer} = await_pairing_json!(peer, "client/pair-confirm", timeout)
     {:ok, pairing} = PairingServer.handle(peer.pairing, "client/pair-confirm", confirm)
 
     {finalize, peer} = await_pairing_json!(peer, "client/pair-finalize", timeout)
     {:send, messages, pairing} = PairingServer.handle(pairing, "client/pair-finalize", finalize)
+    {messages, %{peer | pairing: pairing}}
+  end
 
-    peer = send_pairing!(%{peer | pairing: pairing}, messages)
-    {PairingServer.psk(pairing), peer}
+  @doc """
+  Send the `server/pair-finalize` held back by `await_pair_finalize!/2`.
+  Returns `{psk, peer}`.
+  """
+  def ack_pair_finalize!(peer, ack) do
+    peer = send_pairing!(peer, ack)
+    {PairingServer.psk(peer.pairing), peer}
   end
 
   @doc """
