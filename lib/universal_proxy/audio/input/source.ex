@@ -795,6 +795,16 @@ defmodule UniversalProxy.Audio.Input.Source do
 
   def handle_info(:time_tick, state), do: {:noreply, start_time_burst(state)}
 
+  # A reply lost while a pairing exchange is live says nothing about the
+  # server's time replies: no `client/time` may go out until the exchange ends
+  # anyway, so the burst is dropped without counting against the retry delay.
+  def handle_info(
+        {:time_reply_timeout, transmitted},
+        %{pairing: %Pairing{}, time_sync: %{burst: %{pending: transmitted}}} = state
+      ) do
+    {:noreply, state |> drop_time_burst() |> schedule_time_tick(state.time_burst_ms)}
+  end
+
   def handle_info(
         {:time_reply_timeout, transmitted},
         %{time_sync: %{burst: %{pending: transmitted}}} = state
@@ -2220,6 +2230,10 @@ defmodule UniversalProxy.Audio.Input.Source do
 
   defp drop_time_burst(state), do: put_in(state.time_sync.burst, nil)
 
+  # Drop the burst and leave no tick armed: the loop is restarted by the next
+  # activation (`ensure_time_loop/1`, which needs `timer: nil`) or connection.
+  defp stop_time_loop(state), do: state |> cancel_time_timer() |> drop_time_burst()
+
   # The incumbent-liveness probe needs only an exchange in flight: a burst that
   # is running already awaits a reply, otherwise the next burst starts early
   # (the spec bounds only how far apart bursts start).
@@ -2245,14 +2259,14 @@ defmodule UniversalProxy.Audio.Input.Source do
   # decrypt, dropping the connection. `complete_pairing` cancels the timer; this
   # guard closes the queued-tick race the cancel can't.
   defp send_time_request(%__MODULE__{fsm: :awaiting_rehandshake} = state),
-    do: drop_time_burst(state)
+    do: stop_time_loop(state)
 
   # Nor between a re-handshake's Noise message 1 and the activation after it,
   # which starts the next burst.
   defp send_time_request(%__MODULE__{conn: %{rekeying: true}} = state),
-    do: drop_time_burst(state)
+    do: stop_time_loop(state)
 
-  defp send_time_request(%__MODULE__{noise: nil} = state), do: drop_time_burst(state)
+  defp send_time_request(%__MODULE__{noise: nil} = state), do: stop_time_loop(state)
 
   defp send_time_request(state) do
     transmitted = now_us()
@@ -2325,6 +2339,11 @@ defmodule UniversalProxy.Audio.Input.Source do
           ClockFilter.update_measurement(state.filter, measurement, max_error, t4)
 
         nil ->
+          Logger.debug(
+            "Audio.Input.Source #{inspect(state.key)} client/time burst had no sample " <>
+              "with max_error above 0; it fed the clock filter nothing"
+          )
+
           state.filter
       end
 

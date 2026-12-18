@@ -60,8 +60,7 @@ defmodule UniversalProxy.Sendspin.ClockFilter do
     discard would reject every sample on such a clock. On a positive
     clock the two are equivalent.
   * The unbounded initial offset covariance is `nil` rather than
-    infinity (no float infinity on the BEAM); `error/1` returns
-    `:infinity` there.
+    infinity (no float infinity on the BEAM).
   """
 
   @type t :: %__MODULE__{
@@ -231,26 +230,6 @@ defmodule UniversalProxy.Sendspin.ClockFilter do
   def client_time(%__MODULE__{last_update: last_update} = filter, server_us) do
     drift = effective_drift(filter)
     round((server_us - filter.offset + drift * last_update) / (1.0 + drift))
-  end
-
-  @doc """
-  True once the estimate is usable: at least two measurements folded in
-  and a bounded offset covariance (upstream `is_synchronized`).
-  """
-  @spec converged?(t()) :: boolean()
-  def converged?(%__MODULE__{count: count, offset_covariance: covariance}) do
-    count >= 2 and is_float(covariance)
-  end
-
-  @doc """
-  Standard deviation of the offset estimate in µs, or `:infinity`
-  before the first measurement.
-  """
-  @spec error(t()) :: non_neg_integer() | :infinity
-  def error(%__MODULE__{offset_covariance: nil}), do: :infinity
-
-  def error(%__MODULE__{offset_covariance: covariance}) do
-    round(:math.sqrt(max(covariance, 0.0)))
   end
 
   @doc "Current filtered offset estimate in µs."

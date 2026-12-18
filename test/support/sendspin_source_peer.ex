@@ -693,8 +693,19 @@ defmodule UniversalProxy.SendspinSourcePeer do
   Deliver a `server/time` for `payload` straight into `source`'s mailbox as if
   its socket process had received it at `:received_us` (the T4
   `Socket.handle_in/2` stamps), bypassing the websocket. `:server_received`
-  and `:server_transmitted` are the reply's T2/T3. Nothing else may be sent to
-  the source over the websocket meanwhile, as this advances the Noise nonce.
+  and `:server_transmitted` are the reply's T2/T3.
+
+  Two side effects:
+
+    * it bumps `:time_exchanges`, like an answer sent over the websocket, so
+      that counter means "replies the peer produced", not "replies the source
+      handled";
+    * it encrypts under the peer's Noise session, advancing its send nonce.
+      The source decrypts in arrival order, so a frame still in flight over
+      the websocket when this lands would reach it out of nonce order and
+      fail the connection: call it only when nothing sent over the websocket
+      is still unread by the source (e.g. right after the source sent the
+      `client/time` being answered).
   """
   def inject_time_reply!(peer, source, %{"client_transmitted" => transmitted}, opts) do
     body =

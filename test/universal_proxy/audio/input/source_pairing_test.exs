@@ -51,6 +51,9 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
     {pid, port}
   end
 
+  # A `client/time` reply wait no test run outlasts.
+  @no_reply_timeout 60_000
+
   # Connect and get as far as `client/hello`.
   defp connect_hello!(port, opts \\ []) do
     peer = port |> Peer.connect!(opts) |> Peer.handshake!() |> Peer.hello!()
@@ -369,6 +372,61 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
       assert [%{psk: ^psk}] = records(ctx.store)
       assert Source.status(source) == :awaiting_rehandshake
       assert peer.time_exchanges == time_exchanges_before
+    end
+
+    test "a reply timeout during the exchange drops the burst without backoff", ctx do
+      {source, port} =
+        start_source!(ctx, time_burst_ms: 600_000, time_reply_timeout_ms: @no_reply_timeout)
+
+      {_hello, peer} = connect_hello!(port)
+      # Idle-activated, the burst's first client/time goes unanswered.
+      peer = Peer.activate!(peer, roles: [], activities: [])
+      {pending, peer} = Peer.await_unanswered_time!(peer)
+
+      :ok = Source.allow_pairing(source)
+      {1, peer} = offer_pairing!(peer)
+      pin = await_pin!()
+
+      send(source, {:time_reply_timeout, pending["client_transmitted"]})
+      sync = :sys.get_state(source).time_sync
+      assert sync.burst == nil
+      assert sync.retry_ms == @no_reply_timeout
+      # The loop re-arms one interval out, as a tick during the exchange does.
+      assert Process.read_timer(sync.timer) > 300_000
+
+      # Strict from here: any client/time interleaved with the exchange flunks.
+      peer = peer |> Peer.submit_pin!(pin) |> Peer.serve_pair_auth!()
+      {_psk, _peer} = Peer.serve_pair_finalize!(peer)
+      assert_receive {:source_event, @key, :paired}, 2_000
+    end
+
+    test "a reply during the exchange drops the burst instead of sending on", ctx do
+      {source, port} =
+        start_source!(ctx, time_burst_ms: 600_000, time_reply_timeout_ms: @no_reply_timeout)
+
+      {_hello, peer} = connect_hello!(port)
+      # Idle-activated, the burst's first client/time goes unanswered.
+      peer = Peer.activate!(peer, roles: [], activities: [])
+      {pending, peer} = Peer.await_unanswered_time!(peer)
+
+      :ok = Source.allow_pairing(source)
+      {1, peer} = offer_pairing!(peer)
+      pin = await_pin!()
+
+      peer =
+        peer
+        |> Peer.answer_time!(pending)
+        |> Peer.barrier!(source, answer_time: false)
+        |> Peer.assert_no_stray!()
+
+      sync = :sys.get_state(source).time_sync
+      assert sync.burst == nil
+      assert sync.retry_ms == @no_reply_timeout
+      assert Process.read_timer(sync.timer) > 300_000
+
+      peer = peer |> Peer.submit_pin!(pin) |> Peer.serve_pair_auth!()
+      {_psk, _peer} = Peer.serve_pair_finalize!(peer)
+      assert_receive {:source_event, @key, :paired}, 2_000
     end
 
     test "no client/time is emitted during the re-handshake window", ctx do
