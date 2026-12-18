@@ -526,6 +526,62 @@ defmodule UniversalProxy.Sendspin.WireTest do
     end
   end
 
+  describe "group/update" do
+    # What aiosendspin 14 sends: `secrets.token_urlsafe(32)`.
+    @group_id Base.url_encode64(:binary.copy(<<0xFB>>, 32), padding: false)
+
+    defp group_update(payload), do: Wire.encode_message("group/update", payload)
+
+    test "round-trips, and decode_message/2 dispatches it" do
+      text = Wire.encode_group_update("playing", @group_id, "Kitchen")
+
+      assert {:ok, %{playback_state: "playing", group_id: @group_id, group_name: "Kitchen"}} =
+               Wire.decode_group_update(text)
+
+      assert {:ok, {:group_update, %{group_id: @group_id}}} = Wire.decode_message(text)
+    end
+
+    test "a group_id that is not 43 base64url characters is an error" do
+      for id <- [
+            String.slice(@group_id, 0, 42),
+            @group_id <> "A",
+            "+" <> String.slice(@group_id, 1, 42),
+            String.slice(@group_id, 0, 42) <> "=",
+            "550e8400-e29b-41d4-a716-446655440000"
+          ] do
+        text = Wire.encode_group_update("stopped", id, "Kitchen")
+        assert {:error, {:invalid_field, "group_id"}} = Wire.decode_group_update(text)
+      end
+    end
+
+    test "a group_name over 64 bytes is out of range; 64 bytes is fine" do
+      ok = String.duplicate("é", 32)
+      assert {:ok, %{group_name: ^ok}} = Wire.decode_group_update(group_update_named(ok))
+
+      assert {:error, {:out_of_range, "group_name"}} =
+               Wire.decode_group_update(group_update_named(ok <> "a"))
+    end
+
+    test "an unknown playback_state is kept; missing fields decode as nil" do
+      assert {:ok, %{playback_state: "buffering"}} =
+               Wire.decode_group_update(
+                 group_update(%{"playback_state" => "buffering", "group_id" => @group_id})
+               )
+
+      assert {:ok, %{playback_state: nil, group_id: nil, group_name: nil}} =
+               Wire.decode_group_update(group_update(%{}))
+    end
+
+    test "a field of the wrong type is an error" do
+      for {key, value} <- [{"group_id", 1}, {"group_name", []}, {"playback_state", true}] do
+        assert {:error, {:invalid_field, ^key}} =
+                 Wire.decode_group_update(group_update(%{key => value}))
+      end
+    end
+
+    defp group_update_named(name), do: Wire.encode_group_update("stopped", @group_id, name)
+  end
+
   describe "client/hello" do
     @base %{
       name: "USB Capture",

@@ -14,6 +14,12 @@ defmodule UniversalProxy.Audio.Input.Source.Listener do
   404: the listener exists solely to accept one MA connection per capture
   card, and `WebSockAdapter.upgrade/4` raises on a non-upgrade request, so
   the shape check happens here rather than in the adapter.
+
+  An upgrade request carrying an `Origin` header gets a 403: `connection.md`
+  "Server-initiated connections" forbids a server from sending one and
+  requires the client to reject a request that does, which keeps a web page
+  in a LAN browser from opening a Sendspin connection. 403 is RFC 6455
+  §4.2.2's refusal status, and what aiosendspin's own client listener sends.
   """
 
   @behaviour Plug
@@ -28,14 +34,21 @@ defmodule UniversalProxy.Audio.Input.Source.Listener do
     path = Keyword.fetch!(opts, :path)
     source = Keyword.fetch!(opts, :source)
 
-    if conn.request_path == path and websocket_upgrade?(conn) do
-      conn
-      |> WebSockAdapter.upgrade(Socket, [source: source], Keyword.get(opts, :websock_opts, []))
-      |> Plug.Conn.halt()
-    else
-      conn
-      |> Plug.Conn.send_resp(404, "not found")
-      |> Plug.Conn.halt()
+    cond do
+      conn.request_path != path or not websocket_upgrade?(conn) ->
+        conn
+        |> Plug.Conn.send_resp(404, "not found")
+        |> Plug.Conn.halt()
+
+      Plug.Conn.get_req_header(conn, "origin") != [] ->
+        conn
+        |> Plug.Conn.send_resp(403, "forbidden")
+        |> Plug.Conn.halt()
+
+      true ->
+        conn
+        |> WebSockAdapter.upgrade(Socket, [source: source], Keyword.get(opts, :websock_opts, []))
+        |> Plug.Conn.halt()
     end
   end
 

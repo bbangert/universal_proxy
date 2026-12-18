@@ -777,6 +777,22 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
       _peer = activate_ready!(peer, source)
     end
 
+    # aiosendspin 14 re-keys a token pairing into the pairing PSK between the
+    # hellos and its first `server/activate`: the one message besides that
+    # activation the source accepts before it.
+    test "a re-handshake to the pairing PSK before the first activation is accepted", ctx do
+      {source, port} = start_source!(ctx)
+      pairing_psk = pairing_psk!(ctx)
+
+      {_hello, peer} = connect_hello!(port)
+      peer = Peer.rehandshake!(peer, pairing_psk, category: :pairing)
+      assert %{psk_category: :pairing, conn: %{activated: false}} = :sys.get_state(source)
+
+      {1, long_term, peer} = serve_pairing_psk!(peer)
+      peer = Peer.rehandshake!(peer, long_term)
+      _peer = activate_ready!(peer, source)
+    end
+
     test "a token pairing replaces the same server's record and keeps the others", ctx do
       {source, port} = start_source!(ctx)
       other = other_server_id()

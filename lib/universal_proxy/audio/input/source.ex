@@ -265,6 +265,13 @@ defmodule UniversalProxy.Audio.Input.Source do
   # silent.
   @ws_timeout_ms 60_000
 
+  # `connection.md` "Multiple servers": a provisional connection that has not
+  # sent `server/activate` within 30 seconds is dropped. Counted from the
+  # accept, so it also bounds the cleartext and Noise handshake phases
+  # ("Failure handling" asks for a timeout there), which websocket pings from
+  # the server would otherwise keep open forever.
+  @bring_up_timeout_ms 30_000
+
   # Cap the accepted inbound websocket frame size. Each inbound binary frame
   # carries exactly one Noise transport message (its AEAD ciphertext), which
   # the Noise spec bounds at 65535 bytes — larger Sendspin app messages
@@ -289,6 +296,22 @@ defmodule UniversalProxy.Audio.Input.Source do
     :server_pair_auth,
     :server_pair_confirm,
     :server_pair_finalize
+  ]
+
+  # Client-to-server messages `Wire` recognizes; a server never sends them.
+  @client_sent_tags [
+    :client_init,
+    :client_hello,
+    :client_time,
+    :client_state,
+    :client_stream_start,
+    :client_stream_end,
+    :client_pair_pending,
+    :client_pair_init,
+    :client_pair_retry,
+    :client_pair_auth,
+    :client_pair_confirm,
+    :client_pair_finalize
   ]
 
   # The `source@v1` states, in which the role is active on this connection.
@@ -367,7 +390,9 @@ defmodule UniversalProxy.Audio.Input.Source do
     record_id: nil,
     stream_end_pending: false,
     activities: [],
-    source_codecs: nil
+    source_codecs: nil,
+    activated: false,
+    bring_up: nil
   }
 
   @derive {Inspect, except: [:keypair]}
@@ -426,7 +451,10 @@ defmodule UniversalProxy.Audio.Input.Source do
     # the session, `nil` under the Sentinel; `activities` are the latest
     # `server/activate`'s; `source_codecs` is `server/hello`'s
     # `source@v1_support.supported_codecs` (`nil` when it sent no such
-    # object, i.e. the server does not support the role).
+    # object, i.e. the server does not support the role); `activated` is set
+    # by the first `server/activate`, before which the server may send
+    # nothing else; `bring_up` is the `{timer, gen}` that drops the connection
+    # if that activation does not arrive in time.
     conn: @conn_defaults,
     # The operator's open "allow pairing" consent window, `nil` when closed:
     # its timer and the code rounds emitted under it (`pairing.md` "Rounds" —
@@ -450,11 +478,12 @@ defmodule UniversalProxy.Audio.Input.Source do
     frames_dropped: 0,
     # A monotonic counter stamped into every cross-connection-risky timer
     # message (`:consent_wait_timeout`, `:pairing_timeout`,
-    # `:incumbent_liveness_timeout`). `Process.cancel_timer/1` cannot retract an
-    # already-queued message, so a teardown+reconnect can leave a stale timeout
-    # from an old connection in the mailbox; the handlers drop any whose gen no
-    # longer matches the armed timer's `*_gen`. Never reset (monotonic across
-    # connections keeps every gen unique).
+    # `:incumbent_liveness_timeout`, `:bring_up_timeout`).
+    # `Process.cancel_timer/1` cannot retract an already-queued message, so a
+    # teardown+reconnect can leave a stale timeout from an old connection in
+    # the mailbox; the handlers drop any whose gen no longer matches the armed
+    # timer's gen. Never reset (monotonic across connections keeps every gen
+    # unique).
     timer_gen: 0,
     # Monotonic-ms timestamps of the un-consented pairing offers this source has
     # HELD, within a sliding `@hold_window_ms`. Deliberately NOT reset on
@@ -698,6 +727,13 @@ defmodule UniversalProxy.Audio.Input.Source do
   # A frame from a socket we already replaced, parked, or tore down.
   def handle_info({:sendspin_ws_in, _stale, _opcode, _data, _received_us}, state),
     do: {:noreply, state}
+
+  # The connection did not reach its first `server/activate` in time.
+  def handle_info({:bring_up_timeout, gen}, %{conn: %{bring_up: {_timer, gen}}} = state) do
+    {:noreply, fail(put_in(state.conn.bring_up, nil), :bring_up_timeout)}
+  end
+
+  def handle_info({:bring_up_timeout, _gen}, state), do: {:noreply, state}
 
   # The parked challenger died before it could be promoted — just forget it.
   def handle_info({:DOWN, monitor, :process, _pid, _reason}, %{parked_monitor: monitor} = state) do
@@ -973,6 +1009,7 @@ defmodule UniversalProxy.Audio.Input.Source do
         fsm: :awaiting_server_init
     }
 
+    state = arm_bring_up_timer(state)
     notify(state, :connected)
 
     case send_client_init(state) do
@@ -1080,6 +1117,20 @@ defmodule UniversalProxy.Audio.Input.Source do
           Process.send_after(self(), {:incumbent_liveness_timeout, gen}, state.incumbent_probe_ms),
         liveness_gen: gen
     }
+  end
+
+  defp arm_bring_up_timer(state) do
+    state = cancel_bring_up_timer(state)
+    {gen, state} = next_timer_gen(state)
+    timer = Process.send_after(self(), {:bring_up_timeout, gen}, @bring_up_timeout_ms)
+    put_in(state.conn.bring_up, {timer, gen})
+  end
+
+  defp cancel_bring_up_timer(%__MODULE__{conn: %{bring_up: nil}} = state), do: state
+
+  defp cancel_bring_up_timer(%__MODULE__{conn: %{bring_up: {timer, _gen}}} = state) do
+    _ = Process.cancel_timer(timer)
+    put_in(state.conn.bring_up, nil)
   end
 
   defp cancel_liveness_timer(%__MODULE__{liveness_timer: nil} = state),
@@ -1400,7 +1451,7 @@ defmodule UniversalProxy.Audio.Input.Source do
 
   defp handle_transport_frame(state, {:json, body}) do
     case Wire.decode_message(body, inactive_roles: inactive_roles(state)) do
-      {:ok, {tag, payload}} -> handle_message(state, tag, payload)
+      {:ok, {tag, payload}} -> dispatch_in_sequence(state, tag, payload)
       {:unknown, type, _payload} -> {:ok, log_unknown(state, type)}
       {:error, reason} -> {:error, reason, state}
     end
@@ -1408,6 +1459,34 @@ defmodule UniversalProxy.Audio.Input.Source do
 
   # A server never sends the source-audio binary type, and 13-15 are reserved.
   defp handle_transport_frame(state, _frame), do: {:ok, state}
+
+  # `messaging.md` "Communication": the direction and sequencing rules of a
+  # recognized message apply even where an unknown one would be ignored. A
+  # client message coming back at us, a cleartext-only `server/init` inside
+  # transport mode, anything but `server/hello` first, a second
+  # `server/hello` (sent once per connection), or anything before the first
+  # `server/activate` other than that activation or the server's pre-activation
+  # re-handshake into a pairing PSK is a protocol error.
+  defp dispatch_in_sequence(state, tag, payload) do
+    if in_sequence?(state, tag) do
+      handle_message(note_activation(state, tag), tag, payload)
+    else
+      {:error, {:unexpected_message, tag, state.fsm}, state}
+    end
+  end
+
+  defp in_sequence?(_state, tag) when tag in @client_sent_tags or tag == :server_init, do: false
+  defp in_sequence?(%{fsm: :awaiting_server_hello}, tag), do: tag == :server_hello
+  defp in_sequence?(_state, :server_hello), do: false
+  defp in_sequence?(%{conn: %{activated: true}}, _tag), do: true
+  defp in_sequence?(_state, tag), do: tag in [:server_activate, :noise_handshake]
+
+  defp note_activation(state, :server_activate) do
+    state = cancel_bring_up_timer(state)
+    put_in(state.conn.activated, true)
+  end
+
+  defp note_activation(state, _tag), do: state
 
   # Role objects the client must ignore unvalidated (`messaging.md`
   # `server/activate`): `source` whenever `source@v1` is not active.
@@ -2707,6 +2786,7 @@ defmodule UniversalProxy.Audio.Input.Source do
       |> discard_pairing()
       |> cancel_consent_wait_timer()
       |> cancel_liveness_timer()
+      |> cancel_bring_up_timer()
       |> drop_parked()
 
     if state.socket_monitor, do: Process.demonitor(state.socket_monitor, [:flush])
