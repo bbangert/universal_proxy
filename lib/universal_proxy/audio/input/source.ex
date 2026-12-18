@@ -87,17 +87,19 @@ defmodule UniversalProxy.Audio.Input.Source do
       offer on its own does **not** open an attempt: we **hold** it in
       `:pairing_required` and tell the server so with `client/pair-pending`,
       surfacing the "Allow pairing" affordance. Only once the operator opens
-      a time-boxed (120 s) window do we send `client/pair-init` and drive
+      a time-boxed (5-minute) window do we send `client/pair-init` and drive
       `UniversalProxy.Sendspin.Pairing` through the CPace exchange; the code
       only ever appears inside such an attempt. If the operator never
-      consents, a consent-wait timeout (also 120 s) sends `pair/abort` and
-      returns the connection to idle — an un-consented offer never pairs.
+      consents, a consent-wait timeout (also 5 minutes) sends `pair/abort`
+      and returns the connection to idle — an un-consented offer never pairs.
       Mistyped codes retry in further rounds up to the 20-round limit per
       window; a window at the limit is exhausted and answers the next offer
       with `client/pair-pending` until the operator opens a new one. On top
       of that, attempts are capped at 3 per connection with a backoff
-      between them. A source has no server-driven output, so the spec's
-      out-channel hold has nothing to suspend.
+      between them. The operator can close an open window early
+      (`cancel_pairing/1`); an attempt it admitted, running, queued or held,
+      ends with `pair/abort` `user_cancelled`. A source has no server-driven
+      output, so the spec's out-channel hold has nothing to suspend.
 
   Either method stores a **pairing record** for the server (up to 8 per
   input, `Store.save_pairing/4`): it replaces that server's earlier record or
@@ -180,7 +182,8 @@ defmodule UniversalProxy.Audio.Input.Source do
                                   `pairing` object (or `nil`). Awaiting the
                                   operator's `allow_pairing/1` gesture.
       {:pairing_window, expires}  the consent window opened (`expires` = Unix
-                                  second) or closed (`nil`)
+                                  second) or closed (`nil`: completed,
+                                  expired or cancelled)
       :pairing_started            client/pair-init sent, attempt running
       {:pairing_pin, pin}         show this PIN; the user types it into MA
       :unpaired                   the server unpaired us (`server/unpair`);
@@ -190,7 +193,9 @@ defmodule UniversalProxy.Audio.Input.Source do
       :pairing_declined           a held offer expired without the operator's
                                   consent; we sent `pair/abort` and are back
                                   connected-and-idle
-      {:pairing_failed, reason}   attempt abandoned; MA may offer another
+      {:pairing_failed, reason}   attempt abandoned; MA may offer another.
+                                  `:user_cancelled` when the operator
+                                  cancelled it (`cancel_pairing/1`)
       :pairing_left               the server left pairing (an activation
                                   without it, or a re-handshake) or withdrew
                                   a held offer: no offer is pending and we
@@ -350,7 +355,8 @@ defmodule UniversalProxy.Audio.Input.Source do
 
   # Code pairing is gated on an explicit local operator gesture
   # (`allow_pairing/1`): a peer-sent pairing `server/activate` never opens a
-  # code attempt on its own. The window is time-boxed, at most three attempts
+  # code attempt on its own. The window is time-boxed (`pairing.md` recommends
+  # 5 minutes, which aiosendspin's own client uses too), at most three attempts
   # run per connection, each retry backs off, and the code rounds within one
   # window are capped at the spec's round limit — bounding an online code
   # brute force.
@@ -358,7 +364,7 @@ defmodule UniversalProxy.Audio.Input.Source do
   # Overridable per source (`:pairing_backoff_ms`) only as a test seam: the
   # `Audio.Input.Server` never passes it.
   @pairing_backoff_ms 300
-  @pairing_window_ms 120_000
+  @pairing_window_ms 300_000
 
   # How many un-consented pairing offers a source may HOLD within `@hold_window_ms`
   # before we stop re-arming the "Allow pairing" prompt and decline outright. The
@@ -366,13 +372,15 @@ defmodule UniversalProxy.Audio.Input.Source do
   # teardown, so it bounds a peer that lets each hold lapse and immediately
   # re-offers — including across reconnects — rather than per-connection (a
   # per-connection counter zeroed at teardown was defeatable by replacing the
-  # held connection every `pairing_window_ms`). The window spans several
-  # 120 s hold cycles so a handful of genuine offers still get through.
+  # held connection every `pairing_window_ms`). The window spans five
+  # `@pairing_window_ms` hold cycles, so a peer that lets each hold lapse and
+  # re-offers still trips the budget, while a handful of genuine offers get
+  # through.
   #
   # Residual: the `/audio` UI that shows the prompt is itself unauthenticated, so
   # bounding the hold is the mitigation; gating that UI is separate, larger work.
   @max_holds 3
-  @hold_window_ms 600_000
+  @hold_window_ms 5 * @pairing_window_ms
 
   # A per-source accept rate limit, sized only to catch pathological churn (a
   # peer wedged in a tight connect/disconnect loop). It is a secondary backstop:
@@ -483,9 +491,10 @@ defmodule UniversalProxy.Audio.Input.Source do
     # closing the connection.
     conn: @conn_defaults,
     # The operator's open "allow pairing" consent window (`pairing.md`
-    # "Pairing window"), `nil` when closed: its timer and the code rounds
-    # emitted under it. The round limit counts per window, so a new window
-    # starts at zero, and one at the limit is exhausted.
+    # "Pairing window"), `nil` when closed: its timer, the timer's `gen`
+    # (see `timer_gen`) and the code rounds emitted under it. The round limit
+    # counts per window, so a new window starts at zero, and one at the limit
+    # is exhausted.
     pairing_window: nil,
     reassembler: nil,
     filter: nil,
@@ -505,7 +514,8 @@ defmodule UniversalProxy.Audio.Input.Source do
     frames_dropped: 0,
     # A monotonic counter stamped into every cross-connection-risky timer
     # message (`:consent_wait_timeout`, `:pairing_timeout`,
-    # `:incumbent_liveness_timeout`, `:bring_up_timeout`).
+    # `:incumbent_liveness_timeout`, `:bring_up_timeout`,
+    # `:pairing_window_timeout`).
     # `Process.cancel_timer/1` cannot retract an already-queued message, so a
     # teardown+reconnect can leave a stale timeout from an old connection in
     # the mailbox; the handlers drop any whose gen no longer matches the armed
@@ -579,7 +589,7 @@ defmodule UniversalProxy.Audio.Input.Source do
       `Sendspin.Pairing.attempt_timeout_ms/0`, 120 s).
     * `:pairing_window_ms` — the consent window: both how long a held pairing
       offer waits for the operator's `allow_pairing/1` gesture and how long an
-      opened window stays open (default #{@pairing_window_ms}, 120 s).
+      opened window stays open (default #{@pairing_window_ms}, 5 minutes).
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
@@ -603,6 +613,18 @@ defmodule UniversalProxy.Audio.Input.Source do
   """
   @spec allow_pairing(GenServer.server()) :: :ok
   def allow_pairing(server), do: GenServer.cast(server, :allow_pairing)
+
+  @doc """
+  Close an open "allow pairing" window early (the operator's cancel gesture,
+  `pairing.md` "Pairing window"). An attempt the window admitted on the live
+  connection — exchanging, queued behind the retry backoff, or held for an
+  exhausted window — ends with `pair/abort` `user_cancelled`, and the server
+  pairing messages still in flight are dropped as after any abort of ours.
+  A no-op when no window is open. A later `allow_pairing/1` opens a fresh
+  window.
+  """
+  @spec cancel_pairing(GenServer.server()) :: :ok
+  def cancel_pairing(server), do: GenServer.cast(server, :cancel_pairing)
 
   @doc """
   The input's pairing records or pairing PSK changed outside this process (an
@@ -672,6 +694,10 @@ defmodule UniversalProxy.Audio.Input.Source do
   @impl GenServer
   def handle_cast(:allow_pairing, state) do
     {:noreply, open_pairing_window(state)}
+  end
+
+  def handle_cast(:cancel_pairing, state) do
+    {:noreply, cancel_by_operator(state)}
   end
 
   def handle_cast(:pairings_changed, state) do
@@ -822,9 +848,14 @@ defmodule UniversalProxy.Audio.Input.Source do
     {:noreply, state}
   end
 
-  def handle_info(:pairing_window_timeout, state) do
+  def handle_info({:pairing_window_timeout, gen}, %{pairing_window: %{gen: gen}} = state) do
     {:noreply, close_pairing_window(state)}
   end
+
+  # A window that was cancelled, completed or replaced by a new gesture:
+  # `Process.cancel_timer/1` cannot retract a timeout already queued, and it
+  # must not close the window open now.
+  def handle_info({:pairing_window_timeout, _gen}, state), do: {:noreply, state}
 
   # The held pairing offer expired without an `allow_pairing/1` gesture. Only act
   # when the gen still matches the armed timer (else this is a stale timeout from
@@ -2042,9 +2073,13 @@ defmodule UniversalProxy.Audio.Input.Source do
 
   defp arm_pairing_window(state) do
     state = cancel_pairing_window(state)
-    timer = Process.send_after(self(), :pairing_window_timeout, state.pairing_timing.window)
+    {gen, state} = next_timer_gen(state)
+
+    timer =
+      Process.send_after(self(), {:pairing_window_timeout, gen}, state.pairing_timing.window)
+
     expires_at = System.system_time(:second) + div(state.pairing_timing.window, 1_000)
-    state = %{state | pairing_window: %{timer: timer, rounds: 0}}
+    state = %{state | pairing_window: %{timer: timer, gen: gen, rounds: 0}}
     notify(state, {:pairing_window, expires_at})
     state
   end
@@ -2061,6 +2096,46 @@ defmodule UniversalProxy.Audio.Input.Source do
     _ = Process.cancel_timer(timer)
     %{state | pairing_window: nil}
   end
+
+  # The operator closed the window (`pairing.md` "Pairing window": a window
+  # closes on "cancellation by an operator gesture on the client"). With no
+  # window open there is nothing to cancel.
+  defp cancel_by_operator(%__MODULE__{pairing_window: nil} = state), do: state
+
+  defp cancel_by_operator(state) do
+    Logger.info("Audio.Input.Source #{inspect(state.key)} pairing window cancelled")
+    state |> end_attempt_by_operator() |> close_pairing_window()
+  end
+
+  # An attempt exchanging under the window: abort it as any client-ended
+  # attempt is (`pair/abort`, then drop the server's in-flight messages).
+  defp end_attempt_by_operator(%__MODULE__{pairing: %Pairing{}} = state) do
+    case state.pairing |> Pairing.abort(:user_cancelled) |> apply_pairing_step(state) do
+      {:ok, state} -> state
+      {:error, reason, state} -> fail(state, reason)
+    end
+  end
+
+  # An offer this connection is still holding, or whose attempt is queued
+  # behind the retry backoff: `pair/abort` covers an attempt "started or not"
+  # (`pairing.md` `pair/abort`), so end it the same way.
+  defp end_attempt_by_operator(
+         %__MODULE__{fsm: :pairing_required, last_pairing_params: %{}, socket: socket} = state
+       )
+       when not is_nil(socket) do
+    case send_json(state, Wire.encode_pair_abort(:user_cancelled)) do
+      :ok ->
+        state
+        |> cancel_consent_wait_timer()
+        |> note_own_abort()
+        |> pairing_failed(:user_cancelled)
+
+      {:error, reason} ->
+        fail(state, reason)
+    end
+  end
+
+  defp end_attempt_by_operator(state), do: state
 
   defp open_attempt(state, params) do
     opts = [
@@ -2911,9 +2986,8 @@ defmodule UniversalProxy.Audio.Input.Source do
     close_noise(state.noise)
 
     # The operator's pairing consent window (`pairing_window`) deliberately
-    # survives a teardown: a transient
-    # reconnect inside the 120 s window shouldn't force the operator to click
-    # "allow pairing" again.
+    # survives a teardown: a transient reconnect inside the 5-minute window
+    # shouldn't force the operator to click "allow pairing" again.
     %{
       state
       | socket: nil,

@@ -308,10 +308,14 @@ pairs it with a PIN:
 1. In Music Assistant, the input shows under **Settings > Players** as
    needing setup. Click **Start setup** (and choose to pair the audio input
    if asked). Music Assistant waits for the pairing gesture on the device.
-2. On the input card in the **Audio** tab, click **Allow pairing**. The card
-   shows a PIN.
+2. On the input card in the **Audio** tab, click **Allow pairing**. This
+   lets pairing go ahead for 5 minutes, and the card shows a PIN.
 3. Type the PIN into Music Assistant. Once paired, the input appears in Music
    Assistant's **Live Inputs** and can be played on any player.
+
+To stop before then, click **Cancel pairing** on the card: the PIN goes away
+and pairing has to be allowed again. If the 5 minutes run out first, click
+**Allow pairing** again.
 
 The input card also has a pairing token, but Music Assistant's setup offers
 token entry only for devices without a PIN method, so it can't be pasted in

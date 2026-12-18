@@ -91,6 +91,19 @@ defmodule UniversalProxy.Audio.Input do
   end
 
   @doc """
+  Cancel an input's open "allow pairing" window: the window closes, and an
+  attempt it admitted ends with `pair/abort` `user_cancelled`, clearing the
+  PIN. A no-op when no window is open. Returns `:ok` even when the input
+  subtree isn't running.
+  """
+  @spec cancel_pairing(key()) :: :ok
+  def cancel_pairing({_, _, _} = key) do
+    Server.cancel_pairing(key)
+  catch
+    :exit, _ -> :ok
+  end
+
+  @doc """
   Read an input's Sendspin pairing token (the `"SP:0…"` string a server such
   as Music Assistant takes to pair with it over the Pairing PSK method),
   minting its pairing PSK on first use.

@@ -36,14 +36,16 @@ defmodule UniversalProxyWeb.AudioLive do
   helpers as the outputs above.
 
   Pairing requires an explicit local consent gesture: an "Allow pairing"
-  button opens a time-boxed window on the source (`Audio.Input.allow_pairing/1`)
+  button opens a 5-minute window on the source (`Audio.Input.allow_pairing/1`)
   before it will answer Music Assistant's pairing offer. Once pairing runs, the
   device DISPLAYS the derived PIN and the operator types it into Music
   Assistant — never the other way around. `:pairing` status therefore renders
   one of: the "Allow pairing" button (offer pending, no window), an active
-  "waiting" state (window open), or the PIN (once derived). After a failed
-  attempt the button stays, with a note that Music Assistant has to start
-  pairing again: each of its offers admits one attempt.
+  "waiting" state (window open), or the PIN (once derived). While the window
+  is open a "Cancel pairing" button closes it (`Audio.Input.cancel_pairing/1`),
+  ending any attempt and clearing the PIN. After a failed attempt the button
+  stays, with a note that Music Assistant has to start pairing again: each of
+  its offers admits one attempt.
 
   Each input card's "Pairing" disclosure can reveal its Sendspin pairing
   token, read on demand through `Audio.Input.pairing_token/1` exactly like an
@@ -549,6 +551,17 @@ defmodule UniversalProxyWeb.AudioLive do
     {:noreply, socket}
   end
 
+  # Operator cancel gesture: closes the source's open window and ends any
+  # attempt it admitted. The card updates from the source's events.
+  def handle_event("cancel_pairing", %{"id" => id}, socket) do
+    case decode_key(id) do
+      {:ok, key} -> input_facade().cancel_pairing(key)
+      {:error, _} -> :ok
+    end
+
+    {:noreply, socket}
+  end
+
   @impl true
   def handle_info({:sendspin_output_added, output}, socket) do
     card = build_card(output)
@@ -941,6 +954,21 @@ defmodule UniversalProxyWeb.AudioLive do
             Pairing allowed — waiting for Music Assistant…
           </div>
         </div>
+
+        <%!-- An open window can be closed early: while it waits for Music
+             Assistant, while the PIN shows, and after Music Assistant has left
+             pairing (the window still admits its next offer). --%>
+        <button
+          :if={@pairing_window_active?}
+          id={"input-cancel-pairing-#{@id}"}
+          type="button"
+          phx-click="cancel_pairing"
+          phx-value-id={@id}
+          class="mt-2 text-fg-2 text-xs cursor-pointer bg-transparent border-none p-0
+                 hover:text-fg-1"
+        >
+          Cancel pairing
+        </button>
       </div>
 
       <%!-- Home Assistant pairing: at most one output or input at a time --%>

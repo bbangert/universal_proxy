@@ -79,10 +79,16 @@ defmodule UniversalProxy.Audio.Input.ServerTest do
     end
 
     def pairings_changed(pid), do: GenServer.cast(pid, :pairings_changed)
+    def cancel_pairing(pid), do: GenServer.cast(pid, :cancel_pairing)
 
     @impl true
     def handle_cast(:pairings_changed, state) do
       record({:pairings_changed, state.key})
+      {:noreply, state}
+    end
+
+    def handle_cast(:cancel_pairing, state) do
+      record({:cancel_pairing, state.key})
       {:noreply, state}
     end
 
@@ -624,6 +630,54 @@ defmodule UniversalProxy.Audio.Input.ServerTest do
                       }}
     end
 
+    test "cancel_pairing/2 reaches the live source, and is :ok without one", %{
+      server: server,
+      source: source
+    } do
+      assert Server.cancel_pairing(server, @usb_key) == :ok
+      # The stub's cast is handled before this call returns.
+      _ = :sys.get_state(source)
+      assert {:cancel_pairing, @usb_key} in SourceStubCalls.calls()
+
+      assert Server.cancel_pairing(server, {"9-9", 0x1D6B, 0x0105}) == :ok
+    end
+
+    test "a cancelled window closes and a cancelled attempt clears the PIN without an error", %{
+      source: source
+    } do
+      :ok = SourceStub.emit(source, :connected)
+      assert_receive {:input_state, @usb_key, %{connection: :connected}}
+
+      expires = System.system_time(:second) + 300
+      :ok = SourceStub.emit(source, {:pairing_window, expires})
+      assert_receive {:input_state, @usb_key, %{pairing_window: ^expires}}
+
+      :ok = SourceStub.emit(source, {:pairing_pin, "482915"})
+      assert_receive {:input_state, @usb_key, %{status: :pairing, pin: "482915"}}
+
+      # The source reports the operator's cancel as `:user_cancelled`, then
+      # the window closing.
+      :ok = SourceStub.emit(source, {:pairing_failed, :user_cancelled})
+
+      assert_receive {:input_state, @usb_key,
+                      %{
+                        status: :pairing,
+                        pin: nil,
+                        last_error: nil,
+                        awaiting_pairing_offer: true,
+                        pairing_window: ^expires
+                      }}
+
+      :ok = SourceStub.emit(source, {:pairing_window, nil})
+      assert_receive {:input_state, @usb_key, %{pairing_window: nil, pin: nil}}
+
+      # The server then leaves pairing: back to connected-idle.
+      :ok = SourceStub.emit(source, :pairing_left)
+
+      assert_receive {:input_state, @usb_key,
+                      %{status: :waiting, awaiting_pairing_offer: false, pairing_window: nil}}
+    end
+
     test "a held pairing offer surfaces as :pairing, and a declined offer falls back to :waiting",
          %{source: source} do
       :ok = SourceStub.emit(source, :connected)
@@ -864,6 +918,8 @@ defmodule UniversalProxy.Audio.Input.ServerTest do
       assert Input.pairing_token(@usb_key) == {:error, :unavailable}
       assert Input.unpair(@usb_key, :all) == {:error, :unavailable}
       assert Input.regenerate_pairing_token(@usb_key) == {:error, :unavailable}
+      assert Input.allow_pairing(@usb_key) == :ok
+      assert Input.cancel_pairing(@usb_key) == :ok
     end
   end
 end

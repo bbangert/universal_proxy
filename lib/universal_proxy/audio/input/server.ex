@@ -213,6 +213,17 @@ defmodule UniversalProxy.Audio.Input.Server do
   end
 
   @doc """
+  Close the open "allow pairing" window on the live `Source` for `key`,
+  ending any attempt it admitted (`Source.cancel_pairing/1`). Returns `:ok`
+  whether or not a source is running or a window is open.
+  """
+  @spec cancel_pairing(GenServer.server(), key()) :: :ok
+  def cancel_pairing(server \\ __MODULE__, {slot_sub, _vid, _pid} = key)
+      when is_binary(slot_sub) do
+    GenServer.call(server, {:cancel_pairing, key})
+  end
+
+  @doc """
   The pairing token of a currently-present input (see
   `Audio.Input.pairing_token/1`). `{:error, :unavailable}` for an absent input
   or a store failure — the reason is never passed through.
@@ -362,6 +373,15 @@ defmodule UniversalProxy.Audio.Input.Server do
   def handle_call({:allow_pairing, key}, _from, state) do
     case Map.fetch(state.sources, key) do
       {:ok, %{pid: pid}} -> source_allow_pairing(state.source_module, pid)
+      :error -> :ok
+    end
+
+    {:reply, :ok, state}
+  end
+
+  def handle_call({:cancel_pairing, key}, _from, state) do
+    case Map.fetch(state.sources, key) do
+      {:ok, %{pid: pid}} -> source_cancel_pairing(state.source_module, pid)
       :error -> :ok
     end
 
@@ -776,6 +796,14 @@ defmodule UniversalProxy.Audio.Input.Server do
     :exit, _ -> :ok
   end
 
+  defp source_cancel_pairing(module, pid) do
+    module.cancel_pairing(pid)
+  rescue
+    UndefinedFunctionError -> :ok
+  catch
+    :exit, _ -> :ok
+  end
+
   defp terminate_all_sources(%{source_supervisor: nil} = state), do: state
 
   defp terminate_all_sources(state) do
@@ -874,6 +902,12 @@ defmodule UniversalProxy.Audio.Input.Server do
   # The server dropped its record (`server/unpair`); the source closes next.
   defp handle_source_event(state, key, :unpaired) do
     state |> refresh_config(key) |> publish_pairings(key)
+  end
+
+  # The operator cancelled the attempt: the same state as a failed one, but
+  # nothing went wrong, so no error banner.
+  defp handle_source_event(state, key, {:pairing_failed, :user_cancelled}) do
+    update_input_state(state, key, %{status: :pairing, pin: nil, awaiting_pairing_offer: true})
   end
 
   # A failed attempt leaves the connection up: MA retries by offering the

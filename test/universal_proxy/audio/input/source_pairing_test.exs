@@ -604,8 +604,8 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
       assert_receive {:source_event, @key, :pairing_started}, 2_000
       {_payload, peer} = Peer.await_json!(peer, "client/pair-init")
 
-      # The server never answers; the client's own 120 s window (50 ms here)
-      # is what ends the attempt.
+      # The server never answers; the client's own 120 s attempt timeout
+      # (50 ms here) is what ends the attempt.
       {reason, _peer} = Peer.await_pair_abort!(peer)
       assert reason == "attempt_timeout"
 
@@ -1021,6 +1021,237 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
     end
   end
 
+  describe "pairing window lifetime and cancel" do
+    test "the window and a held offer's consent wait both run 5 minutes", ctx do
+      # No `:pairing_window_ms` override: the production default.
+      {source, port} = start_source!(ctx, time_reply_timeout_ms: @no_reply_timeout)
+      {_hello, peer} = connect_hello!(port)
+
+      peer = Peer.activate!(peer, roles: [], activities: ["pairing"], pairing: @pairing_params)
+      {_message, _peer} = Peer.await_pair_pending!(peer)
+      assert_window_timer!(:sys.get_state(source).consent_wait_timer)
+
+      # The gesture opens the window (and admits the held offer's attempt).
+      :ok = Source.allow_pairing(source)
+      assert_receive {:source_event, @key, {:pairing_window, expires}}, 2_000
+      assert (expires - System.system_time(:second)) in 290..300
+      assert_window_timer!(:sys.get_state(source).pairing_window.timer)
+    end
+
+    test "cancelling an open window with no attempt closes it and sends nothing", ctx do
+      {source, port} = start_source!(ctx, time_reply_timeout_ms: @no_reply_timeout)
+      {_hello, peer} = connect_hello!(port)
+      peer = peer |> Peer.leave_pairing!() |> Peer.barrier!(source)
+
+      :ok = Source.allow_pairing(source)
+      assert_receive {:source_event, @key, {:pairing_window, expires}}, 2_000
+      assert is_integer(expires)
+      %{pairing_window: %{timer: timer}} = :sys.get_state(source)
+
+      :ok = Source.cancel_pairing(source)
+      _peer = peer |> Peer.barrier!(source) |> Peer.assert_no_stray!(["client/time"])
+
+      assert_received {:source_event, @key, {:pairing_window, nil}}
+      refute_received {:source_event, @key, {:pairing_failed, _}}
+      assert Process.read_timer(timer) == false
+
+      assert %{fsm: :awaiting_activate, pairing_window: nil, conn: %{pairing_discard: false}} =
+               :sys.get_state(source)
+    end
+
+    test "cancelling during an attempt aborts it with user_cancelled and closes the window",
+         ctx do
+      {source, port} = start_source!(ctx, time_reply_timeout_ms: @no_reply_timeout)
+      {_hello, peer} = connect_hello!(port)
+      :ok = Source.allow_pairing(source)
+      {1, peer} = offer_pairing!(peer)
+      pin = await_pin!()
+
+      %{pairing_timer: attempt_timer, pairing_window: %{timer: window_timer}} =
+        :sys.get_state(source)
+
+      {peer, log} =
+        with_log(fn ->
+          :ok = Source.cancel_pairing(source)
+          {"user_cancelled", peer} = Peer.await_pair_abort!(peer)
+          peer
+        end)
+
+      refute log =~ pin
+
+      # The card drops the PIN on `:user_cancelled`, then the window closes.
+      assert_receive {:source_event, @key, {:pairing_failed, :user_cancelled}}, 2_000
+      assert_receive {:source_event, @key, {:pairing_window, nil}}, 2_000
+
+      assert %{
+               fsm: :pairing_required,
+               pairing: nil,
+               pairing_window: nil,
+               pairing_timer: nil,
+               pairing_attempt_timer: nil,
+               consent_wait_timer: nil,
+               conn: %{pairing_discard: true}
+             } = :sys.get_state(source)
+
+      assert Process.read_timer(attempt_timer) == false
+      assert Process.read_timer(window_timer) == false
+
+      # The code the operator had already typed crossed our abort: dropped,
+      # and the connection survives.
+      peer =
+        peer
+        |> Peer.submit_pin!(pin)
+        |> Peer.barrier!(source)
+        |> Peer.assert_no_stray!(["client/time"])
+
+      refute_received {:source_event, @key, {:error, _}}
+      refute_received {:source_event, @key, :disconnected}
+
+      # aiosendspin leaves pairing on our abort. Its next offer is held for a
+      # new gesture: no attempt, no code.
+      peer = peer |> Peer.leave_pairing!() |> Peer.barrier!(source)
+      assert_receive {:source_event, @key, :pairing_left}, 2_000
+      peer = Peer.activate!(peer, roles: [], activities: ["pairing"], pairing: @pairing_params)
+      assert_receive {:source_event, @key, {:pairing_required, _params}}, 2_000
+      {_message, peer} = Peer.await_pair_pending!(peer)
+      _peer = peer |> Peer.barrier!(source) |> Peer.assert_no_stray!(["client/time"])
+      refute_received {:source_event, @key, :pairing_started}
+      refute_received {:source_event, @key, {:pairing_pin, _}}
+      assert Source.status(source) == :pairing_required
+      refute_paired!(ctx.store)
+    end
+
+    test "cancelling ends an attempt queued behind the retry backoff", ctx do
+      {source, port} =
+        start_source!(ctx, pairing_backoff_ms: 60_000, time_reply_timeout_ms: @no_reply_timeout)
+
+      {_hello, peer} = connect_hello!(port)
+      :ok = Source.allow_pairing(source)
+      {1, peer} = offer_pairing!(peer)
+      peer = Peer.abort_pairing!(peer, "user_cancelled")
+
+      assert_receive {:source_event, @key, {:pairing_failed, {:peer_abort, :user_cancelled}}},
+                     2_000
+
+      peer = Peer.leave_pairing!(peer)
+      peer = Peer.activate!(peer, roles: [], activities: ["pairing"], pairing: @pairing_params)
+      assert_receive {:source_event, @key, {:pairing_required, _params}}, 2_000
+      peer = Peer.barrier!(peer, source)
+      %{pairing_attempt_timer: queued} = :sys.get_state(source)
+      assert is_reference(queued)
+
+      :ok = Source.cancel_pairing(source)
+      {"user_cancelled", peer} = Peer.await_pair_abort!(peer)
+      assert_receive {:source_event, @key, {:pairing_failed, :user_cancelled}}, 2_000
+      assert_receive {:source_event, @key, {:pairing_window, nil}}, 2_000
+      assert Process.read_timer(queued) == false
+
+      assert %{pairing_attempt_timer: nil, pairing_window: nil, last_pairing_params: nil} =
+               :sys.get_state(source)
+
+      _peer = peer |> Peer.barrier!(source) |> Peer.assert_no_stray!(["client/time"])
+      refute_received {:source_event, @key, :pairing_started}
+    end
+
+    test "cancelling with no window open does nothing, even with an offer held", ctx do
+      {source, port} = start_source!(ctx, time_reply_timeout_ms: @no_reply_timeout)
+      {_hello, peer} = connect_hello!(port)
+
+      peer = Peer.activate!(peer, roles: [], activities: ["pairing"], pairing: @pairing_params)
+      assert_receive {:source_event, @key, {:pairing_required, _params}}, 2_000
+      {_message, peer} = Peer.await_pair_pending!(peer)
+      held = :sys.get_state(source)
+
+      :ok = Source.cancel_pairing(source)
+      _peer = peer |> Peer.barrier!(source) |> Peer.assert_no_stray!(["client/time"])
+
+      refute_received {:source_event, @key, {:pairing_window, _}}
+      refute_received {:source_event, @key, {:pairing_failed, _}}
+      refute_received {:source_event, @key, :pairing_declined}
+
+      # Still held for the operator, its consent wait still running.
+      assert %{
+               fsm: :pairing_required,
+               pairing_window: nil,
+               consent_wait_timer: timer,
+               last_pairing_params: %{}
+             } = :sys.get_state(source)
+
+      assert timer == held.consent_wait_timer
+      assert Process.read_timer(timer) > 0
+    end
+
+    test "Allow pairing after a cancel opens a fresh window that pairs", ctx do
+      {source, port} = start_source!(ctx, time_reply_timeout_ms: @no_reply_timeout)
+      {_hello, peer} = connect_hello!(port)
+      :ok = Source.allow_pairing(source)
+      {1, peer} = offer_pairing!(peer)
+      _pin = await_pin!()
+      %{pairing_window: %{gen: old_gen}} = :sys.get_state(source)
+
+      :ok = Source.cancel_pairing(source)
+      {"user_cancelled", peer} = Peer.await_pair_abort!(peer)
+      assert_receive {:source_event, @key, {:pairing_failed, :user_cancelled}}, 2_000
+      peer = peer |> Peer.leave_pairing!() |> Peer.barrier!(source)
+      assert_receive {:source_event, @key, :pairing_left}, 2_000
+
+      :ok = Source.allow_pairing(source)
+      assert_receive {:source_event, @key, {:pairing_window, expires}}, 2_000
+      assert is_integer(expires)
+      assert %{pairing_window: %{rounds: 0, gen: gen}} = :sys.get_state(source)
+      refute gen == old_gen
+
+      peer = Peer.activate!(peer, roles: [], activities: ["pairing"], pairing: @pairing_params)
+      assert_receive {:source_event, @key, {:pairing_required, _params}}, 2_000
+      assert_receive {:source_event, @key, :pairing_started}, 2_000
+      {2, peer} = Peer.await_pair_init!(peer, strict: true)
+      pin = await_pin!()
+      peer = peer |> Peer.submit_pin!(pin) |> Peer.serve_pair_auth!()
+      {psk, _peer} = Peer.serve_pair_finalize!(peer)
+      assert_receive {:source_event, @key, :paired}, 2_000
+      assert [%{psk: ^psk}] = records(ctx.store)
+    end
+
+    test "a window timeout left over from a cancelled window is ignored", ctx do
+      {source, port} = start_source!(ctx, time_reply_timeout_ms: @no_reply_timeout)
+      {_hello, peer} = connect_hello!(port)
+
+      :ok = Source.allow_pairing(source)
+      assert_receive {:source_event, @key, {:pairing_window, _expires}}, 2_000
+      %{pairing_window: %{gen: stale}} = :sys.get_state(source)
+      :ok = Source.cancel_pairing(source)
+      assert_receive {:source_event, @key, {:pairing_window, nil}}, 2_000
+
+      # With no window open, the stale timeout does nothing.
+      send(source, {:pairing_window_timeout, stale})
+      _ = :sys.get_state(source)
+      refute_received {:source_event, @key, {:pairing_window, _}}
+
+      # Nor does it close the next window.
+      :ok = Source.allow_pairing(source)
+      assert_receive {:source_event, @key, {:pairing_window, expires}}, 2_000
+      assert is_integer(expires)
+      send(source, {:pairing_window_timeout, stale})
+      _peer = Peer.barrier!(peer, source)
+      refute_received {:source_event, @key, {:pairing_window, nil}}
+      assert %{pairing_window: %{gen: live}} = :sys.get_state(source)
+
+      # The live window's own timeout still closes it.
+      send(source, {:pairing_window_timeout, live})
+      assert_receive {:source_event, @key, {:pairing_window, nil}}, 2_000
+      assert :sys.get_state(source).pairing_window == nil
+    end
+  end
+
+  # A timer armed for the 5-minute window: at most its full length left, and
+  # far more than the old 2-minute window could have had.
+  defp assert_window_timer!(timer) do
+    left = Process.read_timer(timer)
+    assert is_integer(left)
+    assert left <= 300_000
+    assert left > 240_000
+  end
+
   describe "silent discard after our own pair/abort" do
     # Every way the client ends an attempt (or declines a held offer) by
     # sending `pair/abort` while the connection stays up. The round limit (the
@@ -1029,7 +1260,8 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
       :consent_wait_timeout,
       :hold_budget_exhausted,
       :attempt_timeout,
-      :method_not_supported
+      :method_not_supported,
+      :user_cancelled
     ]
 
     for ending <- @client_endings do
@@ -1187,6 +1419,17 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
     send(source, {:pairing_timeout, :sys.get_state(source).pairing_timer_gen})
     {"attempt_timeout", peer} = Peer.await_pair_abort!(peer)
     assert_receive {:source_event, @key, {:pairing_failed, :attempt_timeout}}, 2_000
+    peer
+  end
+
+  defp end_by_client!(:user_cancelled, source, peer) do
+    :ok = Source.allow_pairing(source)
+    {1, peer} = offer_pairing!(peer)
+    _pin = await_pin!()
+    :ok = Source.cancel_pairing(source)
+    {"user_cancelled", peer} = Peer.await_pair_abort!(peer)
+    assert_receive {:source_event, @key, {:pairing_failed, :user_cancelled}}, 2_000
+    assert_receive {:source_event, @key, {:pairing_window, nil}}, 2_000
     peer
   end
 

@@ -1046,6 +1046,11 @@ defmodule UniversalProxyWeb.AudioLiveTest do
         send(Application.get_env(:universal_proxy, :input_token_test_pid), {:regenerate, key})
         Application.get_env(:universal_proxy, :input_action_result, :ok)
       end
+
+      def cancel_pairing(key) do
+        send(Application.get_env(:universal_proxy, :input_token_test_pid), {:cancel_pairing, key})
+        :ok
+      end
     end
 
     setup do
@@ -1081,6 +1086,73 @@ defmodule UniversalProxyWeb.AudioLiveTest do
           %{server_id: @server_b, paired_at: ~U[2026-10-01 10:00:00Z]}
         ]
       })
+    end
+
+    test "Cancel pairing shows only while a window is open and calls through", %{conn: conn} do
+      {:ok, view, _html} = live(conn, "/audio")
+
+      Phoenix.PubSub.broadcast(
+        @pubsub,
+        "sendspin:input_added",
+        {:sendspin_input_added, sample_input()}
+      )
+
+      id = encode(@input_key)
+      cancel = "#input-cancel-pairing-#{id}"
+      window = System.system_time(:second) + 300
+
+      state = %{
+        status: :pairing,
+        connection: :connected,
+        pin: nil,
+        port: 9_928,
+        last_error: nil,
+        pairing_window: nil,
+        awaiting_pairing_offer: false
+      }
+
+      broadcast_input_state = fn patch ->
+        Phoenix.PubSub.broadcast(
+          @pubsub,
+          "sendspin:input_state",
+          {:input_state, @input_key, Map.merge(state, patch)}
+        )
+
+        render(view)
+      end
+
+      # An offer held with no window: Allow pairing, no Cancel.
+      _ = broadcast_input_state.(%{})
+      assert has_element?(view, "button[phx-click=allow_pairing]")
+      refute has_element?(view, cancel)
+
+      # Window open, waiting for Music Assistant.
+      html = broadcast_input_state.(%{pairing_window: window})
+      assert html =~ "Pairing allowed"
+      assert has_element?(view, cancel, "Cancel pairing")
+
+      # Window open, PIN showing.
+      html = broadcast_input_state.(%{pairing_window: window, pin: "482915"})
+      assert html =~ "Enter this PIN in Music Assistant"
+      assert has_element?(view, cancel, "Cancel pairing")
+
+      view |> element(cancel) |> render_click()
+      assert_receive {:cancel_pairing, @input_key}
+
+      # The source ends the attempt and closes the window: the PIN and the
+      # button go, and the card offers Allow pairing for the next offer.
+      html =
+        broadcast_input_state.(%{pin: nil, pairing_window: nil, awaiting_pairing_offer: true})
+
+      refute html =~ "Enter this PIN in Music Assistant"
+      refute html =~ "482915"
+      refute has_element?(view, cancel)
+      assert has_element?(view, "button[phx-click=allow_pairing]")
+      assert has_element?(view, "#input-awaiting-offer-#{id}")
+
+      # An expired window shows no Cancel either.
+      _ = broadcast_input_state.(%{pairing_window: System.system_time(:second) - 1})
+      refute has_element?(view, cancel)
     end
 
     test "the disclosure starts closed and closing it drops a revealed token", %{conn: conn} do
