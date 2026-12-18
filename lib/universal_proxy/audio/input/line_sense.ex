@@ -79,23 +79,22 @@ defmodule UniversalProxy.Audio.Input.LineSense do
   @spec peak_s16le(binary()) :: 0..32_768
   def peak_s16le(binary) when is_binary(binary), do: peak(binary, 0)
 
-  defp peak(<<sample::signed-little-16, rest::binary>>, max) do
-    abs = if sample < 0, do: -sample, else: sample
-    peak(rest, if(abs > max, do: abs, else: max))
-  end
+  defp peak(<<sample::signed-little-16, rest::binary>>, acc),
+    do: peak(rest, max(abs(sample), acc))
 
-  defp peak(_rest, max), do: max
+  defp peak(_rest, acc), do: acc
 
   @doc """
   Linear sample magnitude for a level in dBFS at the given bit depth.
 
   Computes `round(2^(bits-1) * 10^(dbfs/20))`, clamped to the range
-  `1..2^(bits-1)`. `dbfs` is a number less than or equal to zero. At 16
+  `1..2^(bits-1)`. `dbfs` is a number less than or equal to zero and `bits`
+  an integer in `1..32`; anything else raises `FunctionClauseError`. At 16
   bits, -60 dBFS is 33.
   """
-  @spec threshold_linear(number(), pos_integer()) :: pos_integer()
+  @spec threshold_linear(number(), 1..32) :: pos_integer()
   def threshold_linear(dbfs, bits \\ 16)
-      when is_number(dbfs) and dbfs <= 0 and is_integer(bits) and bits > 0 do
+      when is_number(dbfs) and dbfs <= 0 and is_integer(bits) and bits in 1..32 do
     full_scale = 1 <<< (bits - 1)
     linear = round(full_scale * :math.pow(10, dbfs / 20))
     linear |> max(1) |> min(full_scale)
@@ -106,13 +105,18 @@ defmodule UniversalProxy.Audio.Input.LineSense do
 
   Options: `:threshold_dbfs` (number <= 0, default `-60`),
   `:present_frames` (positive integer K, default `5`) and
-  `:absent_frames` (positive integer M, default `250`). `:bits` (positive
-  integer, default `16`) is the sample bit depth the threshold is scaled
+  `:absent_frames` (positive integer M, default `250`). `:bits` (integer in
+  `1..32`, default `16`) is the sample bit depth the threshold is scaled
   to; `peak_s16le/1` always yields 16-bit magnitudes. Raises
-  `ArgumentError` on an invalid value or an unknown key.
+  `ArgumentError` on an invalid value, an unknown key or a non-keyword
+  list.
   """
   @spec new(keyword()) :: t()
   def new(opts \\ []) when is_list(opts) do
+    unless Keyword.keyword?(opts) do
+      raise ArgumentError, "LineSense options must be a keyword list, got: #{inspect(opts)}"
+    end
+
     unknown = Keyword.keys(opts) -- @known_opts
 
     if unknown != [] do
@@ -125,7 +129,7 @@ defmodule UniversalProxy.Audio.Input.LineSense do
     bits = Keyword.get(opts, :bits, @default_bits)
 
     validate_dbfs!(dbfs)
-    validate_frames!(:bits, bits)
+    validate_bits!(bits)
     validate_frames!(:present_frames, k)
     validate_frames!(:absent_frames, m)
 
@@ -142,6 +146,11 @@ defmodule UniversalProxy.Audio.Input.LineSense do
 
   defp validate_dbfs!(dbfs),
     do: raise(ArgumentError, ":threshold_dbfs must be a number <= 0, got: #{inspect(dbfs)}")
+
+  defp validate_bits!(bits) when is_integer(bits) and bits in 1..32, do: :ok
+
+  defp validate_bits!(bits),
+    do: raise(ArgumentError, ":bits must be an integer in 1..32, got: #{inspect(bits)}")
 
   defp validate_frames!(_key, n) when is_integer(n) and n > 0, do: :ok
 
@@ -217,9 +226,11 @@ defmodule UniversalProxy.Audio.Input.LineSense do
 
   @doc """
   Changes the threshold to `dbfs` (a number <= 0), keeping the current
-  signal and counters.
+  signal and counters. Raises `ArgumentError` on an invalid value.
   """
   @spec set_threshold_dbfs(t(), number()) :: t()
-  def set_threshold_dbfs(%__MODULE__{} = d, dbfs) when is_number(dbfs) and dbfs <= 0,
-    do: %{d | threshold_dbfs: dbfs, threshold: threshold_linear(dbfs, d.bits)}
+  def set_threshold_dbfs(%__MODULE__{} = d, dbfs) do
+    validate_dbfs!(dbfs)
+    %{d | threshold_dbfs: dbfs, threshold: threshold_linear(dbfs, d.bits)}
+  end
 end

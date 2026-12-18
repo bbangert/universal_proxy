@@ -16,8 +16,8 @@ defmodule UniversalProxy.Audio.Input.LineSenseTest do
 
   defp silence, do: :binary.copy(<<0>>, @pairs * 4)
 
-  defp loud, do: frame(1000)
-  defp quiet, do: frame(10)
+  defp loud_frame, do: frame(1000)
+  defp quiet_frame, do: frame(10)
 
   # Feeds a list of peaks, returning {detector, results}.
   defp feed_all(d, peaks) do
@@ -26,6 +26,17 @@ defmodule UniversalProxy.Audio.Input.LineSenseTest do
       {r, acc}
     end)
     |> then(fn {results, d} -> {d, results} end)
+  end
+
+  # Feeds a list of S16LE frames, returning {detector, results}.
+  defp feed_frames(d, frames) do
+    {results, d} =
+      Enum.map_reduce(frames, d, fn f, acc ->
+        {acc, r} = LineSense.feed_frame(acc, f)
+        {r, acc}
+      end)
+
+    {d, results}
   end
 
   @loud 1000
@@ -92,8 +103,12 @@ defmodule UniversalProxy.Audio.Input.LineSenseTest do
       assert LineSense.threshold_linear(0) == 32_768
     end
 
-    test "very low levels clamp to 1" do
+    test "-90 dBFS rounds to 1 (round(1.036), no clamp involved)" do
       assert LineSense.threshold_linear(-90) == 1
+    end
+
+    test "levels whose rounded value is 0 clamp to 1" do
+      # -120 dBFS at 16 bits: round(0.033) = 0, clamped up to 1.
       assert LineSense.threshold_linear(-120) == 1
       assert LineSense.threshold_linear(-1000) == 1
     end
@@ -102,12 +117,17 @@ defmodule UniversalProxy.Audio.Input.LineSenseTest do
       assert LineSense.threshold_linear(-60, 24) == 8389
     end
 
+    test "bits at both ends of the valid range" do
+      assert LineSense.threshold_linear(0, 1) == 1
+      assert LineSense.threshold_linear(0, 32) == 2_147_483_648
+    end
+
     test "-6 dBFS is about half scale" do
       assert LineSense.threshold_linear(-6) == 16_423
     end
 
     test "invalid arguments raise" do
-      for args <- [[1], ["x"], [-60, 0], [-60, 1.5]] do
+      for args <- [[1], ["x"], [-60, 0], [-60, 1.5], [-60, 33]] do
         assert_raise FunctionClauseError, fn -> apply(LineSense, :threshold_linear, args) end
       end
     end
@@ -121,14 +141,22 @@ defmodule UniversalProxy.Audio.Input.LineSenseTest do
     end
 
     test "rejects bad options" do
-      assert_raise ArgumentError, fn -> LineSense.new(present_frames: 0) end
-      assert_raise ArgumentError, fn -> LineSense.new(present_frames: -1) end
-      assert_raise ArgumentError, fn -> LineSense.new(present_frames: 1.5) end
-      assert_raise ArgumentError, fn -> LineSense.new(absent_frames: 0) end
-      assert_raise ArgumentError, fn -> LineSense.new(absent_frames: "5") end
-      assert_raise ArgumentError, fn -> LineSense.new(threshold_dbfs: 3) end
-      assert_raise ArgumentError, fn -> LineSense.new(threshold_dbfs: :loud) end
+      assert_raise ArgumentError, ~r/present_frames/, fn -> LineSense.new(present_frames: 0) end
+      assert_raise ArgumentError, ~r/present_frames/, fn -> LineSense.new(present_frames: -1) end
+      assert_raise ArgumentError, ~r/present_frames/, fn -> LineSense.new(present_frames: 1.5) end
+      assert_raise ArgumentError, ~r/absent_frames/, fn -> LineSense.new(absent_frames: 0) end
+      assert_raise ArgumentError, ~r/absent_frames/, fn -> LineSense.new(absent_frames: "5") end
+      assert_raise ArgumentError, ~r/threshold_dbfs/, fn -> LineSense.new(threshold_dbfs: 3) end
+
+      assert_raise ArgumentError, ~r/threshold_dbfs/, fn ->
+        LineSense.new(threshold_dbfs: :loud)
+      end
+
       assert_raise ArgumentError, ~r/unknown/, fn -> LineSense.new(bogus: 1) end
+    end
+
+    test "rejects a non-keyword list" do
+      assert_raise ArgumentError, ~r/keyword/, fn -> LineSense.new([1]) end
     end
 
     test ":bits scales the threshold, including after set_threshold_dbfs" do
@@ -139,13 +167,28 @@ defmodule UniversalProxy.Audio.Input.LineSenseTest do
       d = LineSense.set_threshold_dbfs(d, -80)
       assert {_, :present} = LineSense.feed(d, 839)
       assert {_, :absent} = LineSense.feed(d, 838)
-
-      assert_raise ArgumentError, fn -> LineSense.new(bits: 0) end
     end
 
-    test "accepts a zero and a float threshold" do
-      assert %{} = LineSense.new(threshold_dbfs: 0)
-      assert %{} = LineSense.new(threshold_dbfs: -42.5)
+    test ":bits must be an integer in 1..32" do
+      for bad <- [0, 33, -16, 16.0, "16", nil] do
+        assert_raise ArgumentError, ~r/:bits/, fn -> LineSense.new(bits: bad) end
+      end
+
+      assert LineSense.new(bits: 1)
+      assert LineSense.new(bits: 32)
+    end
+
+    test "0 dBFS threshold is full scale" do
+      d = LineSense.new(present_frames: 1, threshold_dbfs: 0)
+      assert {_, :absent} = LineSense.feed(d, 32_767)
+      assert {_, :present} = LineSense.feed(d, 32_768)
+    end
+
+    test "a float threshold is honoured" do
+      # -42.5 dBFS at 16 bits: round(245.7) = 246.
+      d = LineSense.new(present_frames: 1, threshold_dbfs: -42.5)
+      assert {_, :present} = LineSense.feed(d, 246)
+      assert {_, :absent} = LineSense.feed(d, 245)
     end
 
     test "defaults: 5 loud frames present, then 249 quiet unchanged, 250th absent" do
@@ -183,6 +226,14 @@ defmodule UniversalProxy.Audio.Input.LineSenseTest do
       {d, results} = feed_all(d, List.duplicate(@quiet, 4))
       assert results == [:unchanged, :unchanged, :unchanged, :absent]
       assert LineSense.signal(d) == :absent
+      assert LineSense.settled?(d)
+    end
+
+    test "settled? is false while unknown, before K frames" do
+      d = LineSense.new(present_frames: 3)
+      {d, [:unchanged, :unchanged]} = feed_all(d, [@loud, @loud])
+      assert LineSense.signal(d) == :unknown
+      refute LineSense.settled?(d)
     end
 
     test "a quiet first frame does not shortcut the decision" do
@@ -205,6 +256,27 @@ defmodule UniversalProxy.Audio.Input.LineSenseTest do
       assert LineSense.signal(d1) == :present
       assert {d2, :absent} = LineSense.feed(d, @quiet)
       assert LineSense.signal(d2) == :absent
+    end
+
+    test "K = 1 and M = 1 flip on every changed frame" do
+      d = LineSense.new(present_frames: 1, absent_frames: 1)
+      {d, results} = feed_all(d, [@loud, @quiet, @loud, @loud, @quiet, @quiet, @loud])
+      assert results == [:present, :absent, :present, :unchanged, :absent, :unchanged, :present]
+      assert LineSense.signal(d) == :present
+    end
+
+    test "K = 1 from :absent gives present on the first loud frame" do
+      d = LineSense.new(present_frames: 1, absent_frames: 5)
+      {d, [:absent]} = feed_all(d, [@quiet])
+      assert {d, :present} = LineSense.feed(d, @loud)
+      assert LineSense.signal(d) == :present
+    end
+
+    test "M = 1 from :present gives absent on the first quiet frame" do
+      d = LineSense.new(present_frames: 2, absent_frames: 1)
+      {d, [:unchanged, :present]} = feed_all(d, [@loud, @loud])
+      assert {d, :absent} = LineSense.feed(d, @quiet)
+      assert LineSense.signal(d) == :absent
     end
 
     test "loud run carries over an absent first decision" do
@@ -301,16 +373,30 @@ defmodule UniversalProxy.Audio.Input.LineSenseTest do
   end
 
   describe "threshold boundary" do
-    test "peak exactly at threshold is loud, one below is quiet" do
-      d = LineSense.new(present_frames: 1, threshold_dbfs: -60)
-      assert {_, :present} = LineSense.feed(d, 33)
-      assert {_, :absent} = LineSense.feed(d, 32)
+    test "peak exactly at an explicit threshold is loud, one below is quiet" do
+      d = LineSense.new(present_frames: 1, threshold_dbfs: -40)
+      assert {_, :present} = LineSense.feed(d, 328)
+      assert {_, :absent} = LineSense.feed(d, 327)
     end
 
-    test "feed_frame: -59 dBFS frame is loud, -61 dBFS frame is quiet" do
+    test "feed_frame: a -59 dBFS frame is loud, a -61 dBFS frame is quiet" do
+      # Threshold is 33. Amplitudes are hard-coded, not derived from
+      # threshold_linear/1: round(32768 * 10^(-59/20)) = round(36.8) = 37 and
+      # round(32768 * 10^(-61/20)) = round(29.2) = 29.
       d = LineSense.new(present_frames: 1)
-      assert {_, :present} = LineSense.feed_frame(d, frame(LineSense.threshold_linear(-59)))
-      assert {_, :absent} = LineSense.feed_frame(d, frame(LineSense.threshold_linear(-61)))
+      assert {_, :present} = LineSense.feed_frame(d, frame(37))
+      assert {_, :absent} = LineSense.feed_frame(d, frame(29))
+    end
+
+    test "feed_frame: frames at exactly the threshold are loud, one below quiet" do
+      d = LineSense.new(present_frames: 1)
+      assert {_, :present} = LineSense.feed_frame(d, frame(33))
+      assert {_, :absent} = LineSense.feed_frame(d, frame(32))
+    end
+
+    test "feed accepts a full-scale peak of 32768" do
+      d = LineSense.new(present_frames: 1)
+      assert {_, :present} = LineSense.feed(d, 32_768)
     end
 
     test "feed_frame uses the peak of the whole frame" do
@@ -326,23 +412,20 @@ defmodule UniversalProxy.Audio.Input.LineSenseTest do
 
     test "feed_frame equals feed with the computed peak" do
       d = LineSense.new(present_frames: 2)
-      {d1, r1} = LineSense.feed_frame(d, loud())
-      {d2, r2} = LineSense.feed(d, LineSense.peak_s16le(loud()))
+      {d1, r1} = LineSense.feed_frame(d, loud_frame())
+      {d2, r2} = LineSense.feed(d, LineSense.peak_s16le(loud_frame()))
       assert {d1, r1} == {d2, r2}
 
-      assert {_, :absent} =
-               LineSense.feed_frame(elem(LineSense.feed_frame(d, quiet()), 0), quiet())
+      d = LineSense.new(present_frames: 1)
+      assert LineSense.feed_frame(d, loud_frame()) == LineSense.feed(d, 1000)
+      assert LineSense.feed_frame(d, quiet_frame()) == LineSense.feed(d, 10)
     end
 
     test "a one-frame click in silence never yields present with K=5" do
       d = LineSense.new(present_frames: 5)
       frames = List.duplicate(silence(), 10) ++ [frame(20_000)] ++ List.duplicate(silence(), 10)
 
-      {results, _} =
-        Enum.map_reduce(frames, d, fn f, acc ->
-          {acc, r} = LineSense.feed_frame(acc, f)
-          {r, acc}
-        end)
+      {_, results} = feed_frames(d, frames)
 
       refute :present in results
       assert Enum.count(results, &(&1 == :absent)) == 1
@@ -370,6 +453,20 @@ defmodule UniversalProxy.Audio.Input.LineSenseTest do
       assert LineSense.signal(d) == :absent
     end
 
+    test "from :absent returns to unknown and decides afresh" do
+      d = LineSense.new(present_frames: 2)
+      {d, [:unchanged, :absent]} = feed_all(d, [@quiet, @quiet])
+      assert LineSense.settled?(d)
+
+      d = LineSense.reset(d)
+      assert LineSense.signal(d) == :unknown
+      refute LineSense.settled?(d)
+
+      {d, results} = feed_all(d, [@loud, @loud])
+      assert results == [:unchanged, :present]
+      assert LineSense.signal(d) == :present
+    end
+
     test "clears a partial initial run" do
       d = LineSense.new(present_frames: 3)
       {d, _} = feed_all(d, [@loud, @loud])
@@ -391,6 +488,17 @@ defmodule UniversalProxy.Audio.Input.LineSenseTest do
       assert {_, :absent} = LineSense.feed(d, 0)
     end
 
+    test "while unknown keeps the partial initial run" do
+      d = LineSense.new(present_frames: 3)
+      {d, _} = feed_all(d, [100, 100])
+
+      d = LineSense.set_threshold_dbfs(d, -40)
+      assert LineSense.signal(d) == :unknown
+      # Third frame decides; the new threshold (328) makes it quiet.
+      assert {d, :absent} = LineSense.feed(d, 100)
+      assert LineSense.signal(d) == :absent
+    end
+
     test "changes the loudness boundary" do
       d = LineSense.new(present_frames: 1)
       assert {_, :present} = LineSense.feed(d, 100)
@@ -401,9 +509,11 @@ defmodule UniversalProxy.Audio.Input.LineSenseTest do
       assert {_, :absent} = LineSense.feed(d, 327)
     end
 
-    test "rejects positive thresholds" do
-      assert_raise FunctionClauseError, fn ->
-        apply(LineSense, :set_threshold_dbfs, [LineSense.new(), 1])
+    test "rejects invalid thresholds with ArgumentError" do
+      for bad <- [1, 0.5, :loud, nil] do
+        assert_raise ArgumentError, ~r/threshold_dbfs/, fn ->
+          LineSense.set_threshold_dbfs(LineSense.new(), bad)
+        end
       end
     end
   end
