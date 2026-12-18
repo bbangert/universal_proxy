@@ -280,15 +280,29 @@ defmodule UniversalProxy.SendspinSourcePeer do
     send_ws!(peer, {:binary, ciphertext})
   end
 
-  @doc "Send `server/hello`."
-  def hello!(peer, name \\ "Music Assistant") do
-    send_message!(peer, "server/hello", %{"name" => name})
+  @doc """
+  Send `server/hello`. Like aiosendspin 14, it lists the codecs accepted for
+  `source@v1` input (`["flac", "pcm"]` unless `:supported_codecs` says
+  otherwise; `supported_codecs: nil` omits `source@v1_support`).
+  """
+  def hello!(peer, name \\ "Music Assistant", opts \\ []) do
+    support =
+      case Keyword.get(opts, :supported_codecs, ["flac", "pcm"]) do
+        nil -> nil
+        codecs -> %{"supported_codecs" => codecs}
+      end
+
+    send_message!(
+      peer,
+      "server/hello",
+      maybe_put(%{"name" => name}, "source@v1_support", support)
+    )
   end
 
   @doc """
-  Send `server/activate`. `opts[:roles]` defaults to activating `source@v1`;
-  pass `roles: []` plus `activities: ["pairing"]` to exercise the
-  pairing-required path.
+  Send `server/activate`. `opts[:roles]` defaults to activating `source@v1`
+  and `opts[:activities]` to `["playback"]`; pass `roles: []` plus
+  `activities: ["pairing"]` to exercise the pairing-required path.
   """
   def activate!(peer, opts \\ []) do
     payload =
@@ -299,6 +313,15 @@ defmodule UniversalProxy.SendspinSourcePeer do
       |> maybe_put("pairing", Keyword.get(opts, :pairing))
 
     send_message!(peer, "server/activate", payload)
+  end
+
+  @doc """
+  Re-send `server/activate` with only `activities`, keeping the active roles,
+  as aiosendspin 14 does when it declares `playback` before a `start` and
+  drops it after a `stop`.
+  """
+  def set_activities!(peer, activities) do
+    send_message!(peer, "server/activate", %{"activities" => activities})
   end
 
   @doc """
@@ -327,9 +350,12 @@ defmodule UniversalProxy.SendspinSourcePeer do
     end
   end
 
-  @doc "Send `server/command` with a source `start`/`stop`."
-  def command!(peer, command) when command in ["start", "stop"] do
-    send_message!(peer, "server/command", %{"source" => %{"command" => command}})
+  @doc """
+  Send `server/command` with a source `start`/`stop`; `fields` adds to the
+  source object (e.g. `%{"unsupported_format" => true}`).
+  """
+  def command!(peer, command, fields \\ %{}) when command in ["start", "stop"] do
+    send_message!(peer, "server/command", %{"source" => Map.put(fields, "command", command)})
   end
 
   @doc """
@@ -491,24 +517,21 @@ defmodule UniversalProxy.SendspinSourcePeer do
   end
 
   @doc """
-  Pump until a `client/state` whose `available` flag equals `available?`,
-  answering `client/time` (and so advancing the clock filter) along the way.
-
-  Robust to the source having started time-syncing before activation: whether
-  the filter converges before or after the role activates, this keeps answering
-  `client/time` until the desired `client/state` arrives. Returns
+  Pump until the next `client/state`, answering `client/time` along the way,
+  which is what lets the source send it: an active source holds its initial
+  `client/state` until its clock filter has a measurement. Returns
   `{payload, peer}`.
   """
-  def await_client_state!(peer, available?, timeout \\ @default_timeout) do
-    {{:json, "client/state", payload}, peer} =
-      pump!(
-        peer,
-        fn
-          {:json, "client/state", payload} -> Map.get(payload, "available") == available?
-          _event -> false
-        end,
-        timeout
-      )
+  def await_client_state!(peer, timeout \\ @default_timeout),
+    do: await_json!(peer, "client/state", timeout)
+
+  @doc """
+  Wait for one `client/time` and leave it unanswered, stashing anything else
+  in `:messages`, so a test can hold the source's clock filter empty.
+  """
+  def await_unanswered_time!(peer, timeout \\ @default_timeout) do
+    {{:json, "client/time", payload}, peer} =
+      pump!(peer, fn event -> match?({:json, "client/time", _}, event) end, timeout, false)
 
     {payload, peer}
   end

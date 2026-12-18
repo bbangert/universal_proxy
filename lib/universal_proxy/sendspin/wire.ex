@@ -416,17 +416,32 @@ defmodule UniversalProxy.Sendspin.Wire do
   `{:unknown, type, payload}` — never an error — for a type this module
   doesn't recognize, so a future protocol addition degrades gracefully
   instead of breaking an already-deployed client.
+
+  `opts[:inactive_roles]` lists role families (e.g. `["source"]`) that are not
+  active on the connection. A client MUST ignore their objects in
+  `server/command`, leaving them unvalidated (`messaging.md`
+  `server/activate`), so those objects are dropped before parsing and a
+  malformed one is not an error. Default `[]`: every object is validated.
   """
-  @spec decode_message(binary()) ::
+  @spec decode_message(binary(), [{:inactive_roles, [String.t()]}]) ::
           {:ok, {atom(), map()}} | {:unknown, String.t(), map()} | {:error, term()}
-  def decode_message(text) when is_binary(text) do
+  def decode_message(text, opts \\ []) when is_binary(text) and is_list(opts) do
     with {:ok, type, payload} <- decode_envelope(text) do
       case type_tag_and_parser(type) do
-        nil -> {:unknown, type, payload}
-        {tag, parser} -> tag_result(tag, parser.(payload))
+        nil ->
+          {:unknown, type, payload}
+
+        {tag, parser} ->
+          inactive = Keyword.get(opts, :inactive_roles, [])
+          tag_result(tag, parser.(drop_inactive_role_objects(type, payload, inactive)))
       end
     end
   end
+
+  defp drop_inactive_role_objects("server/command", payload, inactive),
+    do: Map.drop(payload, inactive)
+
+  defp drop_inactive_role_objects(_type, payload, _inactive), do: payload
 
   @doc """
   Truncate `text` to at most `max_bytes` bytes of UTF-8 without splitting a
