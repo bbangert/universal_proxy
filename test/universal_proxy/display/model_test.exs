@@ -759,6 +759,23 @@ defmodule UniversalProxy.Display.ModelTest do
       assert m.milkdrop.crashes == []
     end
 
+    test "a viewport that fails to start after the release backs off as usual" do
+      m = md_yielded(restart_ms: 1_000, restart_max_ms: 8_000)
+      m = run!(m, [{:display_event, 9, %{event: "group", playback_state: "paused"}}])
+      {m, effects} = run(m, [{:milkdrop, :released}])
+      assert [_rung] = starts(effects)
+
+      {m, effects} = run(m, [{:viewport, :start_failed, :no_display}])
+      assert m.viewport.status == :backoff
+      assert [{gen, 1_000}] = schedules(effects, :retry)
+      assert gen == m.viewport.gen
+
+      {m, effects} = run(m, [{:timer, :retry, gen}])
+      assert [[connector: "HDMI-A-1", api: :auto]] = starts(effects)
+      {_m, effects} = run(m, [{:viewport, :start_failed, :no_display}])
+      assert [{_gen, 2_000}] = schedules(effects, :retry)
+    end
+
     test "a crash while yielded restarts the viewport at once and holds the next yield" do
       m = md_yielded(milkdrop_retry_ms: 7_000)
       {m, effects} = run(m, [{:milkdrop, :ended, {:crashed, 1}}])
