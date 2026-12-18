@@ -25,6 +25,8 @@ defmodule UniversalProxy.Display.StateMilkDropTest do
   @ring "/run/up-pcm-c0"
   # Each renderer event is a round trip through a Python process.
   @timeout 5_000
+  # The renderer port owner's hang watchdog, out of reach of any test.
+  @no_watchdog [loading_timeout_ms: 3_600_000, silence_ms: 3_600_000]
 
   setup context do
     sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
@@ -235,21 +237,80 @@ defmodule UniversalProxy.Display.StateMilkDropTest do
 
   defp renderer(ctx), do: md(ctx).renderer
 
-  defp cmd_names(skip_file) do
+  defp cmd_names(skip_file), do: skip_file |> cmds() |> Enum.map(& &1["cmd"])
+
+  # What State wrote: the commands the tests write themselves are left out.
+  defp cmds(skip_file),
+    do: skip_file |> all_cmds() |> Enum.reject(&(&1["cmd"] in ["emit", "answer_play", "barrier"]))
+
+  # A final line without its newline may be one the fake is still writing:
+  # it is left for the next read. Every complete line must decode.
+  defp all_cmds(skip_file) do
     case File.read(skip_file <> ".cmds") do
       {:ok, body} ->
-        body |> String.split("\n", trim: true) |> Enum.map(&Jason.decode!(&1)["cmd"])
+        body
+        |> String.split("\n")
+        |> Enum.drop(-1)
+        |> Enum.reject(&(&1 == ""))
+        |> Enum.map(&Jason.decode!/1)
 
       {:error, _} ->
         []
     end
   end
 
-  defp cmds(skip_file) do
-    case File.read(skip_file <> ".cmds") do
-      {:ok, body} -> body |> String.split("\n", trim: true) |> Enum.map(&Jason.decode!/1)
-      {:error, _} -> []
-    end
+  # Once this returns, every command State had written to the renderer is
+  # in the fake's log: the fake logs in order, and this marker is cast
+  # only after State has handled everything sent to it so far.
+  defp barrier(ctx) do
+    _ = :sys.get_state(ctx.state)
+    n = System.unique_integer([:positive])
+    Renderer.command(renderer(ctx), %{cmd: "barrier", n: n})
+    wait_until(fn -> %{"cmd" => "barrier", "n" => n} in all_cmds(ctx.skip_file) end)
+  end
+
+  # With `fake: %{play_hold: true}`, answers the oldest play the fake holds.
+  defp answer_held_play(ctx), do: Renderer.command(renderer(ctx), %{cmd: "answer_play"})
+
+  defp plays(ctx), do: Enum.filter(cmds(ctx.skip_file), &(&1["cmd"] == "play"))
+
+  defp md_state(ctx), do: :sys.get_state(ctx.state).md
+
+  # Timers that decide a test's outcome are armed minutes out and their
+  # messages delivered here, when the test means them to fire.
+  # Fires `phase`'s step timeout, once State has armed it for its configured
+  # duration. `false` (no timer) is greater than any integer in term order,
+  # hence the `is_integer/1`.
+  defp fire_step_timeout(ctx, phase) do
+    %{md: %{session: session, phase: ^phase, timer: timer}, md_timeouts: timeouts} =
+      :sys.get_state(ctx.state)
+
+    configured = Map.fetch!(timeouts, phase)
+    assert is_reference(timer), "no #{phase} step timer armed"
+    left = Process.read_timer(timer)
+
+    assert is_integer(left) and left > 0 and left <= configured,
+           "#{phase} step timer: #{inspect(left)} ms left of #{configured}"
+
+    send(ctx.state, {:milkdrop_timeout, session, phase})
+  end
+
+  defp fire_selection_retry(ctx) do
+    %{selection_retry: retry} = md_state(ctx)
+
+    assert %{ref: ref} = retry
+    assert is_reference(ref), "no selection retry armed: #{inspect(retry)}"
+    send(ctx.state, {:milkdrop_selection_retry, ref})
+  end
+
+  # The model's backoff is checked against its configured first delay; the
+  # schedule effect itself is covered in model_test.exs.
+  defp fire_viewport_retry(ctx) do
+    %{model: %{config: config, viewport: %{status: :backoff, gen: gen, delay_ms: delay}}} =
+      :sys.get_state(ctx.state)
+
+    assert delay == config.restart_ms
+    send(ctx.state, {:display_timer, :retry, gen})
   end
 
   defp sent_commands(ctx),
@@ -352,12 +413,18 @@ defmodule UniversalProxy.Display.StateMilkDropTest do
 
     assert %{screen: :milkdrop, lifecycle: %{status: :yielded}, viewport: nil} = status(ctx)
     assert "take" in cmd_names(ctx.skip_file)
+    Phoenix.PubSub.subscribe(ctx.pubsub, UniversalProxy.MilkDrop.now_playing_topic())
 
     key(ctx, :right)
     key(ctx, :left)
     key(ctx, :select)
     wait_until(fn -> Enum.take(cmd_names(ctx.skip_file), -3) == ["next", "prev", "lock"] end)
-    wait_until(fn -> md(ctx).locked == true end)
+    # Select flips `locked` at once, and the `next`/`prev` answers still
+    # coming set it back: the second Select waits for the lock's own answer.
+    # Only that answer matches: `:toggle_lock` flips `locked` without
+    # broadcasting, and the preset starts nil, so the broadcasts before it
+    # are p1/false and p0/false.
+    assert_receive {:milkdrop_now_playing, %{preset: "p0.milk", locked: true}}, @timeout
     key(ctx, :select)
     wait_until(fn -> List.last(cmd_names(ctx.skip_file)) == "unlock" end)
     wait_until(fn -> md(ctx).locked == false and md(ctx).preset == "p0.milk" end)
@@ -631,9 +698,16 @@ defmodule UniversalProxy.Display.StateMilkDropTest do
   end
 
   test "an unanswered play times out; a renderer that never answers is unresponsive", ctx do
-    ctx = ctx |> start_ui(fake: %{ignore: ["play"]}, timeouts: %{play: 300}) |> presenting()
+    ctx = ctx |> start_ui(fake: %{ignore: ["play"]}, timeouts: %{play: 60_000}) |> presenting()
 
-    assert play(ctx, "a.milk") == {:error, :timeout}
+    pending = Task.async(fn -> play(ctx, "a.milk") end)
+    wait_until(fn -> md(ctx).pending_play == "a.milk" end)
+    %{play: waiting, play_sent: sent} = md_state(ctx)
+    # The caller waits one play timeout; the command stays in flight for two.
+    assert Process.read_timer(waiting.timer) in 1..60_000
+    assert Process.read_timer(sent.timer) in 60_001..120_000
+    send(ctx.state, {:milkdrop_play_timeout, waiting.ref})
+    assert Task.await(pending) == {:error, :timeout}
 
     # Still in flight: a newer play waits behind it, and is superseded.
     first = Task.async(fn -> play(ctx, "a.milk") end)
@@ -642,42 +716,66 @@ defmodule UniversalProxy.Display.StateMilkDropTest do
     assert Task.await(first) == {:error, :superseded}
 
     # Two play timeouts without an answer: plays are refused from then on.
+    # A cancelled timer's message, already delivered, carries an older ref.
+    before = md_state(ctx)
+    send(ctx.state, {:milkdrop_play_stuck, make_ref()})
+    send(ctx.state, {:milkdrop_play_timeout, make_ref()})
+    barrier(ctx)
+    assert md_state(ctx) == before
+    assert Task.yield(second, 0) == nil
+    assert length(plays(ctx)) == 1
+
+    send(ctx.state, {:milkdrop_play_stuck, sent.ref})
     assert Task.await(second) == {:error, :unresponsive}
     assert play(ctx, "c.milk") == {:error, :unresponsive}
-    assert Enum.count(cmd_names(ctx.skip_file), &(&1 == "play")) == 1
+    barrier(ctx)
+    assert length(plays(ctx)) == 1
   end
 
   test "an answer after its caller timed out is not taken for a later play", ctx do
     ctx =
       ctx
-      |> start_ui(fake: %{play_delays: [700]}, timeouts: %{play: 500})
+      |> start_ui(fake: %{play_hold: true}, timeouts: %{play: 60_000})
       |> presenting()
 
-    assert play(ctx, "a.milk", true) == {:error, :timeout}
+    first = Task.async(fn -> play(ctx, "a.milk", true) end)
+    wait_until(fn -> md(ctx).pending_play == "a.milk" end)
+    send(ctx.state, {:milkdrop_play_timeout, md_state(ctx).play.ref})
+    assert Task.await(first) == {:error, :timeout}
+
     # Written only once the first is answered (locked: true), and answered
     # by its own preset event.
-    assert play(ctx, "a.milk", false) == :ok
+    second = Task.async(fn -> play(ctx, "a.milk", false) end)
+    wait_until(fn -> md(ctx).pending_play == "a.milk" end)
+    barrier(ctx)
+    assert plays(ctx) == [%{"cmd" => "play", "preset" => "a.milk", "lock" => true}]
+
+    answer_held_play(ctx)
+    wait_until(fn -> length(plays(ctx)) == 2 end)
+    assert md(ctx).pending_play == "a.milk"
+    answer_held_play(ctx)
+    assert Task.await(second) == :ok
     assert %{preset: "a.milk", locked: false, pending_play: nil} = md(ctx)
 
-    assert Enum.filter(cmds(ctx.skip_file), &(&1["cmd"] == "play")) == [
+    assert plays(ctx) == [
              %{"cmd" => "play", "preset" => "a.milk", "lock" => true},
              %{"cmd" => "play", "preset" => "a.milk", "lock" => false}
            ]
   end
 
   test "next and prev wait for the play in flight", ctx do
-    # The fake keeps reading (and logging) commands while it answers the
-    # play from a timer, so a `next` forwarded now would be logged at once.
-    ctx = ctx |> start_ui(fake: %{play_delays: [600], play_defer: true}) |> presenting()
+    # The fake keeps reading (and logging) commands while it holds the
+    # play, so a `next` forwarded now would be logged.
+    ctx = ctx |> start_ui(fake: %{play_hold: true}, timeouts: %{play: 60_000}) |> presenting()
 
     pending = Task.async(fn -> play(ctx, "x.milk") end)
     wait_until(fn -> md(ctx).pending_play == "x.milk" end)
-    wait_until(fn -> "play" in cmd_names(ctx.skip_file) end)
     key(ctx, :right)
     assert %{md: %{held: [:next]}} = :sys.get_state(ctx.state)
-    Process.sleep(200)
+    barrier(ctx)
     refute "next" in cmd_names(ctx.skip_file)
 
+    answer_held_play(ctx)
     assert Task.await(pending) == :ok
     wait_until(fn -> md(ctx).preset == "p1.milk" end)
     assert %{md: %{held: []}} = :sys.get_state(ctx.state)
@@ -685,29 +783,31 @@ defmodule UniversalProxy.Display.StateMilkDropTest do
   end
 
   test "an unlock during a locked play in flight waits for it, and wins", ctx do
-    ctx = ctx |> start_ui(fake: %{play_delays: [300]}) |> presenting()
+    ctx = ctx |> start_ui(fake: %{play_hold: true}, timeouts: %{play: 60_000}) |> presenting()
 
     pending = Task.async(fn -> play(ctx, "x.milk", true) end)
     wait_until(fn -> md(ctx).pending_play == "x.milk" end)
     assert Display.milkdrop_unlock(ctx.state) == :ok
-    _ = :sys.get_state(ctx.state)
+    barrier(ctx)
     refute "unlock" in cmd_names(ctx.skip_file)
 
+    answer_held_play(ctx)
     assert Task.await(pending) == :ok
     wait_until(fn -> Enum.take(cmd_names(ctx.skip_file), -2) == ["play", "unlock"] end)
     wait_until(fn -> match?(%{preset: "x.milk", locked: false}, md(ctx)) end)
   end
 
   test "an unlock then a remote lock during a locked play keep their order", ctx do
-    ctx = ctx |> start_ui(fake: %{play_delays: [300]}) |> presenting()
+    ctx = ctx |> start_ui(fake: %{play_hold: true}, timeouts: %{play: 60_000}) |> presenting()
 
     pending = Task.async(fn -> play(ctx, "x.milk", true) end)
     wait_until(fn -> md(ctx).pending_play == "x.milk" end)
     assert Display.milkdrop_unlock(ctx.state) == :ok
     key(ctx, :select)
-    _ = :sys.get_state(ctx.state)
+    barrier(ctx)
     refute Enum.any?(cmd_names(ctx.skip_file), &(&1 in ["lock", "unlock"]))
 
+    answer_held_play(ctx)
     assert Task.await(pending) == :ok
     wait_until(fn -> Enum.take(cmd_names(ctx.skip_file), -3) == ["play", "unlock", "lock"] end)
     wait_until(fn -> match?(%{preset: "x.milk", locked: true}, md(ctx)) end)
@@ -722,7 +822,7 @@ defmodule UniversalProxy.Display.StateMilkDropTest do
   end
 
   test "a repeat play of the same id waits for the earlier one's answer", ctx do
-    ctx = ctx |> start_ui(fake: %{play_delays: [300]}) |> presenting()
+    ctx = ctx |> start_ui(fake: %{play_hold: true}, timeouts: %{play: 60_000}) |> presenting()
 
     first = Task.async(fn -> play(ctx, "a.milk", true) end)
     wait_until(fn -> md(ctx).pending_play == "a.milk" end)
@@ -730,10 +830,14 @@ defmodule UniversalProxy.Display.StateMilkDropTest do
     assert Task.await(first) == {:error, :superseded}
 
     # Not answered by the first command's `preset` (locked: true).
+    answer_held_play(ctx)
+    wait_until(fn -> length(plays(ctx)) == 2 end)
+    assert md(ctx).pending_play == "a.milk"
+    answer_held_play(ctx)
     assert Task.await(second) == :ok
     assert %{preset: "a.milk", locked: false, pending_play: nil} = md(ctx)
 
-    assert Enum.filter(cmds(ctx.skip_file), &(&1["cmd"] == "play")) == [
+    assert plays(ctx) == [
              %{"cmd" => "play", "preset" => "a.milk", "lock" => true},
              %{"cmd" => "play", "preset" => "a.milk", "lock" => false}
            ]
@@ -746,7 +850,7 @@ defmodule UniversalProxy.Display.StateMilkDropTest do
       ctx
       |> start_ui(
         milkdrop_opts: [selection_file: selection_file],
-        timeouts: %{selection_retry: 50}
+        timeouts: %{selection_retry: 60_000}
       )
       |> presenting()
 
@@ -756,11 +860,18 @@ defmodule UniversalProxy.Display.StateMilkDropTest do
 
     capture_log(fn ->
       selection_changed(ctx, %{gen: 3, favourites: ["a.milk"]})
-      wait_until(fn -> md(ctx).selection_retries >= 2 end)
+      wait_until(fn -> md(ctx).selection_retries == 1 end)
+      assert Process.read_timer(md_state(ctx).selection_retry.timer) in 1..60_000
+      fire_selection_retry(ctx)
+      wait_until(fn -> md(ctx).selection_retries == 2 end)
     end)
 
+    # The backoff doubles.
+    assert Process.read_timer(md_state(ctx).selection_retry.timer) in 60_001..120_000
+    barrier(ctx)
     assert reloads(ctx) == 0
     File.rmdir!(selection_file <> ".tmp")
+    fire_selection_retry(ctx)
     wait_until(fn -> md(ctx).selection.gen == 3 end)
     assert reloads(ctx) == 1
     assert md(ctx).selection_retries == 0
@@ -774,7 +885,7 @@ defmodule UniversalProxy.Display.StateMilkDropTest do
       ctx
       |> start_ui(
         milkdrop_opts: [selection_file: selection_file],
-        timeouts: %{selection_retry: 600}
+        timeouts: %{selection_retry: 60_000}
       )
       |> presenting()
 
@@ -797,6 +908,7 @@ defmodule UniversalProxy.Display.StateMilkDropTest do
     assert md(ctx).selection_retries == 1
 
     File.rmdir!(selection_file <> ".tmp")
+    fire_selection_retry(ctx)
     wait_until(fn -> md(ctx).selection.gen == 2 end)
     assert md(ctx).selection_retries == 0
   end
@@ -813,7 +925,11 @@ defmodule UniversalProxy.Display.StateMilkDropTest do
 
     ctx =
       ctx
-      |> start_ui(fake: %{play_delays: [800]}, milkdrop_opts: [store: store])
+      |> start_ui(
+        fake: %{play_hold: true, ignore: ["release"]},
+        timeouts: %{releasing: 60_000},
+        milkdrop_opts: [store: store]
+      )
       |> presenting()
 
     opts = [display: ctx.state, store: store]
@@ -825,8 +941,14 @@ defmodule UniversalProxy.Display.StateMilkDropTest do
     assert UniversalProxy.MilkDrop.play("b.milk", true, opts) == {:error, :not_presenting}
     assert Store.settings(store).locked == "b.milk"
 
-    # The renderer answers the play (locked: true) before `released`, so
-    # its lock write has been tried once the session is over.
+    # The renderer answers the play (locked: true) while still releasing.
+    # Its port owner writes the lock before passing the event on, so once
+    # State has it the late write has been made, and fenced off.
+    answer_held_play(ctx)
+    wait_until(fn -> match?(%{phase: :releasing, preset: "a.milk", locked: true}, md(ctx)) end)
+    assert :sys.get_state(renderer(ctx)).locked == "a.milk"
+    assert Store.settings(store).locked == "b.milk"
+    Renderer.command(renderer(ctx), %{cmd: "emit", line: ~s({"event":"released"})})
     wait_until(fn -> md(ctx).phase == nil end)
     assert Store.settings(store).locked == "b.milk"
   end
@@ -929,7 +1051,7 @@ defmodule UniversalProxy.Display.StateMilkDropTest do
 
   test "a viewport that fails to start after the release gets the renderer's exit only once it runs",
        ctx do
-    ctx = ctx |> start_ui(model_opts: [restart_ms: 200]) |> presenting()
+    ctx = ctx |> start_ui() |> presenting()
     pid = renderer(ctx)
     Agent.update(ctx.world, &%{&1 | viewport_fails: 1})
 
@@ -944,12 +1066,14 @@ defmodule UniversalProxy.Display.StateMilkDropTest do
     assert log =~ "the viewport did not start after MilkDrop released the display"
     assert %{lifecycle: %{status: :backoff}, viewport: nil} = status(ctx)
     assert md(ctx).renderer == pid
+    barrier(ctx)
     refute "exit" in cmd_names(ctx.skip_file)
     refute_received {:audio, :pcm_tap, @key, false}
 
     # The retry runs the viewport; only then does the renderer exit. `cmds`
     # is the log as of the viewport's start, so it can't race the exit that
     # the viewport's running triggers.
+    fire_viewport_retry(ctx)
     assert_receive {:viewport_start, cmds}, @timeout
     assert List.last(cmds) == "release"
     assert Enum.filter(cmds, &(&1 in ["take", "exit"])) == ["take"]
@@ -962,7 +1086,7 @@ defmodule UniversalProxy.Display.StateMilkDropTest do
 
   test "a viewport that never comes back after the release ends the session once the recovery budget is spent",
        ctx do
-    ctx = ctx |> start_ui(timeouts: %{recovering: 300}) |> presenting()
+    ctx = ctx |> start_ui(timeouts: %{recovering: 60_000}) |> presenting()
     %{os_pid: os_pid} = :sys.get_state(renderer(ctx))
     Agent.update(ctx.world, &%{&1 | viewport_fails: :always})
 
@@ -970,12 +1094,14 @@ defmodule UniversalProxy.Display.StateMilkDropTest do
       capture_log(fn ->
         paused(ctx)
         wait_until(fn -> md(ctx).phase == :recovering end)
+        barrier(ctx)
         refute "exit" in cmd_names(ctx.skip_file)
+        fire_step_timeout(ctx, :recovering)
         assert_receive {:audio, :pcm_tap, @key, false}, @timeout
         wait_until(fn -> md(ctx).phase == nil end)
       end)
 
-    assert log =~ "did not come back within 300 ms of MilkDrop's release"
+    assert log =~ "did not come back within 60000 ms of MilkDrop's release"
     assert Enum.take(cmd_names(ctx.skip_file), -2) == ["release", "exit"]
     assert %{last: %{outcome: :requested, phase: :exiting}, failures: 0, latch: nil} = md(ctx)
     assert %{lifecycle: %{status: :backoff}, viewport: nil} = status(ctx)
@@ -1081,14 +1207,16 @@ defmodule UniversalProxy.Display.StateMilkDropTest do
   # A renderer that outlives its port may still hold DRM master: the
   # viewport waits until the reaper has it gone.
   test "after a killed port owner the viewport waits for the renderer to be reaped", ctx do
-    ctx = ctx |> start_ui(fake: %{ignore_eof: true}, kill_grace_ms: 500) |> presenting()
+    ctx = ctx |> start_ui(fake: %{ignore_eof: true}, kill_grace_ms: 60_000) |> presenting()
     %{os_pid: os_pid} = :sys.get_state(renderer(ctx))
 
     Process.exit(renderer(ctx), :kill)
     wait_until(fn -> md(ctx).phase == :reaping end)
-    assert File.exists?("/proc/#{os_pid}")
+    assert os_process_running?(os_pid)
     refute_received {:fake_renderer, :start, _opts}
 
+    # Gone as the reaper's SIGKILL would have it; the reaper notices.
+    kill_os_pid(os_pid)
     assert_receive {:fake_renderer, :start, _opts}, @timeout
     refute os_process_running?(os_pid)
     refute File.exists?(ctx.skip_file <> ".eof")
@@ -1104,16 +1232,22 @@ defmodule UniversalProxy.Display.StateMilkDropTest do
     ctx =
       start_ui(ctx,
         fake: %{ignore: ["release"], ignore_eof: true},
-        timeouts: %{releasing: 200},
-        kill_grace_ms: 500
+        timeouts: %{releasing: 60_000},
+        kill_grace_ms: 60_000
       )
 
     ctx = presenting(ctx)
     %{os_pid: os_pid} = :sys.get_state(renderer(ctx))
 
     paused(ctx)
+    wait_until(fn -> md(ctx).phase == :releasing end)
+    fire_step_timeout(ctx, :releasing)
     wait_until(fn -> md(ctx).phase == :reaping end)
-    assert File.exists?("/proc/#{os_pid}")
+    assert os_process_running?(os_pid)
+    refute_received {:fake_renderer, :start, _opts}
+
+    # Gone as the reaper's SIGKILL would have it; the reaper notices.
+    kill_os_pid(os_pid)
     assert_receive {:fake_renderer, :start, _opts}, @timeout
     refute os_process_running?(os_pid)
     assert_received {:audio, :pcm_tap, @key, false}
@@ -1148,7 +1282,7 @@ defmodule UniversalProxy.Display.StateMilkDropTest do
         ctx =
           start_ui(ctx,
             fake: %{ignore_eof: true},
-            timeouts: %{reaping: 300},
+            timeouts: %{reaping: 60_000},
             kill_grace_ms: 60_000
           )
 
@@ -1157,6 +1291,8 @@ defmodule UniversalProxy.Display.StateMilkDropTest do
 
         Process.exit(renderer(ctx), :kill)
         wait_until(fn -> md(ctx).phase == :reaping end)
+        refute_received {:fake_renderer, :start, _opts}
+        fire_step_timeout(ctx, :reaping)
         assert_receive {:fake_renderer, :start, _opts}, @timeout
         assert File.exists?("/proc/#{os_pid}")
         wait_until(fn -> md(ctx).phase == nil end)
@@ -1214,7 +1350,8 @@ defmodule UniversalProxy.Display.StateMilkDropTest do
           start_ui(ctx,
             fake: %{take_hang_loading: "loop.milk"},
             milkdrop_opts: [loading_timeout_ms: 100],
-            model_opts: [milkdrop_retry_ms: 1]
+            model_opts: [milkdrop_retry_ms: 1],
+            timeouts: %{tapping: 60_000, preparing: 60_000, taking: 60_000}
           )
 
         ctx |> milkdrop_mode() |> playing()
@@ -1228,8 +1365,8 @@ defmodule UniversalProxy.Display.StateMilkDropTest do
     assert log =~ "3 renderer failures in 10 min (last: {:crashed, :hang})"
   end
 
-  # The renderer's watchdog keeps its production deadlines (10 s / 30 s),
-  # so State's shorter step timeout fires first, as on a device.
+  # The renderer's own watchdog is pinned out of reach, so the injected
+  # step timeout is the only timer that can end each of these sessions.
   describe "a step timeout on a hung preset" do
     setup ctx do
       store =
@@ -1249,11 +1386,14 @@ defmodule UniversalProxy.Display.StateMilkDropTest do
       ctx =
         start_ui(ctx,
           fake: %{take_hang_loading: "loop.milk"},
-          timeouts: %{taking: 300},
-          milkdrop_opts: [store: ctx.store]
+          timeouts: %{tapping: 60_000, preparing: 60_000, taking: 60_000},
+          milkdrop_opts: [store: ctx.store] ++ @no_watchdog
         )
 
       ctx |> milkdrop_mode() |> playing()
+      wait_until(fn -> md(ctx).phase == :taking end)
+      wait_until(fn -> :sys.get_state(renderer(ctx)).loading == "loop.milk" end)
+      fire_step_timeout(ctx, :taking)
       wait_until(fn -> md(ctx).last != nil end)
       assert %{outcome: {:crashed, {:timeout, :taking}}} = md(ctx).last
       assert Store.skipped(ctx.store, @version) == %{"loop.milk" => "hang"}
@@ -1264,11 +1404,14 @@ defmodule UniversalProxy.Display.StateMilkDropTest do
       ctx =
         start_ui(ctx,
           fake: %{startup_preset: "first.milk", hold_prepared: true},
-          timeouts: %{preparing: 300},
-          milkdrop_opts: [store: ctx.store]
+          timeouts: %{tapping: 60_000, preparing: 60_000},
+          milkdrop_opts: [store: ctx.store] ++ @no_watchdog
         )
 
       ctx |> milkdrop_mode() |> playing()
+      wait_until(fn -> md(ctx).phase == :preparing end)
+      wait_until(fn -> :sys.get_state(renderer(ctx)).showing == "first.milk" end)
+      fire_step_timeout(ctx, :preparing)
       wait_until(fn -> md(ctx).last != nil end)
       assert %{outcome: {:crashed, {:timeout, :preparing}}} = md(ctx).last
       assert Store.skipped(ctx.store, @version) == %{"first.milk" => "hang"}
@@ -1277,12 +1420,17 @@ defmodule UniversalProxy.Display.StateMilkDropTest do
     @tag capture_log: true
     test "skips a warm-up still unanswered when release times out", ctx do
       ctx =
-        start_ui(ctx, timeouts: %{releasing: 300}, milkdrop_opts: [store: ctx.store])
+        start_ui(ctx,
+          timeouts: %{releasing: 60_000},
+          milkdrop_opts: [store: ctx.store] ++ @no_watchdog
+        )
         |> presenting()
 
       Renderer.command(renderer(ctx), %{cmd: "hang_loading", preset: "loop.milk"})
       wait_until(fn -> :sys.get_state(renderer(ctx)).loading == "loop.milk" end)
       paused(ctx)
+      wait_until(fn -> md(ctx).phase == :releasing end)
+      fire_step_timeout(ctx, :releasing)
 
       wait_until(fn -> md(ctx).last != nil end)
       assert %{outcome: {:crashed, {:timeout, :releasing}}} = md(ctx).last
@@ -1294,14 +1442,68 @@ defmodule UniversalProxy.Display.StateMilkDropTest do
       ctx =
         start_ui(ctx,
           fake: %{startup_preset: "first.milk", ignore: ["take"]},
-          timeouts: %{taking: 300},
-          milkdrop_opts: [store: ctx.store]
+          timeouts: %{tapping: 60_000, preparing: 60_000, taking: 60_000},
+          milkdrop_opts: [store: ctx.store] ++ @no_watchdog
         )
 
       ctx |> milkdrop_mode() |> playing()
+      wait_until(fn -> md(ctx).phase == :taking end)
+      fire_step_timeout(ctx, :taking)
       wait_until(fn -> md(ctx).last != nil end)
       assert %{outcome: {:crashed, {:timeout, :taking}}} = md(ctx).last
       assert Store.skipped(ctx.store, @version) == %{}
+    end
+  end
+
+  # The step timers as shipped: each is read, none is let run out. A timer
+  # armed for `ms` after `t0` and read with `left` to go at `t1` satisfies
+  # `left <= ms <= left + (t1 - t0)` however slow the runner is.
+  describe "the default step timeouts" do
+    defp assert_default_timer(ctx, phase, ms, trigger) do
+      t0 = System.monotonic_time(:millisecond)
+      trigger.()
+      wait_until(fn -> md(ctx).phase == phase end)
+      %{md: %{phase: ^phase, timer: timer}} = :sys.get_state(ctx.state)
+      left = Process.read_timer(timer)
+      t1 = System.monotonic_time(:millisecond)
+
+      # +2: both clocks are read in whole milliseconds.
+      assert is_integer(left) and left > 0 and left <= ms and ms <= left + (t1 - t0) + 2,
+             "#{phase} step timer: #{inspect(left)} ms left after #{t1 - t0} ms, want #{ms}"
+    end
+
+    test "preparing: 20 s", ctx do
+      ctx = start_ui(ctx, fake: %{hold_prepared: true})
+      assert_default_timer(ctx, :preparing, 20_000, fn -> ctx |> milkdrop_mode() |> playing() end)
+    end
+
+    test "taking: 5 s", ctx do
+      ctx = start_ui(ctx, fake: %{ignore: ["take"]})
+      assert_default_timer(ctx, :taking, 5_000, fn -> ctx |> milkdrop_mode() |> playing() end)
+    end
+
+    test "releasing: 3 s", ctx do
+      ctx = ctx |> start_ui(fake: %{ignore: ["release"]}) |> presenting()
+      assert_default_timer(ctx, :releasing, 3_000, fn -> paused(ctx) end)
+    end
+
+    test "recovering: 45 s", ctx do
+      ctx = ctx |> start_ui() |> presenting()
+      Agent.update(ctx.world, &%{&1 | viewport_fails: :always})
+      capture_log(fn -> assert_default_timer(ctx, :recovering, 45_000, fn -> paused(ctx) end) end)
+    end
+
+    test "exiting: 3 s", ctx do
+      ctx = start_ui(ctx, fake: %{hold_prepared: true, ignore: ["exit"]})
+      ctx |> milkdrop_mode() |> playing()
+      wait_until(fn -> md(ctx).phase == :preparing end)
+      assert_default_timer(ctx, :exiting, 3_000, fn -> paused(ctx) end)
+    end
+
+    test "reaping: 3 s", ctx do
+      ctx = ctx |> start_ui(fake: %{ignore_eof: true}, kill_grace_ms: 60_000) |> presenting()
+      pid = renderer(ctx)
+      assert_default_timer(ctx, :reaping, 3_000, fn -> Process.exit(pid, :kill) end)
     end
   end
 
@@ -1437,7 +1639,10 @@ defmodule UniversalProxy.Display.StateMilkDropTest do
 
   test "a pack retrying keeps the preparing screen, then yields once ready", ctx do
     retrying = {:retrying, {:transport, :nxdomain}, 5_000}
-    ctx = start_ui(ctx, pack: :absent, ensured: retrying, model_opts: [milkdrop_notice_ms: 100])
+    # A notice shown by mistake would still be up when the screen is checked.
+    ctx =
+      start_ui(ctx, pack: :absent, ensured: retrying, model_opts: [milkdrop_notice_ms: 60_000])
+
     ctx |> milkdrop_mode() |> playing()
     assert_receive :pack_ensure, @timeout
 

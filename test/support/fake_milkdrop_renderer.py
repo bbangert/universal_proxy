@@ -39,6 +39,9 @@ only what the tests drive.
     {"cmd":"crash_on_loading","preset":F,"status":N}
                                   → {"event":"loading","preset":F} + exit N
     {"cmd":"stats","ms":N}        → {"event":"stats"} every N ms from then on
+    {"cmd":"answer_play"}         → answer the oldest play held by play_hold
+    {"cmd":"barrier",...}         → nothing (logged, so a test knows every
+                                    command written before it was read)
 
 Startup behaviour for tests that don't hold the port (Display.State starts
 it) comes from an optional <pack-dir>/fake.json:
@@ -51,10 +54,9 @@ it) comes from an optional <pack-dir>/fake.json:
                                     prepared, as the real binary's start
     {"take_hang_loading": F}      → answer take with loading F, then as stall
     {"refuse": {F: reason}}       → play F is refused with reason
-    {"play_delay_ms": N}          → answer each play N ms after reading it
-    {"play_delays": [N, ...]}     → the same for the first plays, in order
-    {"play_defer": true}          → answer them from a timer instead, reading
-                                    (and logging) later commands meanwhile
+    {"play_hold": true}           → answer each play only on answer_play,
+                                    reading (and logging) later commands
+                                    meanwhile
 
 It touches <skip-file>.spawned first thing, so tests can tell it was ever
 started. Every stdin line is appended to <skip-file>.cmds, so tests can
@@ -185,7 +187,7 @@ def main():
         emit({"event": "preset", "file": current, "locked": locked, "cause": cause})
 
     refuse = fake.get("refuse", {})
-    play_delays = list(fake.get("play_delays", []))
+    held_plays = []
 
     def answer_play(cmd):
         nonlocal current, locked
@@ -262,12 +264,13 @@ def main():
         elif name == "reload_selection":
             emit(selection_event(read_selection(args.selection_file)))
         elif name == "play":
-            delay = play_delays.pop(0) if play_delays else fake.get("play_delay_ms", 0)
-            if fake.get("play_defer"):
-                threading.Timer(delay / 1000.0, answer_play, [cmd]).start()
+            if fake.get("play_hold"):
+                held_plays.append(cmd)
             else:
-                time.sleep(delay / 1000.0)
                 answer_play(cmd)
+        elif name == "answer_play":
+            if held_plays:
+                answer_play(held_plays.pop(0))
         elif name in ("lock", "unlock"):
             locked = name == "lock"
             emit_preset(name)
