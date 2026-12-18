@@ -80,6 +80,9 @@ defmodule UniversalProxy.SendspinSourcePeer do
     :psk_category,
     :suite,
     :pairing,
+    # Pairing `server/activate`s sent since the last (re-)handshake: the
+    # server's own count, which `client/pair-init` must match.
+    pairing_index: 0,
     clock_offset_us: 0,
     frames: [],
     audio: [],
@@ -187,7 +190,8 @@ defmodule UniversalProxy.SendspinSourcePeer do
       | noise: noise,
         handshake_hash: Decibel.handshake_hash(noise),
         suite: suite,
-        client_id: client_id
+        client_id: client_id,
+        pairing_index: 0
     }
   end
 
@@ -249,7 +253,8 @@ defmodule UniversalProxy.SendspinSourcePeer do
         handshake_hash: Decibel.handshake_hash(noise),
         psk: psk,
         psk_id: psk_id,
-        psk_category: category
+        psk_category: category,
+        pairing_index: 0
     }
   end
 
@@ -317,18 +322,31 @@ defmodule UniversalProxy.SendspinSourcePeer do
   @doc """
   Send `server/activate`. `opts[:roles]` defaults to activating `source@v1`
   and `opts[:activities]` to `["playback"]`; pass `roles: []` plus
-  `activities: ["pairing"]` to exercise the pairing-required path.
+  `activities: ["pairing"]` to exercise the pairing-required path. A pairing
+  activation advances the peer's `pairing_index`, as aiosendspin counts it.
   """
   def activate!(peer, opts \\ []) do
+    activities = Keyword.get(opts, :activities, ["playback"])
+
     payload =
       %{
-        "activities" => Keyword.get(opts, :activities, ["playback"]),
+        "activities" => activities,
         "active_roles" => Keyword.get(opts, :roles, ["source@v1"])
       }
       |> maybe_put("pairing", Keyword.get(opts, :pairing))
 
+    peer =
+      if "pairing" in activities, do: %{peer | pairing_index: peer.pairing_index + 1}, else: peer
+
     send_message!(peer, "server/activate", payload)
   end
+
+  @doc """
+  Leave pairing the way aiosendspin 14 does after any attempt that did not
+  pair (either side's `pair/abort`, or its own timeout): a `server/activate`
+  without `pairing`, here on a connection with no playback or roles.
+  """
+  def leave_pairing!(peer), do: activate!(peer, roles: [], activities: [])
 
   @doc """
   Re-send `server/activate` with only `activities`, keeping the active roles,
@@ -383,20 +401,39 @@ defmodule UniversalProxy.SendspinSourcePeer do
   (it sets `pairing != nil`), so every helper *after* this one is strict.
 
   Opens a fresh `UniversalProxy.SendspinPairingServer` attempt bound to this
-  connection's handshake hash and to the `pairing_index` the client chose, so
-  a retry after a failed attempt really is a second attempt. Returns
+  connection's handshake hash and to the peer's own count of pairing
+  activations, so a retry after a failed attempt really is a second attempt.
+  Like aiosendspin's `_receive_pair_init`, a `client/pair-init` behind that
+  count is a leftover and skipped, and one ahead of it fails. Returns
   `{pairing_index, peer}`.
   """
   def await_pair_init!(peer, opts \\ [], timeout \\ @default_timeout) do
     {payload, peer} = await_json!(peer, "client/pair-init", timeout)
     index = Map.fetch!(payload, "pairing_index")
 
+    cond do
+      index < peer.pairing_index ->
+        await_pair_init!(peer, opts, timeout)
+
+      index > peer.pairing_index ->
+        flunk("client/pair-init pairing_index #{index} is ahead of #{peer.pairing_index}")
+
+      true ->
+        open_server_attempt!(peer, payload, opts)
+    end
+  end
+
+  defp open_server_attempt!(peer, payload, opts) do
+    index = peer.pairing_index
+    pairing_psk = if peer.psk_category == :pairing, do: peer.psk
+
     pairing =
       PairingServer.start(
         handshake_hash: peer.handshake_hash,
         pairing_index: index,
         suite: peer.suite,
-        method: Keyword.get(opts, :method, :dynamic_pairing_code)
+        method: Keyword.get(opts, :method, :dynamic_pairing_code),
+        pairing_psk: pairing_psk
       )
 
     case PairingServer.handle(pairing, "client/pair-init", payload) do
@@ -445,10 +482,9 @@ defmodule UniversalProxy.SendspinSourcePeer do
   @doc """
   Wait for `client/pair-auth` and answer it with `server/pair-confirm`.
 
-  Strict: once the exchange is live (from `client/pair-init` onwards) aiosendspin's
-  `_receive_pairing` does blocking sequential receives and rejects any interleaved
-  non-pairing frame as malformed, so this flunks on a stray `client/time` rather
-  than tolerating it (`await_pairing_json!/3`).
+  Strict: once the exchange is live (from `client/pair-init` onwards) this
+  flunks on a stray `client/time` rather than tolerating it
+  (`await_pairing_json!/3`).
   """
   def serve_pair_auth!(peer, timeout \\ @default_timeout) do
     {payload, peer} = await_pairing_json!(peer, "client/pair-auth", timeout)
@@ -472,6 +508,19 @@ defmodule UniversalProxy.SendspinSourcePeer do
 
     peer = send_pairing!(%{peer | pairing: pairing}, messages)
     {PairingServer.psk(pairing), peer}
+  end
+
+  @doc """
+  Wait for `client/pair-pending` and check it as aiosendspin does: its
+  `pairing_index` is the peer's own count and its `message`, if any, fits in
+  200 bytes of UTF-8. Returns `{message, peer}`.
+  """
+  def await_pair_pending!(peer, timeout \\ @default_timeout) do
+    {payload, peer} = await_json!(peer, "client/pair-pending", timeout)
+    assert payload["pairing_index"] == peer.pairing_index
+    message = payload["message"]
+    assert is_nil(message) or byte_size(message) <= 200
+    {message, peer}
   end
 
   @doc "Wait for a `pair/abort` from the client, returning `{reason, peer}`."
@@ -510,13 +559,14 @@ defmodule UniversalProxy.SendspinSourcePeer do
   @doc """
   Wait for one pairing message of `type`, refusing to pump anything else.
 
-  Mirrors aiosendspin's `_receive_pairing`, which does a blocking sequential
-  receive of the next expected pairing message and treats ANY other frame — a
-  `client/time` keepalive, an audio chunk — as malformed, aborting the pairing.
-  So this flunks on a non-pairing frame instead of answering it, which is what
-  makes the tests catch keepalive interleaved with a live exchange (the bug that
-  broke real MA with "malformed message awaiting ClientPairAuthMessage"). Returns
-  `{payload, peer}`.
+  Earlier aiosendspin read the live exchange with blocking sequential receives
+  and treated ANY other frame — a `client/time` keepalive, an audio chunk — as
+  malformed, aborting the pairing ("malformed message awaiting
+  ClientPairAuthMessage" on real MA). aiosendspin 14 routes pairing frames to
+  the attempt and the rest to its main loop, and still reads only pairing
+  frames from legacy-generation clients. The source keeps its keepalive out of
+  the exchange either way, and this flunks on a non-pairing frame instead of
+  answering it so the tests pin that. Returns `{payload, peer}`.
   """
   def await_pairing_json!(peer, type, timeout \\ @default_timeout) do
     case next!(peer, timeout) do
