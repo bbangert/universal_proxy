@@ -222,6 +222,10 @@ defmodule UniversalProxy.Audio.Input.Source do
       nothing: the challenger is parked, the incumbent is probed for liveness
       (a `client/time` round trip), and the challenger is promoted only if the
       incumbent fails that probe. Accepts are also rate-limited per source.
+      A displaced incumbent whose activities include `pairing` is sent
+      `pair/abort` `concurrent_attempt` before the close; a pairing attempt in
+      progress is never displaced. A parked or refused challenger is closed
+      without a message: it has no Noise session to carry one.
     * **No outbound fragmentation.** Every message we send is far below the
       65535-byte Noise transport limit (a 20 ms PCM frame is 3,849 bytes), so
       we only *decode* fragments (type 1, via `Wire.Reassembler`), never emit
@@ -768,7 +772,7 @@ defmodule UniversalProxy.Audio.Input.Source do
 
         state =
           state
-          |> teardown_connection(:replaced)
+          |> displace_incumbent(:replaced)
           |> tap(&notify(&1, :disconnected))
 
         {:noreply, adopt_socket(record_accept(state), pid)}
@@ -832,19 +836,26 @@ defmodule UniversalProxy.Audio.Input.Source do
         %{liveness_gen: gen, parked_socket: pid} = state
       )
       when not is_nil(gen) and is_pid(pid) do
-    Logger.info(
-      "Audio.Input.Source #{inspect(state.key)} incumbent failed liveness probe; " <>
-        "promoting the parked connection"
-    )
+    if pairing_in_progress?(state) do
+      # Never displace a pairing attempt in progress. Its own pair-init cancels
+      # the probe, so this is defensive: drop the expired timer so the
+      # challenger is re-probed once the attempt resolves (`maybe_probe_parked/1`).
+      {:noreply, cancel_liveness_timer(state)}
+    else
+      Logger.info(
+        "Audio.Input.Source #{inspect(state.key)} incumbent failed liveness probe; " <>
+          "promoting the parked connection"
+      )
 
-    {^pid, state} = take_parked(state)
+      {^pid, state} = take_parked(state)
 
-    state =
-      state
-      |> teardown_connection(:liveness_failed)
-      |> tap(&notify(&1, :disconnected))
+      state =
+        state
+        |> displace_incumbent(:liveness_failed)
+        |> tap(&notify(&1, :disconnected))
 
-    {:noreply, adopt_socket(state, pid)}
+      {:noreply, adopt_socket(state, pid)}
+    end
   end
 
   # Stale or superseded probe timeout, or one with no challenger still parked:
@@ -1100,6 +1111,39 @@ defmodule UniversalProxy.Audio.Input.Source do
       {:error, reason} -> fail(state, reason)
     end
   end
+
+  # Tear down an incumbent that a challenger displaces. One whose activities
+  # include `pairing` is told `pair/abort` `concurrent_attempt` first
+  # (`connection.md` "Multiple servers"; the sender closes after it). Only an
+  # activated, non-rekeying session may carry it: before its first
+  # `server/activate`, and between a re-handshake and the activation that
+  # follows it, the client sends nothing but the handshake. A pairing attempt
+  # in progress never reaches here (`pairing_in_progress?/1`).
+  #
+  # The test is the declared activity, not a live offer, as in aiosendspin's
+  # client (`is_pairing`): an abort for an attempt the server already ended,
+  # or after our own abort, has no effect (`pairing.md` `pair/abort`).
+  defp displace_incumbent(state, reason) do
+    if displaced_pairing?(state.conn) do
+      case send_json(state, Wire.encode_pair_abort(:concurrent_attempt)) do
+        :ok ->
+          :ok
+
+        {:error, error} ->
+          Logger.debug(
+            "Audio.Input.Source #{inspect(state.key)} could not send pair/abort " <>
+              "concurrent_attempt to a displaced connection: #{inspect(error)}"
+          )
+      end
+    end
+
+    teardown_connection(state, reason)
+  end
+
+  defp displaced_pairing?(%{activated: true, rekeying: false, activities: activities}),
+    do: :pairing in activities
+
+  defp displaced_pairing?(_conn), do: false
 
   # Park a challenger behind a live trust-`user` incumbent and probe the
   # incumbent's liveness. Only one challenger parks at a time.

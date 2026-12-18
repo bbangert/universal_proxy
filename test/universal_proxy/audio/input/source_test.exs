@@ -2773,6 +2773,7 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
     # the challenger takes the slot as a fresh connection.
     test "a parked challenger arms no timer and is promoted when it fires", ctx do
       {source, peer} = bring_up!(ctx, incumbent_probe_ms: @no_reply_timeout)
+      assert_receive {:source_event, @key, :connected}, 2_000
       %{conn: %{bring_up: {_timer, gen} = armed}} = :sys.get_state(source)
 
       challenger =
@@ -2786,13 +2787,15 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
                :sys.get_state(source)
 
       assert is_pid(parked)
-      _peer = peer |> Peer.barrier!(source, answer_time: false) |> Peer.assert_no_stray!()
+      peer = peer |> Peer.barrier!(source, answer_time: false) |> Peer.assert_no_stray!()
 
       send(source, {:bring_up_timeout, gen})
       assert_receive {:source_event, @key, :disconnected}, 2_000
       assert_receive {:source_event, @key, :connected}, 2_000
       refute_received {:source_event, @key, {:error, _}}
-      assert Peer.closed?(peer, 2_000)
+
+      # Never activated, so it is closed without a message.
+      assert {[], {1000, _reason}, _peer} = Peer.await_close!(peer)
 
       assert %{socket: ^parked, parked_socket: nil, conn: %{bring_up: {_timer2, new_gen}}} =
                :sys.get_state(source)

@@ -704,6 +704,88 @@ defmodule UniversalProxy.SendspinSourcePeer do
     peer
   end
 
+  @doc """
+  Read until the source closes the connection with a websocket close frame.
+
+  Returns `{frames, {code, reason}, peer}`: the non-audio frames that came
+  before the close (oldest first, including any already stashed by an earlier
+  pump, which may have stashed the close itself), the close frame's code and
+  reason, and the peer with `:messages` cleared. Audio goes to `:audio`;
+  `client/time` is stashed, not answered. `timeout` bounds the whole wait.
+  Flunks, listing the frames read so far, on a receive timeout or a TCP close
+  without a close frame.
+  """
+  def await_close!(peer, timeout \\ @default_timeout) do
+    deadline = System.monotonic_time(:millisecond) + timeout
+
+    case Enum.split_while(Enum.reverse(peer.messages), &(not match?({:close, _, _}, &1))) do
+      {before, [{:close, code, reason} | _rest]} ->
+        {before, {code, reason}, %{peer | messages: []}}
+
+      {_before, []} ->
+        await_close_loop(peer, deadline, timeout, nil)
+    end
+  end
+
+  defp await_close_loop(%__MODULE__{frames: [_ | _]} = peer, deadline, timeout, error) do
+    case next!(peer, 0) do
+      {{:close, code, reason}, peer} ->
+        {frames, peer} = take_stray(peer)
+        {frames, {code, reason}, peer}
+
+      {{:audio, timestamp_us, payload}, peer} ->
+        peer = %{peer | audio: [{timestamp_us, payload} | peer.audio]}
+        await_close_loop(peer, deadline, timeout, error)
+
+      {event, peer} ->
+        await_close_loop(%{peer | messages: [event | peer.messages]}, deadline, timeout, error)
+    end
+  end
+
+  defp await_close_loop(peer, _deadline, timeout, error) when not is_nil(error) do
+    flunk(
+      "expected a websocket close frame but #{describe_recv_error(error, timeout)}; " <>
+        "frames before it: #{inspect(Enum.reverse(peer.messages))}"
+    )
+  end
+
+  defp await_close_loop(peer, deadline, timeout, nil) do
+    remaining = deadline - System.monotonic_time(:millisecond)
+
+    if remaining <= 0 do
+      await_close_loop(peer, deadline, timeout, :timeout)
+    else
+      case Mint.WebSocket.recv(peer.conn, 0, remaining) do
+        {:ok, conn, responses} ->
+          peer |> absorb_responses(conn, responses) |> await_close_loop(deadline, timeout, nil)
+
+        # Responses read before the error are kept: the close may be among them.
+        {:error, conn, error, responses} ->
+          peer |> absorb_responses(conn, responses) |> await_close_loop(deadline, timeout, error)
+      end
+    end
+  end
+
+  defp absorb_responses(peer, conn, responses) do
+    {websocket, frames} =
+      for {:data, _ref, data} <- responses, reduce: {peer.websocket, peer.frames} do
+        {websocket, acc} ->
+          {:ok, websocket, frames} = Mint.WebSocket.decode(websocket, data)
+          {websocket, acc ++ frames}
+      end
+
+    %{peer | conn: conn, websocket: websocket, frames: frames}
+  end
+
+  defp describe_recv_error(error, timeout)
+       when error == :timeout or error == %Mint.TransportError{reason: :timeout},
+       do: "none arrived within #{timeout} ms"
+
+  defp describe_recv_error(%Mint.TransportError{reason: :closed}, _timeout),
+    do: "the TCP connection closed without one"
+
+  defp describe_recv_error(error, _timeout), do: "the receive failed: #{inspect(error)}"
+
   defp allowed?({:json, type, _payload}, allowed), do: type in allowed
   defp allowed?(_frame, _allowed), do: false
 
