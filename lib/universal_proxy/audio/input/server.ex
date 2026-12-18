@@ -886,8 +886,11 @@ defmodule UniversalProxy.Audio.Input.Server do
     update_input_state(state, key, %{status: :waiting, pin: nil})
   end
 
+  # A stream that opened supersedes an earlier stream-level error (a rejected
+  # format, a capture that exited), which would otherwise show until the next
+  # connection.
   defp handle_source_event(state, key, :streaming) do
-    update_input_state(state, key, %{status: :streaming, pin: nil})
+    update_input_state(state, key, %{status: :streaming, pin: nil, last_error: nil})
   end
 
   defp handle_source_event(state, key, :stopped) do

@@ -659,6 +659,14 @@ defmodule UniversalProxy.Audio.Input.ServerTest do
       assert Enum.any?(MdnsStub.calls(), &(&1 == {:goodbye, id}))
     end
 
+    test "a stream that opens clears an earlier stream error", %{source: source} do
+      :ok = SourceStub.emit(source, {:error, :unsupported_format})
+      assert_receive {:input_state, @usb_key, %{last_error: ":unsupported_format"}}
+
+      :ok = SourceStub.emit(source, :streaming)
+      assert_receive {:input_state, @usb_key, %{status: :streaming, last_error: nil}}
+    end
+
     test "a protocol error is recorded but bounded", %{source: source} do
       :ok = SourceStub.emit(source, {:error, String.duplicate("x", 1_000)})
       assert_receive {:input_state, @usb_key, %{last_error: err}}

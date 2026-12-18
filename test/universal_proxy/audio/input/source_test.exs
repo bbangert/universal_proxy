@@ -5,6 +5,8 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
   # 0`), so nothing else here is globally shared.
   use ExUnit.Case, async: false
 
+  import ExUnit.CaptureLog
+
   alias UniversalProxy.Audio.Input.Source
   alias UniversalProxy.Audio.Input.Store
   alias UniversalProxy.Sendspin.Pairing
@@ -123,24 +125,59 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
     peer
   end
 
-  # Everything the source sent before this point is in `peer.messages` once it
-  # returns: re-activating the role (with `activities`) makes the source send a
-  # `client/state`, and it handles our frames in order.
-  defp barrier!(peer, activities) do
-    peer =
-      peer
-      |> Peer.activate!(roles: [], activities: [])
-      |> Peer.activate!(activities: activities)
+  # Open a stream, then stop it and start again while the old capture cannot
+  # exit (suspended), so the new start waits on that exit. Returns the old
+  # capture, still suspended, for `release_capture!/2`.
+  defp start_then_defer_restart!(peer, source) do
+    peer = Peer.command!(peer, "start")
+    {_stream, peer} = Peer.await_json!(peer, "client-stream/start")
+    assert_receive {:source_event, @key, :streaming}, 2_000
+    {_ts, _payload, peer} = Peer.await_audio!(peer)
 
-    {_state, peer} = Peer.await_client_state!(peer)
-    peer
+    cap1 = :sys.get_state(source).capture
+    true = :erlang.suspend_process(cap1)
+    on_exit(fn -> Process.exit(cap1, :kill) end)
+
+    peer = Peer.command!(peer, "stop")
+    {_end, peer} = Peer.await_json!(peer, "client-stream/end")
+    assert_receive {:source_event, @key, :stopped}, 2_000
+
+    peer = peer |> Peer.command!("start") |> Peer.barrier!(source) |> Peer.assert_no_stray!()
+    refute_received {:source_event, @key, :streaming}
+    {cap1, peer}
   end
 
-  defp sent?(peer, type), do: Enum.any?(peer.messages, &match?({:json, ^type, _}, &1))
+  # Let the suspended capture finish stopping and wait until its exit signal
+  # is in the source's mailbox, so the next `Source` call (e.g. a barrier)
+  # queues behind it.
+  defp release_capture!(source, cap1) do
+    1 = :erlang.trace(source, true, [:receive])
+    true = :erlang.resume_process(cap1)
+    assert_receive {:trace, ^source, :receive, {:EXIT, ^cap1, _reason}}, 5_000
+    :erlang.trace(source, false, [:receive])
+    flush_traces(source)
+  end
+
+  defp flush_traces(source) do
+    receive do
+      {:trace, ^source, :receive, _message} -> flush_traces(source)
+    after
+      0 -> :ok
+    end
+  end
+
+  # An active role's `server/command` object is validated: a malformed one
+  # closes the connection as a protocol error.
+  defp assert_malformed_command_fails!(peer, source) do
+    peer = Peer.send_message!(peer, "server/command", %{"source" => %{"command" => 42}})
+
+    assert_receive {:source_event, @key, {:error, {:invalid_field, "command"}}}, 2_000
+    assert_receive {:source_event, @key, :disconnected}, 2_000
+    assert Peer.closed?(peer, 2_000)
+    assert Source.status(source) == :listening
+  end
 
   describe "stop_capture_process/2" do
-    import ExUnit.CaptureLog
-
     # Stands in for a Capture whose terminate/2 hangs past the stop timeout.
     defmodule SlowStop do
       use GenServer
@@ -494,12 +531,14 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
       {_stream, peer} = Peer.await_json!(peer, "client-stream/start")
       assert_receive {:source_event, @key, :streaming}, 2_000
 
-      peer =
-        Peer.send_message!(peer, "server/command", %{
-          "source" => %{"command" => "stop", "unsupported_format" => true}
-        })
+      {{_end, peer}, log} =
+        with_log(fn ->
+          peer
+          |> Peer.command!("stop", %{"unsupported_format" => true})
+          |> Peer.await_json!("client-stream/end")
+        end)
 
-      {_end, peer} = Peer.await_json!(peer, "client-stream/end")
+      assert log =~ "server rejected the pcm 48000/16/2 input format"
       assert_receive {:source_event, @key, :stopped}, 2_000
       assert_receive {:source_event, @key, {:error, :unsupported_format}}, 2_000
       refute_received {:source_event, @key, :disconnected}
@@ -524,11 +563,11 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
       peer = connect_available!(port, psk: psk)
       peer = Peer.command!(peer, "start")
 
-      # Declined: a client-stream/end that opens no stream, so MA is not left
-      # waiting on the start.
+      # Declined: exactly one client-stream/end that opens no stream, so MA is
+      # not left waiting on the start.
       {decline, peer} = Peer.await_json!(peer, "client-stream/end")
       assert decline == %{}
-      refute sent?(peer, "client-stream/start")
+      peer = peer |> Peer.barrier!(source) |> Peer.assert_no_stray!()
 
       assert_receive {:source_event, @key, {:capture_missing, "/tmp/definitely-not-arecord"}},
                      2_000
@@ -538,7 +577,7 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
       # Every later start is declined the same way, and the connection stays up.
       peer = Peer.command!(peer, "start")
       {_decline, peer} = Peer.await_json!(peer, "client-stream/end")
-      refute sent?(peer, "client-stream/start")
+      _peer = peer |> Peer.barrier!(source) |> Peer.assert_no_stray!()
       refute_received {:source_event, @key, :disconnected}
     end
 
@@ -558,45 +597,90 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
 
       {decline, peer} = Peer.await_json!(peer, "client-stream/end")
       assert decline == %{}
-      refute sent?(peer, "client-stream/start")
+      _peer = peer |> Peer.barrier!(source) |> Peer.assert_no_stray!()
       assert_receive {:source_event, @key, {:error, {:capture_failed, _reason}}}, 2_000
       assert Source.status(source) == :degraded
     end
   end
 
   describe "activities, initial state and declined starts" do
-    test "the initial client/state waits for a clock measurement and is sent once", ctx do
+    @tag :python3
+    test "the initial client/state waits for a clock measurement; an early start is dropped",
+         ctx do
+      arecord = write_fake_arecord!()
       psk = pair!(ctx)
-
-      {source, port} =
-        start_source!(ctx, capture_opts: [arecord_path: "/tmp/definitely-not-arecord"])
-
+      {source, port} = start_source!(ctx, capture_opts: [arecord_path: arecord])
       assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
 
       peer = connect_activated!(port, psk: psk)
       assert_receive {:source_event, @key, :activated}, 2_000
 
       # With no server/time answered the filter stays empty: client/time keeps
-      # coming, but no client/state.
-      {_time, peer} = Peer.await_unanswered_time!(peer)
-      {_time, peer} = Peer.await_unanswered_time!(peer)
-      refute sent?(peer, "client/state")
-      assert Source.status(source) == :syncing
+      # coming (at the injected 20 ms burst cadence), but no client/state.
+      {_time, peer} = Peer.await_unanswered_time!(peer, 2_000)
+      {_time, peer} = Peer.await_unanswered_time!(peer, 2_000)
 
-      # A start before the server has our state is ignored, not queued.
-      peer = Peer.command!(peer, "start")
+      # A start before the server has our state is a non-conforming server:
+      # ignored, visibly, and not remembered.
+      {peer, log} =
+        with_log(fn ->
+          peer |> Peer.command!("start") |> Peer.barrier!(source, answer_time: false)
+        end)
+
+      assert log =~ "ignoring start: the initial client/state has not been sent"
+      peer = Peer.assert_no_stray!(peer, ["client/time"])
+      assert Source.status(source) == :syncing
 
       {state, peer} = Peer.await_client_state!(peer)
       assert state == %{"available" => true, "source" => %{"signal" => "present"}}
       assert Source.status(source) == :ready
 
-      # More measurements send no further state, and the early start opened
-      # nothing (with this arecord path it would have been declined).
-      peer = Peer.serve_time!(peer, 3)
-      refute sent?(peer, "client/state")
-      refute sent?(peer, "client-stream/start")
-      refute sent?(peer, "client-stream/end")
-      refute_received {:source_event, @key, {:capture_missing, _}}
+      # Synced: more measurements send no further state, and nothing auto-starts.
+      peer = peer |> Peer.serve_time!(2) |> Peer.barrier!(source) |> Peer.assert_no_stray!()
+      refute_received {:source_event, @key, :streaming}
+
+      # A real start is not swallowed by a latched early one: it opens.
+      peer = Peer.command!(peer, "start")
+      {_stream, peer} = Peer.await_json!(peer, "client-stream/start")
+      assert_receive {:source_event, @key, :streaming}, 2_000
+      _peer = peer |> Peer.barrier!(source) |> Peer.assert_no_stray!()
+    end
+
+    test "the source object rides one client/state per activation that adds the role", ctx do
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx)
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+
+      peer = connect_available!(port, psk: psk)
+
+      # Re-affirmations keeping the role, with or without active_roles: none.
+      peer =
+        peer
+        |> Peer.set_activities!(["playback"])
+        |> Peer.activate!()
+        |> Peer.barrier!(source)
+        |> Peer.assert_no_stray!()
+
+      assert Source.status(source) == :ready
+
+      # Dropping the role sends none; re-adding it sends exactly one.
+      peer =
+        peer
+        |> Peer.activate!(roles: [], activities: [])
+        |> Peer.barrier!(source)
+        |> Peer.assert_no_stray!()
+
+      assert Source.status(source) == :awaiting_activate
+
+      peer = Peer.activate!(peer)
+      {state, peer} = Peer.await_client_state!(peer)
+      assert state == %{"available" => true, "source" => %{"signal" => "present"}}
+      peer = peer |> Peer.barrier!(source) |> Peer.assert_no_stray!()
+
+      # The activation after an in-band re-handshake keeps the role: none.
+      peer = Peer.rehandshake!(peer, psk, tolerate_time: true)
+      _peer = peer |> Peer.activate!() |> Peer.barrier!(source) |> Peer.assert_no_stray!()
+      assert Source.status(source) == :ready
     end
 
     @tag :python3
@@ -613,15 +697,34 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
       peer = Peer.activate!(peer, activities: [])
       {_state, peer} = Peer.await_client_state!(peer)
 
-      peer = peer |> Peer.command!("start") |> barrier!([])
-      refute sent?(peer, "client-stream/start")
+      peer = peer |> Peer.command!("start") |> Peer.barrier!(source) |> Peer.assert_no_stray!()
       refute_received {:source_event, @key, :streaming}
 
-      # It declares playback, then starts.
-      peer = peer |> Peer.set_activities!(["playback"]) |> Peer.command!("start")
-      {_stream, _peer} = Peer.await_json!(peer, "client-stream/start")
+      # Declared, then dropped again before the start: still ignored.
+      peer =
+        peer
+        |> Peer.set_activities!(["playback"])
+        |> Peer.set_activities!([])
+        |> Peer.command!("start")
+        |> Peer.barrier!(source)
+        |> Peer.assert_no_stray!()
+
+      refute_received {:source_event, @key, :streaming}
+
+      # Declaring playback does not act on an ignored start: it takes a new one.
+      peer =
+        peer
+        |> Peer.set_activities!(["playback"])
+        |> Peer.barrier!(source)
+        |> Peer.assert_no_stray!()
+
+      refute_received {:source_event, @key, :streaming}
+
+      peer = Peer.command!(peer, "start")
+      {_stream, peer} = Peer.await_json!(peer, "client-stream/start")
       assert_receive {:source_event, @key, :streaming}, 2_000
       assert Source.status(source) == :streaming
+      _peer = peer |> Peer.barrier!(source) |> Peer.assert_no_stray!()
     end
 
     @tag :python3
@@ -634,6 +737,7 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
       peer = connect_available!(port, psk: psk)
       peer = Peer.command!(peer, "start")
       {_stream, peer} = Peer.await_json!(peer, "client-stream/start")
+      assert_receive {:source_event, @key, :streaming}, 2_000
       {_ts, _payload, peer} = Peer.await_audio!(peer)
 
       peer = Peer.set_activities!(peer, [])
@@ -642,15 +746,22 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
       assert_receive {:source_event, @key, :stopped}, 2_000
       refute_received {:source_event, @key, :disconnected}
       assert Source.status(source) == :ready
+      peer = peer |> Peer.barrier!(source) |> Peer.assert_no_stray!()
 
       # Streaming does not resume on its own once playback is back: it takes a
-      # new start.
-      peer = peer |> Peer.set_activities!(["playback"]) |> barrier!(["playback"])
-      refute sent?(peer, "client-stream/start")
+      # new start, which opens exactly one stream.
+      peer =
+        peer
+        |> Peer.set_activities!(["playback"])
+        |> Peer.barrier!(source)
+        |> Peer.assert_no_stray!()
+
+      refute_received {:source_event, @key, :streaming}
 
       peer = Peer.command!(peer, "start")
-      {_stream, _peer} = Peer.await_json!(peer, "client-stream/start")
+      {_stream, peer} = Peer.await_json!(peer, "client-stream/start")
       assert_receive {:source_event, @key, :streaming}, 2_000
+      _peer = peer |> Peer.barrier!(source) |> Peer.assert_no_stray!()
     end
 
     @tag :python3
@@ -672,13 +783,91 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
       peer = Peer.command!(peer, "start")
       {decline, peer} = Peer.await_json!(peer, "client-stream/end")
       assert decline == %{}
-      refute sent?(peer, "client-stream/start")
-      assert :sys.get_state(source).capture == nil
+      _peer = peer |> Peer.barrier!(source) |> Peer.assert_no_stray!()
       refute_received {:source_event, @key, :streaming}
       refute_received {:source_event, @key, :disconnected}
+      assert Source.status(source) == :ready
     end
 
-    test "a malformed source command is ignored while the role is inactive", ctx do
+    @tag :python3
+    test "a start is served when server/hello lists no source codecs", ctx do
+      arecord = write_fake_arecord!()
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx, capture_opts: [arecord_path: arecord])
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+
+      peer = Peer.connect!(port, clock_offset_us: @clock_offset_us, psk: psk)
+      peer = peer |> Peer.handshake!() |> Peer.hello!("Music Assistant", supported_codecs: nil)
+      {_hello, peer} = Peer.await_json!(peer, "client/hello")
+      peer = Peer.activate!(peer)
+      {_state, peer} = Peer.await_client_state!(peer)
+
+      peer = Peer.command!(peer, "start")
+      {stream, _peer} = Peer.await_json!(peer, "client-stream/start")
+      assert stream["source"]["codec"] == "pcm"
+      assert_receive {:source_event, @key, :streaming}, 2_000
+      assert Source.status(source) == :streaming
+    end
+
+    test "an unsupported_format stop with no stream open only reports it", ctx do
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx)
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+
+      peer = connect_available!(port, psk: psk)
+
+      {peer, log} =
+        with_log(fn ->
+          peer
+          |> Peer.command!("stop", %{"unsupported_format" => true})
+          |> Peer.barrier!(source)
+        end)
+
+      assert log =~ "server rejected the pcm 48000/16/2 input format"
+      assert_receive {:source_event, @key, {:error, :unsupported_format}}, 2_000
+      _peer = Peer.assert_no_stray!(peer)
+      refute_received {:source_event, @key, :stopped}
+      assert Source.status(source) == :ready
+    end
+
+    @tag :python3
+    test "removing the role cancels a start deferred behind the old capture's exit", ctx do
+      arecord = write_fake_arecord!()
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx, capture_opts: [arecord_path: arecord])
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+
+      peer = connect_available!(port, psk: psk)
+      {cap1, peer} = start_then_defer_restart!(peer, source)
+
+      peer =
+        peer
+        |> Peer.activate!(roles: [], activities: [])
+        |> Peer.barrier!(source)
+        |> Peer.assert_no_stray!()
+
+      release_capture!(source, cap1)
+
+      # The old capture is gone and the deferred start was cancelled with the
+      # role: no capture, no client-stream/start.
+      peer = peer |> Peer.barrier!(source) |> Peer.assert_no_stray!()
+      refute_received {:source_event, @key, :streaming}
+      assert Source.status(source) == :awaiting_activate
+
+      # Re-activating needs a new start too.
+      peer = Peer.activate!(peer)
+      {_state, peer} = Peer.await_client_state!(peer)
+      peer = peer |> Peer.barrier!(source) |> Peer.assert_no_stray!()
+      refute_received {:source_event, @key, :streaming}
+
+      peer = Peer.command!(peer, "start")
+      {_stream, _peer} = Peer.await_json!(peer, "client-stream/start")
+      assert_receive {:source_event, @key, :streaming}, 2_000
+    end
+  end
+
+  describe "malformed source command objects" do
+    test "are ignored while the role is inactive", ctx do
       psk = pair!(ctx)
       {source, port} = start_source!(ctx)
       assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
@@ -698,18 +887,81 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
       assert Source.status(source) == :ready
     end
 
-    test "a malformed source command is a protocol error while the role is active", ctx do
+    test "are ignored during a pairing-only activation", ctx do
+      {source, port} = start_source!(ctx)
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+
+      peer = port |> Peer.connect!() |> Peer.handshake!() |> Peer.hello!()
+      {_hello, peer} = Peer.await_json!(peer, "client/hello")
+
+      peer =
+        Peer.activate!(peer,
+          roles: [],
+          activities: ["pairing"],
+          pairing: %{"method" => "dynamic_pairing_code", "format" => "digits"}
+        )
+
+      {_pending, peer} = Peer.await_json!(peer, "client/pair-pending")
+
+      _peer =
+        peer
+        |> Peer.send_message!("server/command", %{"source" => %{"command" => 42}})
+        |> Peer.send_message!("server/command", %{"source" => "garbage"})
+        |> Peer.barrier!(source)
+        |> Peer.assert_no_stray!()
+
+      refute_received {:source_event, @key, {:error, _}}
+      refute_received {:source_event, @key, :disconnected}
+      assert Source.status(source) == :pairing_required
+    end
+
+    test "are a protocol error while syncing", ctx do
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx)
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+
+      # No server/time is ever answered, so the source is still :syncing.
+      peer = connect_activated!(port, psk: psk)
+      assert_receive {:source_event, @key, :activated}, 2_000
+      assert_malformed_command_fails!(peer, source)
+    end
+
+    test "are a protocol error while ready", ctx do
       psk = pair!(ctx)
       {source, port} = start_source!(ctx)
       assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
 
       peer = connect_available!(port, psk: psk)
-      peer = Peer.send_message!(peer, "server/command", %{"source" => %{"command" => 42}})
+      assert_malformed_command_fails!(peer, source)
+    end
 
-      assert_receive {:source_event, @key, {:error, {:invalid_field, "command"}}}, 2_000
-      assert_receive {:source_event, @key, :disconnected}, 2_000
-      assert Peer.closed?(peer, 2_000)
-      assert Source.status(source) == :listening
+    @tag :python3
+    test "are a protocol error while streaming", ctx do
+      arecord = write_fake_arecord!()
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx, capture_opts: [arecord_path: arecord])
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+
+      peer = connect_available!(port, psk: psk)
+      peer = Peer.command!(peer, "start")
+      {_stream, peer} = Peer.await_json!(peer, "client-stream/start")
+      assert_receive {:source_event, @key, :streaming}, 2_000
+      assert_malformed_command_fails!(peer, source)
+    end
+
+    test "are a protocol error while degraded", ctx do
+      psk = pair!(ctx)
+
+      {source, port} =
+        start_source!(ctx, capture_opts: [arecord_path: "/tmp/definitely-not-arecord"])
+
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+
+      peer = connect_available!(port, psk: psk)
+      peer = Peer.command!(peer, "start")
+      {_decline, peer} = Peer.await_json!(peer, "client-stream/end")
+      assert Source.status(source) == :degraded
+      assert_malformed_command_fails!(peer, source)
     end
   end
 
@@ -1202,6 +1454,92 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
       assert end_payload == %{}
       assert Source.status(source) == :awaiting_activate
       assert :sys.get_state(source).trust == :none
+    end
+  end
+
+  describe "a start inside the re-handshake window" do
+    # Between Noise message 1 and the next server/activate the server may send
+    # nothing but that activation, and we nothing but the handshake.
+
+    @tag :python3
+    test "is ignored, and the activation after it does not act on it", ctx do
+      arecord = write_fake_arecord!()
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx, capture_opts: [arecord_path: arecord])
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+
+      peer = connect_available!(port, psk: psk)
+      peer = Peer.rehandshake!(peer, psk, tolerate_time: true)
+
+      {peer, log} =
+        with_log(fn -> peer |> Peer.command!("start") |> Peer.barrier!(source) end)
+
+      assert log =~ "ignoring start: a re-handshake is in progress"
+      peer = Peer.assert_no_stray!(peer)
+
+      peer = peer |> Peer.activate!() |> Peer.barrier!(source) |> Peer.assert_no_stray!()
+      refute_received {:source_event, @key, :streaming}
+      assert Source.status(source) == :ready
+
+      peer = Peer.command!(peer, "start")
+      {_stream, _peer} = Peer.await_json!(peer, "client-stream/start")
+      assert_receive {:source_event, @key, :streaming}, 2_000
+    end
+
+    test "is not declined until a start after the activation", ctx do
+      psk = pair!(ctx)
+
+      {source, port} =
+        start_source!(ctx, capture_opts: [arecord_path: "/tmp/definitely-not-arecord"])
+
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+
+      peer = connect_available!(port, psk: psk)
+      peer = Peer.command!(peer, "start")
+      {_decline, peer} = Peer.await_json!(peer, "client-stream/end")
+      assert Source.status(source) == :degraded
+
+      peer = Peer.rehandshake!(peer, psk, tolerate_time: true)
+
+      peer =
+        peer
+        |> Peer.command!("start")
+        |> Peer.barrier!(source)
+        |> Peer.assert_no_stray!()
+        |> Peer.activate!()
+        |> Peer.barrier!(source)
+        |> Peer.assert_no_stray!()
+
+      peer = Peer.command!(peer, "start")
+      {decline, peer} = Peer.await_json!(peer, "client-stream/end")
+      assert decline == %{}
+      _peer = peer |> Peer.barrier!(source) |> Peer.assert_no_stray!()
+      refute_received {:source_event, @key, :disconnected}
+    end
+
+    @tag :python3
+    test "a start deferred behind the old capture opens only after the activation", ctx do
+      arecord = write_fake_arecord!()
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx, capture_opts: [arecord_path: arecord])
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+
+      peer = connect_available!(port, psk: psk)
+      {cap1, peer} = start_then_defer_restart!(peer, source)
+
+      # The old capture exits while re-keying: the held start must not open.
+      peer = Peer.rehandshake!(peer, psk, tolerate_time: true)
+      release_capture!(source, cap1)
+      peer = peer |> Peer.barrier!(source) |> Peer.assert_no_stray!()
+      refute_received {:source_event, @key, :streaming}
+
+      # The activation keeps playback and the role, so the authorization stands.
+      peer = Peer.activate!(peer)
+      {_stream, peer} = Peer.await_json!(peer, "client-stream/start")
+      assert_receive {:source_event, @key, :streaming}, 2_000
+      {_ts, payload, peer} = Peer.await_audio!(peer)
+      assert byte_size(payload) == @frame_bytes
+      _peer = peer |> Peer.barrier!(source) |> Peer.assert_no_stray!()
     end
   end
 

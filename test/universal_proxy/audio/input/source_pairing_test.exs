@@ -85,6 +85,10 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
     {initial, peer} = Peer.await_client_state!(peer)
     assert initial == %{"available" => true, "source" => %{"signal" => "present"}}
     assert Source.status(source) == :ready
+
+    # Exactly one: the activation adds the role once.
+    {stray, peer} = peer |> Peer.barrier!(source) |> Peer.take_stray()
+    refute Enum.any?(stray, &match?({:json, "client/state", _}, &1))
     peer
   end
 

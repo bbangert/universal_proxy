@@ -140,6 +140,14 @@ defmodule UniversalProxy.Audio.Input.Source do
   `client-stream/end` that opens no stream. While the role is inactive its
   `server/command` object is ignored unvalidated.
 
+  The `source` object rides one `client/state` per activation that adds (or
+  re-adds) the role; an activation keeping it — a re-affirm, or the one after
+  a re-handshake — needs none. Between a re-handshake's Noise message 1 and
+  the following `server/activate` a `start` is ignored (the server may not
+  send one, and we could neither open nor decline it), and a start authorized
+  earlier whose capture was still being released is held until that
+  activation.
+
   Audio frames are stamped in the **server's** clock domain:
   `ClockFilter.server_time/2` maps our local capture time forward. Both the
   `client/time` exchange and `Capture`'s frame stamps use
@@ -1384,16 +1392,22 @@ defmodule UniversalProxy.Audio.Input.Source do
         state
       end
 
-    cond do
-      state.fsm in @active_states and state.trust != :user ->
-        handle_activate(deactivate_source(state), payload)
+    result =
+      cond do
+        state.fsm in @active_states and state.trust != :user ->
+          handle_activate(deactivate_source(state), payload)
 
-      state.fsm in @active_states ->
-        reaffirm_activate(state, payload)
+        state.fsm in @active_states ->
+          reaffirm_activate(state, payload)
 
-      true ->
-        handle_activate(state, payload)
-    end
+        true ->
+          handle_activate(state, payload)
+      end
+
+    # A start authorized before Noise message 1 whose capture was still being
+    # released could not open while re-keying; it opens now if this activation
+    # kept it (one dropping `playback` or the role has already cleared it).
+    with {:ok, state} <- result, do: maybe_start_streaming(state)
   end
 
   # A second (third, …) pairing `server/activate` is how the server retries
@@ -2258,12 +2272,21 @@ defmodule UniversalProxy.Audio.Input.Source do
   # open has no effect, and one we cannot serve is declined.
   defp handle_source_command(state, %{command: :start}) do
     cond do
-      :playback not in state.conn.activities ->
-        ignore_start(state, "playback is not among the activities")
+      # `connection.md` "Re-handshake": after Noise message 1 the server starts
+      # no new application message but `server/activate`, and we may send
+      # nothing but the handshake, so neither open nor decline. The activation
+      # that ends the window replaces the activities; a start still wanted
+      # needs a new command after it.
+      state.conn.rekeying ->
+        ignore_start(state, "a re-handshake is in progress", :warning)
 
-      # The server MUST NOT start before it has our initial `client/state`.
+      :playback not in state.conn.activities ->
+        ignore_start(state, "playback is not among the activities", :debug)
+
+      # The server MUST NOT start before it has our initial `client/state`, so
+      # this is a non-conforming server; nothing is remembered for later.
       state.fsm == :syncing ->
-        ignore_start(state, "the initial client/state has not been sent")
+        ignore_start(state, "the initial client/state has not been sent", :warning)
 
       state.start_requested ->
         {:ok, state}
@@ -2316,6 +2339,10 @@ defmodule UniversalProxy.Audio.Input.Source do
     {:ok, state}
   end
 
+  # Likewise held while re-keying, when neither `client-stream/start` nor a
+  # decline may go out; the activation ending the window re-runs this.
+  defp maybe_start_streaming(%{conn: %{rekeying: true}} = state), do: {:ok, state}
+
   defp maybe_start_streaming(%{fsm: :ready, start_requested: true} = state) do
     case start_capture(state) do
       {:ok, state} -> open_stream(state)
@@ -2325,17 +2352,17 @@ defmodule UniversalProxy.Audio.Input.Source do
 
   defp maybe_start_streaming(state), do: {:ok, state}
 
-  defp ignore_start(state, why) do
-    Logger.debug("Audio.Input.Source #{inspect(state.key)} ignoring start: #{why}")
+  defp ignore_start(state, why, level) do
+    Logger.log(level, "Audio.Input.Source #{inspect(state.key)} ignoring start: #{why}")
     {:ok, state}
   end
 
   # `roles/source/v1.md`: a client declines a pending start by clearing the
   # authorization and sending `client-stream/end` without opening a stream, so
   # the server is not left waiting on it.
-  defp decline_start(state, reason) do
+  defp decline_start(state, why) do
     Logger.warning(
-      "Audio.Input.Source #{inspect(state.key)} declining start: #{truncate_reason(reason)}"
+      "Audio.Input.Source #{inspect(state.key)} declining start: #{truncate_reason(why)}"
     )
 
     case send_json(state, Wire.encode_client_stream_end()) do
@@ -2416,10 +2443,10 @@ defmodule UniversalProxy.Audio.Input.Source do
   # a later `server/activate` re-activates without a reconnect. `end_stream/1`
   # emits `client-stream/end` + `:stopped` only when a stream was actually open.
   # Trust and the Noise session are kept — and so are the `client/time` loop and
-  # the (converged) filter: time sync is connection-level, so it must keep
-  # running here both to hold the connection and to leave the filter ready for a
-  # prompt re-activation (the loop and filter reset only on a re-handshake or
-  # teardown).
+  # the clock filter: time sync is connection-level, so it must keep running
+  # here both to hold the connection and to leave the filter's measurements in
+  # place, so a re-activation sends its `client/state` at once (the filter
+  # resets only at teardown; a re-handshake just pauses the loop).
   defp deactivate_source(state) do
     Logger.info(
       "Audio.Input.Source #{inspect(state.key)} source@v1 role removed mid-session; deactivating"
