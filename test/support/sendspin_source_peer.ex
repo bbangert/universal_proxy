@@ -404,7 +404,9 @@ defmodule UniversalProxy.SendspinSourcePeer do
   connection's handshake hash and to the peer's own count of pairing
   activations, so a retry after a failed attempt really is a second attempt.
   Like aiosendspin's `_receive_pair_init`, a `client/pair-init` behind that
-  count is a leftover and skipped, and one ahead of it fails. Returns
+  count is a leftover and skipped, and one ahead of it fails. With
+  `strict: true` a leftover fails too, so a test can prove the client never
+  re-sent a `client/pair-init` for an earlier activation. Returns
   `{pairing_index, peer}`.
   """
   def await_pair_init!(peer, opts \\ [], timeout \\ @default_timeout) do
@@ -412,6 +414,9 @@ defmodule UniversalProxy.SendspinSourcePeer do
     index = Map.fetch!(payload, "pairing_index")
 
     cond do
+      index < peer.pairing_index and Keyword.get(opts, :strict, false) ->
+        flunk("stale client/pair-init pairing_index #{index}, behind #{peer.pairing_index}")
+
       index < peer.pairing_index ->
         await_pair_init!(peer, opts, timeout)
 

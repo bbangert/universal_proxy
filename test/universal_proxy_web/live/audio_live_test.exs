@@ -244,6 +244,63 @@ defmodule UniversalProxyWeb.AudioLiveTest do
     assert html =~ "Pairing allowed"
   end
 
+  test "after a failed attempt the card says it waits for Music Assistant to retry", %{
+    conn: conn
+  } do
+    {:ok, view, _html} = live(conn, "/audio")
+    id = encode(@input_key)
+    note = "#input-awaiting-offer-#{id}"
+
+    Phoenix.PubSub.broadcast(
+      @pubsub,
+      "sendspin:input_added",
+      {:sendspin_input_added, sample_input()}
+    )
+
+    failed = %{
+      status: :pairing,
+      connection: :connected,
+      pin: nil,
+      port: 9_928,
+      last_error: "{:peer_abort, :user_cancelled}",
+      pairing_window: nil,
+      awaiting_pairing_offer: true
+    }
+
+    # A held offer: the button alone.
+    Phoenix.PubSub.broadcast(
+      @pubsub,
+      "sendspin:input_state",
+      {:input_state, @input_key, %{failed | last_error: nil, awaiting_pairing_offer: false}}
+    )
+
+    _ = render(view)
+    assert has_element?(view, "button[phx-click=allow_pairing]", "Allow pairing")
+    refute has_element?(view, note)
+
+    # The attempt failed and no new offer has arrived: the button stays (it
+    # still opens the window) and the card says what happens next.
+    Phoenix.PubSub.broadcast(@pubsub, "sendspin:input_state", {:input_state, @input_key, failed})
+
+    _ = render(view)
+    assert has_element?(view, "button[phx-click=allow_pairing]", "Allow pairing")
+    assert has_element?(view, note, "Waiting for Music Assistant to start pairing again.")
+
+    # Clicking it still opens the window; once open, the active waiting state
+    # replaces both.
+    view |> element("button[phx-click=allow_pairing]") |> render_click()
+
+    Phoenix.PubSub.broadcast(
+      @pubsub,
+      "sendspin:input_state",
+      {:input_state, @input_key, %{failed | pairing_window: System.system_time(:second) + 120}}
+    )
+
+    assert render(view) =~ "Pairing allowed"
+    refute has_element?(view, note)
+    refute has_element?(view, "button[phx-click=allow_pairing]")
+  end
+
   test "a paired input row never renders secret fields", %{conn: conn} do
     {:ok, view, _html} = live(conn, "/audio")
 

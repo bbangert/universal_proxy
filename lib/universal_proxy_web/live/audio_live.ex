@@ -41,7 +41,9 @@ defmodule UniversalProxyWeb.AudioLive do
   device DISPLAYS the derived PIN and the operator types it into Music
   Assistant — never the other way around. `:pairing` status therefore renders
   one of: the "Allow pairing" button (offer pending, no window), an active
-  "waiting" state (window open), or the PIN (once derived).
+  "waiting" state (window open), or the PIN (once derived). After a failed
+  attempt the button stays, with a note that Music Assistant has to start
+  pairing again: each of its offers admits one attempt.
 
   Each input card's "Pairing" disclosure can reveal its Sendspin pairing
   token, read on demand through `Audio.Input.pairing_token/1` exactly like an
@@ -918,6 +920,16 @@ defmodule UniversalProxyWeb.AudioLive do
         >
           Allow pairing
         </button>
+        <p
+          :if={
+            @input.status == :pairing and is_nil(@input.pin) and not @pairing_window_active? and
+              @input.awaiting_pairing_offer
+          }
+          id={"input-awaiting-offer-#{@id}"}
+          class="mt-2 text-xs text-fg-3"
+        >
+          Waiting for Music Assistant to start pairing again.
+        </p>
 
         <div
           :if={@input.status == :pairing and is_nil(@input.pin) and @pairing_window_active?}
@@ -1722,6 +1734,7 @@ defmodule UniversalProxyWeb.AudioLive do
       connection: Map.get(input, :connection, :disconnected),
       pin: Map.get(input, :pin),
       pairing_window: Map.get(input, :pairing_window),
+      awaiting_pairing_offer: Map.get(input, :awaiting_pairing_offer, false),
       pairings: Map.get(input, :pairings, []),
       last_error: Map.get(input, :last_error)
     }
