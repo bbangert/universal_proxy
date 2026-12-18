@@ -704,6 +704,19 @@ defmodule UniversalProxy.SendspinSourcePeer do
     peer
   end
 
+  @doc """
+  Pump until the source closes the connection with a websocket close frame and
+  return the non-audio frames that came before it (oldest first, including any
+  already stashed), with the peer. `client/time` met on the way is stashed,
+  not answered.
+  """
+  def await_close!(peer, timeout \\ @default_timeout) do
+    {{:close, _code, _reason}, peer} =
+      pump!(peer, &match?({:close, _code, _reason}, &1), timeout, false)
+
+    take_stray(peer)
+  end
+
   defp allowed?({:json, type, _payload}, allowed), do: type in allowed
   defp allowed?(_frame, _allowed), do: false
 
