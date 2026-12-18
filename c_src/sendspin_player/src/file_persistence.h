@@ -5,7 +5,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 // ---------------------------------------------------------------------------
@@ -48,8 +50,8 @@ public:
     /// client. On failure `err` names the step and errno.
     bool init(std::string& err);
 
-    std::optional<std::vector<uint8_t>> load_blob(const std::string& key) override;
-    bool save_blob(const std::string& key, const uint8_t* data, size_t len) override;
+    std::optional<size_t> read_blob(std::string_view key, std::span<uint8_t> out) override;
+    bool write_blob(std::string_view key, std::span<const uint8_t> data) override;
 
     /// True if the most recent write of the identity keypair failed. The
     /// library only logs that failure and still starts, using a keypair the
@@ -69,10 +71,13 @@ public:
 private:
     /// Library keys are short lowercase identifiers (`keypair`, `rec_0`,
     /// …). Anything else is refused rather than turned into a path.
-    static bool valid_key(const std::string& key);
-    std::string path_for(const std::string& key) const;
+    static bool valid_key(std::string_view key);
+    std::string path_for(std::string_view key) const;
 
-    bool write_blob(const std::string& key, const uint8_t* data, size_t len);
+    /// Atomic 0600 write of `key` in the state dir: temp file, fsync,
+    /// rename, directory fsync. Named apart from the write_blob() override
+    /// so it neither hides nor is hidden by it.
+    bool store_bytes(std::string_view key, const uint8_t* data, size_t len);
 
     std::string dir_;
     int dir_fd_ = -1;

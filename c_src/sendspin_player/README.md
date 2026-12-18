@@ -344,7 +344,7 @@ It backs it with a Pairing PSK it generates on first start and stores
 under the `pairing_psk` key, so `--state-dir` holds pairing secrets (the
 PSK and any pairing records) as well as the identity key.
 
-After a successful `start()` the binary writes `client.pairing_token()`
+After a successful `start()` the binary writes `client.client_pairing_token()`
 (the 107-character `SP:0…` string, RFC 4648 base32 with `2` mapped to
 `9`) to `<state-dir>/pairing_token` through the same atomic `0600` write
 path, rewriting it on every start so it follows the stored PSK. A server
