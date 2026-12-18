@@ -115,8 +115,9 @@ defmodule UniversalProxy.Audio.HomeAssistantPairingTest do
     {drain?, opts} = Keyword.pop(opts, :drain, true)
     pid = start_supervised!({HomeAssistantPairing, Keyword.merge(defaults, opts)})
 
-    # Its startup reconcile has run; its calls are dropped unless the test
-    # is about them.
+    # Its startup reconcile has run, and the catch-up the load queued behind
+    # it; their calls are dropped unless the test is about them.
+    sync(pid)
     sync(pid)
     if drain?, do: drain()
 

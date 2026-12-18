@@ -45,8 +45,8 @@ defmodule UniversalProxy.Audio.HomeAssistantPairing do
   token request answers `:not_ready` meanwhile.
 
   Espex connection processes read `selection/1` (through the adapter), so
-  the input-side calls made from this loop (on select, at load and on
-  `"sendspin:input_added"`) wait at most `:call_timeout` each; one that
+  the input-side calls made from this loop (on select, on the catch-up
+  after a load and on `"sendspin:input_added"`) wait at most `:call_timeout` each; one that
   doesn't answer in time counts as the input subsystem being down: select
   answers `{:error, :unavailable}`, and otherwise the cached values are kept
   until the next `"sendspin:input_added"`.
@@ -199,8 +199,8 @@ defmodule UniversalProxy.Audio.HomeAssistantPairing do
 
   # Runs before any call is served, so the persisted selection is normally
   # loaded when `selected?/1` is first answered. A load that fails is
-  # retried (`pending: :load`); nothing is applied to Espex until it works,
-  # since an unread selection is not an empty one.
+  # retried (`pending: :load`); nothing is applied to Espex until it works
+  # and has been caught up, since an unread selection is not an empty one.
   @impl true
   def handle_continue(:reconcile, t), do: {:noreply, apply_pending(%{t | pending: :load})}
 
@@ -250,6 +250,19 @@ defmodule UniversalProxy.Audio.HomeAssistantPairing do
     {:noreply, observe(t, id, name_of(input))}
   end
 
+  # Catch up with a `client_id` or name that changed while this process was
+  # down. A select or clear made since has read the client afresh.
+  def handle_info(:catch_up, %{pending: :catch_up} = t) do
+    t = catch_up(t)
+    # Pages mounted before the load read no selection.
+    broadcast(t, t.selection)
+
+    # A previous run may have died with an update or reconnect still
+    # pending, and Espex keeps whatever it was last given: re-apply the
+    # persisted selection, then reconnect.
+    {:noreply, apply_pending(%{t | pending: :update})}
+  end
+
   def handle_info({:retry, token}, %{timer: token} = t),
     do: {:noreply, apply_pending(%{t | timer: nil})}
 
@@ -257,7 +270,7 @@ defmodule UniversalProxy.Audio.HomeAssistantPairing do
   # the ones given since: give it the current selection again.
   # A load still pending applies the selection once it works.
   def handle_info({:DOWN, ref, :process, _pid, _reason}, %{espex_mon: {_pid2, ref}} = t) do
-    pending = if t.pending == :load, do: :load, else: :update
+    pending = if t.pending in [:load, :catch_up], do: t.pending, else: :update
     {:noreply, apply_pending(%{t | espex_mon: nil, pending: pending})}
   end
 
@@ -339,24 +352,21 @@ defmodule UniversalProxy.Audio.HomeAssistantPairing do
 
   defp apply_pending(%{pending: nil} = t), do: t
 
+  # The catch-up reads the selected client's subsystem, which starts after
+  # this process: it waits for a message of its own rather than running in
+  # `handle_continue/2`, alongside the supervisor's start sequence.
   defp apply_pending(%{pending: :load} = t) do
     case load(t) do
       {:ok, selection} ->
-        # Catch up with a `client_id` or name that changed while this
-        # process was down.
-        t = catch_up(%{t | selection: selection, loaded?: true})
-        # Pages mounted before the load read no selection.
-        broadcast(t, t.selection)
-
-        # A previous run may have died with an update or reconnect still
-        # pending, and Espex keeps whatever it was last given: re-apply the
-        # persisted selection, then reconnect.
-        apply_pending(%{t | pending: :update})
+        send(self(), :catch_up)
+        %{t | selection: selection, loaded?: true, pending: :catch_up}
 
       {:error, _reason} = error ->
         retry(t, error)
     end
   end
+
+  defp apply_pending(%{pending: :catch_up} = t), do: t
 
   # The update goes to the very server that is monitored (resolved once, not
   # by name), so a replacement (restarting with its start-time adapters) is
