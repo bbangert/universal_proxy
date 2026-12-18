@@ -337,9 +337,39 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
 
       # The server re-runs the handshake in band under the new PSK; its next
       # message is a fresh server/activate, now at trust user.
-      peer = Peer.rehandshake!(peer, psk)
+      peer = peer |> Peer.rehandshake!(psk) |> Peer.barrier!(source)
       assert %{trust: :user, psk_category: :long_term} = :sys.get_state(source)
       _peer = activate_ready!(peer, source)
+    end
+
+    # The bring-up timer only covers the time to the first `server/activate`,
+    # which the pairing offer is: a slow PIN entry after it is not cut off.
+    test "the bring-up timer does not cut off a PIN pairing", ctx do
+      {source, port} = start_source!(ctx)
+
+      {_hello, peer} = connect_hello!(port)
+      %{conn: %{bring_up: {timer, gen}}} = :sys.get_state(source)
+
+      :ok = Source.allow_pairing(source)
+      {_index, peer} = offer_pairing!(peer)
+      assert %{conn: %{bring_up: nil, activated: true}} = :sys.get_state(source)
+      assert Process.read_timer(timer) == false
+      pin = await_pin!()
+
+      # The timeout lands while the operator is still reading the code.
+      send(source, {:bring_up_timeout, gen})
+      _ = :sys.get_state(source)
+      refute_received {:source_event, @key, :disconnected}
+      assert Source.status(source) == :pairing_required
+
+      peer = peer |> Peer.submit_pin!(pin) |> Peer.serve_pair_auth!()
+      {psk, peer} = Peer.serve_pair_finalize!(peer)
+      assert_receive {:source_event, @key, :paired}, 2_000
+
+      peer = Peer.rehandshake!(peer, psk)
+      _peer = activate_ready!(peer, source)
+      refute_received {:source_event, @key, {:error, _}}
+      refute_received {:source_event, @key, :disconnected}
     end
 
     test "no client/time is emitted during the active pairing exchange", ctx do
@@ -785,7 +815,13 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
       pairing_psk = pairing_psk!(ctx)
 
       {_hello, peer} = connect_hello!(port)
-      peer = Peer.rehandshake!(peer, pairing_psk, category: :pairing)
+
+      peer =
+        peer
+        |> Peer.rehandshake!(pairing_psk, category: :pairing)
+        |> Peer.barrier!(source)
+        |> Peer.assert_no_stray!()
+
       assert %{psk_category: :pairing, conn: %{activated: false}} = :sys.get_state(source)
 
       {1, long_term, peer} = serve_pairing_psk!(peer)

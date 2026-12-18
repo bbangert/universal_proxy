@@ -728,9 +728,19 @@ defmodule UniversalProxy.Audio.Input.Source do
   def handle_info({:sendspin_ws_in, _stale, _opcode, _data, _received_us}, state),
     do: {:noreply, state}
 
-  # The connection did not reach its first `server/activate` in time.
+  # The connection did not reach its first `server/activate` in time. The spec
+  # makes this an ordinary drop, not a protocol error: no error event, so the
+  # input card does not show one while the server redials.
   def handle_info({:bring_up_timeout, gen}, %{conn: %{bring_up: {_timer, gen}}} = state) do
-    {:noreply, fail(put_in(state.conn.bring_up, nil), :bring_up_timeout)}
+    Logger.info(
+      "Audio.Input.Source #{inspect(state.key)} dropping a connection that sent no " <>
+        "server/activate within #{@bring_up_timeout_ms}ms"
+    )
+
+    state = teardown_connection(state, :bring_up_timeout)
+
+    notify(state, :disconnected)
+    {:noreply, state}
   end
 
   def handle_info({:bring_up_timeout, _gen}, state), do: {:noreply, state}
@@ -1449,16 +1459,31 @@ defmodule UniversalProxy.Audio.Input.Source do
 
   # -- Transport-mode dispatch --
 
+  # `messaging.md` "Communication": the rules to ignore an unrecognized JSON
+  # `type` or binary type "apply after the server sends, or the client
+  # receives, the initial `server/activate`". Before it only the recognized
+  # bring-up messages are allowed, so anything else closes the connection, as
+  # aiosendspin's own client does when the message after `server/hello` is not
+  # a `server/activate`.
   defp handle_transport_frame(state, {:json, body}) do
+    activated = state.conn.activated
+
     case Wire.decode_message(body, inactive_roles: inactive_roles(state)) do
       {:ok, {tag, payload}} -> dispatch_in_sequence(state, tag, payload)
-      {:unknown, type, _payload} -> {:ok, log_unknown(state, type)}
+      {:unknown, type, _payload} when activated -> {:ok, log_unknown(state, type)}
+      {:unknown, type, _payload} -> {:error, {:unexpected_message, type, state.fsm}, state}
       {:error, reason} -> {:error, reason, state}
     end
   end
 
+  defp handle_transport_frame(%{conn: %{activated: false}} = state, frame),
+    do: {:error, {:unexpected_binary, binary_type(frame), state.fsm}, state}
+
   # A server never sends the source-audio binary type, and 13-15 are reserved.
   defp handle_transport_frame(state, _frame), do: {:ok, state}
+
+  defp binary_type({:binary, type, _payload}), do: type
+  defp binary_type({:audio, _timestamp_us, _payload}), do: :source_audio
 
   # `messaging.md` "Communication": the direction and sequencing rules of a
   # recognized message apply even where an unknown one would be ignored. A
@@ -1469,6 +1494,8 @@ defmodule UniversalProxy.Audio.Input.Source do
   # re-handshake into a pairing PSK is a protocol error.
   defp dispatch_in_sequence(state, tag, payload) do
     if in_sequence?(state, tag) do
+      # Noted before the FSM sees it: a `server/activate` it then rejects
+      # closes the connection or leaves it idle by design either way.
       handle_message(note_activation(state, tag), tag, payload)
     else
       {:error, {:unexpected_message, tag, state.fsm}, state}

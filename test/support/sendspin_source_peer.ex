@@ -282,12 +282,16 @@ defmodule UniversalProxy.SendspinSourcePeer do
   def send_raw_binary!(peer, data) when is_binary(data), do: send_ws!(peer, {:binary, data})
 
   @doc "Send an encrypted JSON message."
-  def send_message!(peer, type, payload \\ %{}) do
-    ciphertext =
-      peer.noise
-      |> Decibel.encrypt(Wire.wrap_json(Wire.encode_message(type, payload)))
-      |> IO.iodata_to_binary()
+  def send_message!(peer, type, payload \\ %{}),
+    do: send_json!(peer, Wire.encode_message(type, payload))
 
+  @doc "Send an already-encoded JSON message text, encrypted."
+  def send_json!(peer, json_text) when is_binary(json_text),
+    do: send_plaintext!(peer, Wire.wrap_json(json_text))
+
+  @doc "Encrypt and send a transport plaintext (type byte and body) as given."
+  def send_plaintext!(peer, plaintext) when is_binary(plaintext) do
+    ciphertext = peer.noise |> Decibel.encrypt(plaintext) |> IO.iodata_to_binary()
     send_ws!(peer, {:binary, ciphertext})
   end
 
@@ -638,15 +642,34 @@ defmodule UniversalProxy.SendspinSourcePeer do
 
   @doc """
   Whether the source closed this connection — either a websocket close frame
-  or a bare TCP close, both of which a replaced connection may produce.
+  or a closed TCP socket, both of which a replaced connection may produce.
+  Frames that arrive first are skipped. A receive that times out is `false`:
+  nothing closed within `timeout`.
   """
-  def closed?(peer, timeout \\ @default_timeout) do
+  def closed?(peer, timeout \\ @default_timeout)
+
+  def closed?(%__MODULE__{frames: [_ | _] = frames} = peer, timeout) do
+    Enum.any?(frames, &match?({:close, _code, _reason}, &1)) or
+      closed?(%{peer | frames: []}, timeout)
+  end
+
+  def closed?(peer, timeout) do
     case Mint.WebSocket.recv(peer.conn, 0, timeout) do
-      {:ok, conn, [{:data, _ref, data}]} ->
-        {:ok, websocket, frames} = Mint.WebSocket.decode(peer.websocket, data)
+      {:ok, conn, responses} ->
+        {websocket, frames} =
+          for {:data, _ref, data} <- responses, reduce: {peer.websocket, []} do
+            {websocket, acc} ->
+              {:ok, websocket, frames} = Mint.WebSocket.decode(websocket, data)
+              {websocket, acc ++ frames}
+          end
 
         Enum.any?(frames, &match?({:close, _code, _reason}, &1)) or
           closed?(%{peer | conn: conn, websocket: websocket}, timeout)
+
+      # Mint reports a passive-mode receive timeout as a bare `:timeout`.
+      {:error, _conn, reason, _responses}
+      when reason == :timeout or reason == %Mint.TransportError{reason: :timeout} ->
+        false
 
       {:error, _conn, _error, _responses} ->
         true

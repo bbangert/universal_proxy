@@ -5,6 +5,14 @@ defmodule UniversalProxy.Sendspin.WireTest do
   alias UniversalProxy.Sendspin.Wire
   alias UniversalProxy.Sendspin.Wire.Reassembler
 
+  # A `group/update` `group_id` as aiosendspin 14 makes them:
+  # `secrets.token_urlsafe(32)`.
+  @group_id Base.url_encode64(:binary.copy(<<0xFB>>, 32), padding: false)
+
+  defp group_update(payload), do: Wire.encode_message("group/update", payload)
+
+  defp group_update_named(name), do: Wire.encode_group_update("stopped", @group_id, name)
+
   describe "client/init and server/init (cleartext)" do
     test "encode/decode round-trips" do
       text = Wire.encode_client_init("Zm9v", 1, "25519_ChaChaPoly_SHA256")
@@ -527,11 +535,6 @@ defmodule UniversalProxy.Sendspin.WireTest do
   end
 
   describe "group/update" do
-    # What aiosendspin 14 sends: `secrets.token_urlsafe(32)`.
-    @group_id Base.url_encode64(:binary.copy(<<0xFB>>, 32), padding: false)
-
-    defp group_update(payload), do: Wire.encode_message("group/update", payload)
-
     test "round-trips, and decode_message/2 dispatches it" do
       text = Wire.encode_group_update("playing", @group_id, "Kitchen")
 
@@ -547,7 +550,10 @@ defmodule UniversalProxy.Sendspin.WireTest do
             @group_id <> "A",
             "+" <> String.slice(@group_id, 1, 42),
             String.slice(@group_id, 0, 42) <> "=",
-            "550e8400-e29b-41d4-a716-446655440000"
+            "550e8400-e29b-41d4-a716-446655440000",
+            "",
+            # 43 bytes, but not 43 base64url characters.
+            String.duplicate("é", 21) <> "A"
           ] do
         text = Wire.encode_group_update("stopped", id, "Kitchen")
         assert {:error, {:invalid_field, "group_id"}} = Wire.decode_group_update(text)
@@ -555,11 +561,33 @@ defmodule UniversalProxy.Sendspin.WireTest do
     end
 
     test "a group_name over 64 bytes is out of range; 64 bytes is fine" do
-      ok = String.duplicate("é", 32)
-      assert {:ok, %{group_name: ^ok}} = Wire.decode_group_update(group_update_named(ok))
+      # 2-, 3- and 4-byte characters, each filled to exactly 64 bytes.
+      for ok <- [
+            String.duplicate("é", 32),
+            String.duplicate("€", 21) <> "a",
+            String.duplicate("🎵", 16)
+          ] do
+        assert byte_size(ok) == 64
+        assert {:ok, %{group_name: ^ok}} = Wire.decode_group_update(group_update_named(ok))
+
+        assert {:error, {:out_of_range, "group_name"}} =
+                 Wire.decode_group_update(group_update_named(ok <> "a"))
+      end
+
+      # 22 three-byte characters: 22 characters, 66 bytes.
+      assert {:error, {:out_of_range, "group_name"}} =
+               Wire.decode_group_update(group_update_named(String.duplicate("€", 22)))
 
       assert {:error, {:out_of_range, "group_name"}} =
-               Wire.decode_group_update(group_update_named(ok <> "a"))
+               Wire.decode_group_update(group_update_named(String.duplicate("🎵", 16) <> "€"))
+    end
+
+    test "a payload that is not an object is an error" do
+      for payload <- ["[1]", "\"x\"", "null", "7"] do
+        text = ~s({"type":"group/update","payload":#{payload}})
+        assert {:error, _reason} = Wire.decode_group_update(text)
+        assert {:error, _reason} = Wire.decode_message(text)
+      end
     end
 
     test "an unknown playback_state is kept; missing fields decode as nil" do
@@ -573,13 +601,18 @@ defmodule UniversalProxy.Sendspin.WireTest do
     end
 
     test "a field of the wrong type is an error" do
-      for {key, value} <- [{"group_id", 1}, {"group_name", []}, {"playback_state", true}] do
+      for {key, value} <- [
+            {"group_id", 1},
+            {"group_id", true},
+            {"group_id", []},
+            {"group_id", %{}},
+            {"group_name", []},
+            {"playback_state", true}
+          ] do
         assert {:error, {:invalid_field, ^key}} =
                  Wire.decode_group_update(group_update(%{key => value}))
       end
     end
-
-    defp group_update_named(name), do: Wire.encode_group_update("stopped", @group_id, name)
   end
 
   describe "client/hello" do

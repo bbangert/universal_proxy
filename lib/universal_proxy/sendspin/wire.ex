@@ -761,7 +761,7 @@ defmodule UniversalProxy.Sendspin.Wire do
          {:ok, group_id} <- optional_string(payload, "group_id"),
          :ok <- check_group_id(group_id),
          {:ok, group_name} <- optional_string(payload, "group_name"),
-         :ok <- check_optional_name_bytes("group_name", group_name) do
+         :ok <- if(group_name, do: check_name_bytes("group_name", group_name), else: :ok) do
       {:ok, %{playback_state: state, group_id: group_id, group_name: group_name}}
     end
   end
@@ -774,14 +774,13 @@ defmodule UniversalProxy.Sendspin.Wire do
       else: {:error, {:invalid_field, "group_id"}}
   end
 
-  defp base64url_chars?(text) do
-    for <<c <- text>>, reduce: true do
-      acc -> acc and (c in ?A..?Z or c in ?a..?z or c in ?0..?9 or c in [?-, ?_])
-    end
-  end
+  defp base64url_chars?(<<>>), do: true
 
-  defp check_optional_name_bytes(_field, nil), do: :ok
-  defp check_optional_name_bytes(field, text), do: check_name_bytes(field, text)
+  defp base64url_chars?(<<c, rest::binary>>)
+       when c in ?A..?Z or c in ?a..?z or c in ?0..?9 or c in [?-, ?_],
+       do: base64url_chars?(rest)
+
+  defp base64url_chars?(_text), do: false
 
   defp optional_string(map, key) do
     case Map.get(map, key) do
