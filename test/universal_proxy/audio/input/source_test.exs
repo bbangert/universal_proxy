@@ -261,11 +261,12 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
       {hello, peer} = Peer.await_json!(peer, "client/hello")
       assert hello["name"] == "USB Capture"
       assert hello["supported_roles"] == ["source@v1"]
-      # rc1: no trust_level; supported_pair_methods is an object that always
+      # rc2: no trust_level; supported_pair_methods is an object that always
       # offers pairing_psk, beside the dynamic code shown on the Audio tab.
       refute Map.has_key?(hello, "trust_level")
-      # Formats live in client-stream/start, never in hello.
-      assert hello["source@v1_support"] == %{"features" => %{"line_sense" => false}}
+      # rc2: no source@v1_support in client/hello (aiosendspin 14 strict mode
+      # rejects it); formats live in client-stream/start.
+      refute Map.has_key?(hello, "source@v1_support")
       assert hello["unpaired_access"] == %{"enabled" => false}
 
       assert hello["supported_pair_methods"] == %{
@@ -281,10 +282,11 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
       # Full state only: the activation's required update carries the source
       # object, and so does every later one.
       {initial, peer} = Peer.await_client_state!(peer, false)
-      assert initial == %{"available" => false, "source" => %{}}
+      assert initial == %{"available" => false, "source" => %{"signal" => "present"}}
+      refute Map.has_key?(initial, "client")
 
       {available, peer} = Peer.await_client_state!(peer, true)
-      assert available == %{"available" => true, "source" => %{}}
+      assert available == %{"available" => true, "source" => %{"signal" => "present"}}
       assert Source.status(source) == :ready
 
       # Nothing streams until the server asks (source@v1 defaults to stopped).
@@ -442,6 +444,60 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
       {_ts, payload, _peer} = Peer.await_audio!(peer)
       assert byte_size(payload) == @frame_bytes
       assert Source.status(source) == :streaming
+    end
+
+    @tag :python3
+    test "set_name and unknown source commands are ignored, not a protocol error", ctx do
+      arecord = write_fake_arecord!()
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx, capture_opts: [arecord_path: arecord])
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+
+      peer = connect_available!(port, psk: psk)
+
+      peer =
+        Peer.send_message!(peer, "server/command", %{
+          "source" => %{"command" => "set_name", "name" => "Record player"}
+        })
+
+      peer = Peer.send_message!(peer, "server/command", %{"source" => %{"command" => "rewind"}})
+
+      # Frames are consumed in order: a start sent after the two ignored
+      # commands still opens the stream, so the connection is alive and the
+      # ignored commands neither crashed nor wedged the FSM.
+      peer = Peer.command!(peer, "start")
+      {_stream, _peer} = Peer.await_json!(peer, "client-stream/start")
+      assert_receive {:source_event, @key, :streaming}, 2_000
+      refute_received {:source_event, @key, :disconnected}
+      refute_received {:source_event, @key, {:error, _}}
+      assert Source.status(source) == :streaming
+    end
+
+    @tag :python3
+    test "a stop with unsupported_format ends the stream like a plain stop", ctx do
+      arecord = write_fake_arecord!()
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx, capture_opts: [arecord_path: arecord])
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+
+      peer = connect_available!(port, psk: psk)
+      peer = Peer.command!(peer, "start")
+      {_stream, peer} = Peer.await_json!(peer, "client-stream/start")
+      assert_receive {:source_event, @key, :streaming}, 2_000
+
+      peer =
+        Peer.send_message!(peer, "server/command", %{
+          "source" => %{"command" => "stop", "unsupported_format" => true}
+        })
+
+      {_end, peer} = Peer.await_json!(peer, "client-stream/end")
+      assert_receive {:source_event, @key, :stopped}, 2_000
+      refute_received {:source_event, @key, :disconnected}
+      assert Source.status(source) == :ready
+
+      peer = Peer.command!(peer, "start")
+      {_stream, _peer} = Peer.await_json!(peer, "client-stream/start")
+      assert_receive {:source_event, @key, :streaming}, 2_000
     end
 
     test "a start with no arecord binary parks the FSM in :degraded", ctx do
@@ -949,7 +1005,8 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
       peer = Peer.refute_frames!(peer, 150)
 
       peer = Peer.activate!(peer, roles: [], activities: [])
-      {%{}, _peer} = Peer.await_json!(peer, "client-stream/end")
+      {end_payload, _peer} = Peer.await_json!(peer, "client-stream/end")
+      assert end_payload == %{}
       assert Source.status(source) == :awaiting_activate
       assert :sys.get_state(source).trust == :none
     end
