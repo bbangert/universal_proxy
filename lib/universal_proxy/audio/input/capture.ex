@@ -40,7 +40,20 @@ defmodule UniversalProxy.Audio.Input.Capture do
   The `:subscriber` pid configured at `start_link/1` receives:
 
       {:capture_frame, ts_us, frame_binary}
-      {:capture_exit, exit_status}
+      {:capture_exit, capture_pid, exit_status}
+
+  With `peak: true` each frame message instead carries the frame's peak
+  sample magnitude (`LineSense.peak_s16le/1` over exactly
+  `frame_binary`, `0..32_768`), computed here so the cost lands on this
+  process rather than the subscriber:
+
+      {:capture_frame, ts_us, frame_binary, peak}
+
+  `capture_pid` is this process, so a subscriber that replaces its
+  capture can tell a stale exit from the current one by pid. The exit
+  message is only sent when `arecord` exits on its own; a capture
+  stopped through `stop/1` or its supervisor sends none, and its exit
+  is visible only as the link/monitor signal.
 
   `ts_us` is derived from a single `System.monotonic_time(:microsecond)`
   read per *port message arrival*, not one clock read per emitted
@@ -98,6 +111,8 @@ defmodule UniversalProxy.Audio.Input.Capture do
 
   require Logger
 
+  alias UniversalProxy.Audio.Input.LineSense
+
   @default_arecord_path "/usr/bin/arecord"
   # 20 ms @ 48 kHz / 16-bit / stereo: 48_000 * 2 * 2 * 0.020
   @default_frame_bytes 3_840
@@ -108,6 +123,7 @@ defmodule UniversalProxy.Audio.Input.Capture do
     :arecord_path,
     :frame_bytes,
     :args,
+    peak: false,
     port: nil,
     os_pid: nil,
     buffer: <<>>
@@ -119,6 +135,7 @@ defmodule UniversalProxy.Audio.Input.Capture do
           arecord_path: String.t(),
           frame_bytes: pos_integer(),
           args: [String.t()] | nil,
+          peak: boolean(),
           port: port() | nil,
           os_pid: pos_integer() | nil,
           buffer: binary()
@@ -137,6 +154,9 @@ defmodule UniversalProxy.Audio.Input.Capture do
     * `:arecord_path` — defaults to `#{@default_arecord_path}`.
     * `:frame_bytes` — defaults to `#{@default_frame_bytes}` (20 ms @
       48k/16/2). Must be a multiple of 4.
+    * `:peak` — when `true`, each frame message carries the frame's
+      peak (see moduledoc). Defaults to `false`, which keeps the
+      3-element frame message.
     * `:args` — test seam: full CLI argv override. When omitted the
       standard arecord argv is built from `:alsa_device`. Fake capture
       scripts used in tests ignore argv entirely, but this lets a test
@@ -169,13 +189,19 @@ defmodule UniversalProxy.Audio.Input.Capture do
     arecord_path = Keyword.get(opts, :arecord_path) || @default_arecord_path
     frame_bytes = Keyword.get(opts, :frame_bytes, @default_frame_bytes)
     args = Keyword.get(opts, :args)
+    peak = Keyword.get(opts, :peak, false)
+
+    unless is_boolean(peak) do
+      raise ArgumentError, ":peak must be a boolean, got: #{inspect(peak)}"
+    end
 
     state = %__MODULE__{
       alsa_device: alsa_device,
       subscriber: subscriber,
       arecord_path: arecord_path,
       frame_bytes: frame_bytes,
-      args: args
+      args: args,
+      peak: peak
     }
 
     if File.exists?(arecord_path) do
@@ -223,14 +249,14 @@ defmodule UniversalProxy.Audio.Input.Capture do
       # the arrival read corresponds to roughly when the last buffered
       # sample arrived, not the first.
       frame_ts_us = ts_us - (frame_count - 1 - index) * frame_duration_us
-      send(state.subscriber, {:capture_frame, frame_ts_us, frame})
+      send(state.subscriber, frame_message(state.peak, frame_ts_us, frame))
     end)
 
     {:noreply, %{state | buffer: remainder}}
   end
 
   def handle_info({port, {:exit_status, status}}, %{port: port} = state) do
-    send(state.subscriber, {:capture_exit, status})
+    send(state.subscriber, {:capture_exit, self(), status})
     # Owner decides respawn policy (mirrors Audio.Player's
     # {:binary_exited, status} stop reason / Audio.Server convergence
     # pattern) — stop normally here since the exit was already
@@ -289,6 +315,11 @@ defmodule UniversalProxy.Audio.Input.Capture do
       "20000"
     ]
   end
+
+  defp frame_message(false, ts_us, frame), do: {:capture_frame, ts_us, frame}
+
+  defp frame_message(true, ts_us, frame),
+    do: {:capture_frame, ts_us, frame, LineSense.peak_s16le(frame)}
 
   # Slices complete frame_bytes-sized chunks off the front of `buffer`,
   # returning `{frames, remainder}`. Every slice offset is a multiple

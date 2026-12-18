@@ -44,12 +44,19 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
 
   # Emits `count` distinct 3,840-byte frames (20 ms of 48k/16/2 PCM) with a
   # short gap between writes, then idles so the capture stays open for a
-  # stop/start round trip. Content is a per-frame running byte pattern so a
-  # test could tell frames apart; the exit path is never reached in practice
-  # because `Capture` kills the process on teardown.
+  # stop/start round trip — or, with `:exit_code`, exits with that status
+  # right after the last frame. Content is a per-frame running byte pattern so
+  # a test could tell frames apart; without `:exit_code` the exit path is never
+  # reached in practice because `Capture` kills the process on teardown.
   defp write_fake_arecord!(opts \\ []) do
     count = Keyword.get(opts, :count, 200)
     sleep_s = Keyword.get(opts, :sleep_s, 0.005)
+
+    finish =
+      case Keyword.fetch(opts, :exit_code) do
+        {:ok, code} -> "sys.exit(#{code})"
+        :error -> "time.sleep(30)"
+      end
 
     path =
       Path.join(
@@ -68,7 +75,7 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
         sys.stdout.buffer.flush()
         time.sleep(#{sleep_s})
 
-    time.sleep(30)
+    #{finish}
     """
 
     File.write!(path, script)
@@ -1564,7 +1571,7 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
 
       # What the old capture reports before its exit signal when its arecord
       # ends while it is being stopped: stop → start → capture_exit → EXIT.
-      send(source, {:capture_exit, 0})
+      send(source, {:capture_exit, cap1, 0})
       peer = peer |> Peer.barrier!(source) |> Peer.assert_no_stray!()
       refute_received {:source_event, @key, {:error, {:capture_exit, _}}}
 
@@ -2855,6 +2862,73 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
       assert_receive {:source_event, @key, {:error, _reason}}, 2_000
       assert_receive {:source_event, @key, :disconnected}, 2_000
       assert Source.status(source) == :listening
+    end
+  end
+
+  describe "capture exit reports" do
+    @describetag :python3
+
+    test "the current capture's exit ends the stream and reports its status", ctx do
+      arecord = write_fake_arecord!(count: 3, exit_code: 3)
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx, capture_opts: [arecord_path: arecord])
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+
+      peer = connect_available!(port, psk: psk)
+
+      {peer, log} =
+        with_log(fn ->
+          peer = Peer.command!(peer, "start")
+          {_stream, peer} = Peer.await_json!(peer, "client-stream/start")
+          assert_receive {:source_event, @key, :streaming}, 2_000
+          assert_receive {:source_event, @key, {:error, {:capture_exit, 3}}}, 2_000
+          assert_receive {:source_event, @key, :stopped}, 2_000
+          peer
+        end)
+
+      assert log =~ "capture exited with status 3"
+      {_end, peer} = Peer.await_json!(peer, "client-stream/end")
+      _peer = peer |> Peer.barrier!(source) |> Peer.assert_no_stray!()
+
+      assert %{fsm: :ready, capture: nil, stopping_capture: nil} = :sys.get_state(source)
+    end
+
+    test "an exit report from a replaced or unknown capture leaves the stream open", ctx do
+      arecord = write_fake_arecord!()
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx, capture_opts: [arecord_path: arecord])
+      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+
+      peer = connect_available!(port, psk: psk)
+      peer = Peer.command!(peer, "start")
+      {_stream, peer} = Peer.await_json!(peer, "client-stream/start")
+      assert_receive {:source_event, @key, :streaming}, 2_000
+      cap1 = :sys.get_state(source).capture
+      mon = Process.monitor(cap1)
+
+      peer = Peer.command!(peer, "stop")
+      {_end, peer} = Peer.await_json!(peer, "client-stream/end")
+      assert_receive {:source_event, @key, :stopped}, 2_000
+      peer = Peer.command!(peer, "start")
+      {_stream, peer} = Peer.await_json!(peer, "client-stream/start")
+      assert_receive {:source_event, @key, :streaming}, 2_000
+      assert_received {:DOWN, ^mon, :process, ^cap1, _}
+
+      cap2 = :sys.get_state(source).capture
+      assert is_pid(cap2) and cap2 != cap1
+
+      stranger = spawn(fn -> :ok end)
+      send(source, {:capture_exit, cap1, 0})
+      send(source, {:capture_exit, stranger, 1})
+      peer = peer |> Peer.barrier!(source) |> Peer.assert_no_stray!()
+
+      refute_received {:source_event, @key, {:error, {:capture_exit, _}}}
+      refute_received {:source_event, @key, :stopped}
+      assert %{fsm: :streaming, capture: ^cap2} = :sys.get_state(source)
+
+      # Audio read after the reports were handled: the stream is still live.
+      {_ts, payload, _peer} = Peer.await_audio!(peer)
+      assert byte_size(payload) == @frame_bytes
     end
   end
 
