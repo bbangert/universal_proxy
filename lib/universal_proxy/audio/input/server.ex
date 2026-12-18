@@ -380,10 +380,18 @@ defmodule UniversalProxy.Audio.Input.Server do
   end
 
   def handle_call({:cancel_pairing, key}, _from, state) do
-    case Map.fetch(state.sources, key) do
-      {:ok, %{pid: pid}} -> source_cancel_pairing(state.source_module, pid)
-      :error -> :ok
-    end
+    # A cancel after a failed attempt has nothing to abort, so the source
+    # reports only the window closing (which keeps `last_error`, as an expiry
+    # must): drop the earlier error here.
+    state =
+      case Map.fetch(state.sources, key) do
+        {:ok, %{pid: pid}} ->
+          source_cancel_pairing(state.source_module, pid)
+          update_input_state(state, key, %{last_error: nil})
+
+        :error ->
+          state
+      end
 
     {:reply, :ok, state}
   end

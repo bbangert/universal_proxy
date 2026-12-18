@@ -725,6 +725,44 @@ defmodule UniversalProxy.Audio.Input.ServerTest do
                       %{status: :waiting, awaiting_pairing_offer: false, pairing_window: nil}}
     end
 
+    test "cancelling after a failed attempt clears the earlier error", %{
+      server: server,
+      source: source
+    } do
+      :ok = SourceStub.emit(source, {:pairing_failed, :mcf_mismatch})
+      assert_receive {:input_state, @usb_key, %{last_error: earlier}}
+      assert is_binary(earlier)
+
+      expires = System.system_time(:second) + 300
+      :ok = SourceStub.emit(source, {:pairing_window, expires})
+      assert_receive {:input_state, @usb_key, %{pairing_window: ^expires}}
+
+      # The failed attempt used up the source's offer, so it reports only the
+      # window closing.
+      assert Server.cancel_pairing(server, @usb_key) == :ok
+      assert_receive {:input_state, @usb_key, %{last_error: nil, pairing_window: ^expires}}
+      :ok = SourceStub.emit(source, {:pairing_window, nil})
+      assert_receive {:input_state, @usb_key, %{pairing_window: nil, last_error: nil}}
+
+      assert [%{last_error: nil}] = Server.list_inputs(server)
+
+      # An unknown key changes nothing.
+      assert Server.cancel_pairing(server, {"9-9", 0x1D6B, 0x0105}) == :ok
+      refute_receive {:input_state, {"9-9", _, _}, _}, 0
+    end
+
+    test "a window expiring keeps the earlier error", %{source: source} do
+      :ok = SourceStub.emit(source, {:pairing_failed, :mcf_mismatch})
+      assert_receive {:input_state, @usb_key, %{last_error: earlier}}
+
+      expires = System.system_time(:second) + 300
+      :ok = SourceStub.emit(source, {:pairing_window, expires})
+      assert_receive {:input_state, @usb_key, %{pairing_window: ^expires}}
+
+      :ok = SourceStub.emit(source, {:pairing_window, nil})
+      assert_receive {:input_state, @usb_key, %{pairing_window: nil, last_error: ^earlier}}
+    end
+
     test "a held pairing offer surfaces as :pairing, and a declined offer falls back to :waiting",
          %{source: source} do
       :ok = SourceStub.emit(source, :connected)
