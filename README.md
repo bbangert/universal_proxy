@@ -277,9 +277,10 @@ show in the Overview but sharing is unavailable.
 On the Raspberry Pi targets every audio output -- the onboard jack and HDMI,
 USB DACs, the sound-card half of a Bluetooth-audio transmitter, and paired
 Bluetooth speakers -- runs its own [Sendspin](https://github.com/Sendspin)
-player, advertised over mDNS so Music Assistant finds it. Players and inputs
-speak Sendspin 1.0.0-rc1, which needs Music Assistant 2.10.7 or later;
-earlier releases can't use them.
+player, advertised over mDNS so Music Assistant finds it. Players need Music
+Assistant 2.11.0 or later: they close the connection to earlier releases,
+which send group ids the current Sendspin protocol rejects. Inputs speak
+Sendspin 1.0.0-rc1, which needs Music Assistant 2.10.7 or later.
 
 The **Audio** tab (`/audio`) has a card per output: rename (which briefly
 re-advertises the player, so Music Assistant reconnects), volume, mute and
@@ -289,7 +290,7 @@ Music Assistant run the player's setup (**Settings > Players**), choose to pair
 and paste the token. Alternatively, turn on **Pair through Home Assistant** on
 one output (only one at a time): Home Assistant 2026.11 or later reads that
 output's token over the encrypted ESPHome API connection and Music Assistant
-2.10.9 or later, connected to Home Assistant with an administrator account,
+2.11.0 or later, connected to Home Assistant with an administrator account,
 pairs the player with it automatically. On an HDMI output with a CEC receiver,
 **Auto-wake receiver on playback** sends One Touch Play when a stream starts,
 and **Control receiver volume** makes the output's volume and mute follow the
