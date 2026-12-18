@@ -74,9 +74,12 @@ defmodule UniversalProxy.Sendspin.Wire do
 
   rc2 caps friendly-name style text in UTF-8 **bytes** (`name`,
   `device_info` strings, the source input `name`: 64; `server/hello`
-  `languages`: 1-8 tags of at most 35). Encoders truncate our own text to the
-  cap on a codepoint boundary (`truncate_utf8/2`), so a long configured name
-  can never produce a non-compliant message; decoders treat an out-of-range
+  `languages`: 1-8 tags of at most 35). The client-side encoders
+  (`client/hello`, `client/state`) truncate our own text to the cap on a
+  codepoint boundary (`truncate_utf8/2`), so a long configured name can never
+  produce a non-compliant message. The server-side encoders
+  (`encode_server_hello/2`, `encode_server_command/1`) exist for tests and
+  pass text through untouched. Decoders treat an out-of-range
   value from the peer as a protocol error (`messaging.md` "Out-of-range
   values").
   """
@@ -180,6 +183,16 @@ defmodule UniversalProxy.Sendspin.Wire do
           | %{command: :stop, unsupported_format: boolean()}
           | %{command: :set_name, name: String.t()}
           | %{command: {:unknown, String.t()}}
+
+  @typedoc """
+  A source `server/command` the encoder can emit: `stop`'s
+  `unsupported_format` is optional (omitted unless `true`) and an unknown
+  command has no wire form.
+  """
+  @type encodable_source_command ::
+          %{command: :start}
+          | %{required(:command) => :stop, optional(:unsupported_format) => boolean()}
+          | %{command: :set_name, name: String.t()}
 
   @type pairing_format :: :digits | :qr_code
 
@@ -619,7 +632,10 @@ defmodule UniversalProxy.Sendspin.Wire do
   Decode `server/hello`. `name` and each `languages` tag are checked against
   their UTF-8 byte caps and `languages` against its 1-8 count; out of range is
   a protocol error. `source@v1_support.supported_codecs` must be a non-empty
-  string list; codecs we do not recognize are dropped, as a source must.
+  string list; codecs we do not recognize are dropped, as a source must. A
+  list with no recognized codec is a protocol error too: the spec requires a
+  server to list `flac` and `pcm`, so none left means there is no codec the
+  source can announce.
   """
   @spec decode_server_hello(binary()) :: {:ok, server_hello()} | {:error, term()}
   def decode_server_hello(text),
@@ -643,12 +659,24 @@ defmodule UniversalProxy.Sendspin.Wire do
         {:error, {:out_of_range, "languages"}}
 
       {:ok, tags} ->
-        if Enum.all?(tags, &(byte_size(&1) <= @max_language_tag_bytes)),
-          do: {:ok, tags},
-          else: {:error, {:out_of_range, "languages"}}
+        check_language_tags(tags)
 
       {:error, _} = error ->
         error
+    end
+  end
+
+  defp check_language_tags(tags) do
+    if Enum.all?(tags, &(byte_size(&1) <= @max_language_tag_bytes)),
+      do: {:ok, tags},
+      else: {:error, {:out_of_range, "languages"}}
+  end
+
+  # Unknown codecs are dropped; none left means nothing the source can announce.
+  defp known_codecs(codecs) do
+    case for(c <- codecs, {:ok, codec} <- [decode_codec(c)], do: codec) do
+      [] -> {:error, {:invalid_field, "source@v1_support.supported_codecs"}}
+      known -> {:ok, %{supported_codecs: known}}
     end
   end
 
@@ -660,8 +688,7 @@ defmodule UniversalProxy.Sendspin.Wire do
       support when is_map(support) ->
         case fetch_string_list(support, "supported_codecs") do
           {:ok, [_ | _] = codecs} ->
-            {:ok,
-             %{supported_codecs: for(c <- codecs, {:ok, codec} <- [decode_codec(c)], do: codec)}}
+            known_codecs(codecs)
 
           {:ok, []} ->
             {:error, {:invalid_field, "source@v1_support.supported_codecs"}}
@@ -680,7 +707,9 @@ defmodule UniversalProxy.Sendspin.Wire do
   @doc """
   Encode `client/hello`. rc2 defines no `source@v1` support object (the codec
   list moved to `server/hello`). `name` and every `device_info` string are
-  truncated to their 64-byte UTF-8 cap.
+  truncated to their 64-byte UTF-8 cap. Like every encoder here it fails fast
+  on a malformed field: a non-string `device_info` value raises
+  `FunctionClauseError`; `nil` values are omitted.
   """
   @spec encode_client_hello(client_hello()) :: binary()
   def encode_client_hello(fields) when is_map(fields) do
@@ -727,11 +756,12 @@ defmodule UniversalProxy.Sendspin.Wire do
   defp encode_device_info(nil), do: nil
 
   defp encode_device_info(info) when is_map(info) do
-    for key <- [:product_name, :manufacturer, :software_version, :mac_address],
-        value = Map.get(info, key),
-        not is_nil(value),
-        into: %{},
-        do: {Atom.to_string(key), truncate_utf8(value, @max_name_bytes)}
+    [:product_name, :manufacturer, :software_version, :mac_address]
+    |> Enum.map(&{&1, Map.get(info, &1)})
+    |> Enum.reject(fn {_key, value} -> is_nil(value) end)
+    |> Map.new(fn {key, value} ->
+      {Atom.to_string(key), truncate_utf8(value, @max_name_bytes)}
+    end)
   end
 
   defp parse_optional_device_info(payload) do
@@ -1079,10 +1109,10 @@ defmodule UniversalProxy.Sendspin.Wire do
 
   @doc """
   Encode `server/command`. `source` is `nil` to omit the object (no command
-  for the source role in this message), otherwise a `t:source_command/0`
+  for the source role in this message), otherwise a `t:encodable_source_command/0`
   (`unsupported_format` is sent only when `true`).
   """
-  @spec encode_server_command(source_command() | nil) :: binary()
+  @spec encode_server_command(encodable_source_command() | nil) :: binary()
   def encode_server_command(source \\ nil) do
     payload = %{} |> maybe_put("source", encode_server_command_source(source))
     encode_message("server/command", payload)

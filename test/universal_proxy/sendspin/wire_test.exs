@@ -1,5 +1,6 @@
 defmodule UniversalProxy.Sendspin.WireTest do
   use ExUnit.Case, async: true
+  use ExUnitProperties
 
   alias UniversalProxy.Sendspin.Wire
   alias UniversalProxy.Sendspin.Wire.Reassembler
@@ -95,8 +96,12 @@ defmodule UniversalProxy.Sendspin.WireTest do
       assert {:error, :missing_payload} =
                Wire.decode_message(Jason.encode!(%{"type" => "server/some-future-message"}))
 
-      assert {:error, :invalid_payload} =
-               Wire.decode_envelope(Jason.encode!(%{"type" => "server/hello", "payload" => []}))
+      for payload <- [[], nil, 7, "text"] do
+        assert {:error, :invalid_payload} =
+                 Wire.decode_envelope(
+                   Jason.encode!(%{"type" => "server/hello", "payload" => payload})
+                 )
+      end
     end
 
     test "invalid envelope shapes are errors, not exceptions" do
@@ -366,14 +371,41 @@ defmodule UniversalProxy.Sendspin.WireTest do
       assert truncated == String.duplicate("\u{1F3B5}", 16)
 
       # A cut one byte past a 3-byte boundary backs up to that boundary.
-      text = String.duplicate("€", 22)
-      truncated = Wire.truncate_utf8(text, 64)
-      assert byte_size(truncated) == 63 and String.valid?(truncated)
+      assert Wire.truncate_utf8(String.duplicate("€", 22), 64) == String.duplicate("€", 21)
+
+      # A 4-byte codepoint cut 1, 2 and 3 bytes past its start is dropped whole.
+      for cap <- 1..3, do: assert(Wire.truncate_utf8("\u{1F3B5}", cap) == "")
+      assert Wire.truncate_utf8("a\u{1F3B5}", 4) == "a"
     end
 
     test "a cap of zero yields the empty string" do
       assert Wire.truncate_utf8("é", 0) == ""
+      assert Wire.truncate_utf8("", 0) == ""
+    end
+
+    test "a cap inside the first codepoint backs up to the empty string" do
       assert Wire.truncate_utf8("é", 1) == ""
+    end
+
+    property "the result is valid UTF-8, within the cap, and a prefix of the input" do
+      check all(
+              text <- string(:printable),
+              max <- integer(0..200)
+            ) do
+        result = Wire.truncate_utf8(text, max)
+
+        assert String.valid?(result)
+        assert byte_size(result) <= max
+        assert String.starts_with?(text, result)
+
+        # Maximal: the next codepoint would not have fit.
+        rest = binary_part(text, byte_size(result), byte_size(text) - byte_size(result))
+
+        case String.next_codepoint(rest) do
+          nil -> :ok
+          {codepoint, _} -> assert byte_size(result) + byte_size(codepoint) > max
+        end
+      end
     end
   end
 
@@ -433,19 +465,50 @@ defmodule UniversalProxy.Sendspin.WireTest do
         assert {:ok, %{languages: ^languages}} = Wire.decode_server_hello(text)
       end
 
-      text = server_hello(%{"name" => "MA", "languages" => ["en", 1]})
-      assert {:error, {:invalid_field, "languages"}} = Wire.decode_server_hello(text)
-    end
-
-    test "an empty or malformed supported_codecs is rejected" do
-      for support <- [%{"supported_codecs" => []}, %{"supported_codecs" => "pcm"}, %{}, "pcm"] do
-        text = server_hello(%{"name" => "MA", "source@v1_support" => support})
-        assert {:error, _} = Wire.decode_server_hello(text)
+      for languages <- [["en", 1], "en", 7] do
+        text = server_hello(%{"name" => "MA", "languages" => languages})
+        assert {:error, {:invalid_field, "languages"}} = Wire.decode_server_hello(text)
       end
     end
 
-    defp server_hello(payload),
-      do: Jason.encode!(%{"type" => "server/hello", "payload" => payload})
+    test "an empty or malformed supported_codecs is rejected with a pinned reason" do
+      cases = [
+        {%{"supported_codecs" => []}, {:invalid_field, "source@v1_support.supported_codecs"}},
+        {%{"supported_codecs" => "pcm"}, {:invalid_field, "supported_codecs"}},
+        {%{}, {:missing_field, "supported_codecs"}},
+        {"pcm", {:invalid_field, "source@v1_support"}}
+      ]
+
+      for {support, reason} <- cases do
+        text = server_hello(%{"name" => "MA", "source@v1_support" => support})
+        assert {:error, ^reason} = Wire.decode_server_hello(text)
+      end
+    end
+
+    test "a list with no recognized codec is rejected: the source could announce none" do
+      text =
+        server_hello(%{
+          "name" => "MA",
+          "source@v1_support" => %{"supported_codecs" => ["future-codec"]}
+        })
+
+      assert {:error, {:invalid_field, "source@v1_support.supported_codecs"}} =
+               Wire.decode_server_hello(text)
+    end
+
+    test "name must be a string" do
+      for name <- [1, nil] do
+        assert {:error, _} = Wire.decode_server_hello(server_hello(%{"name" => name}))
+      end
+
+      assert {:error, {:missing_field, "name"}} = Wire.decode_server_hello(server_hello(%{}))
+    end
+
+    test "the server-side encoder passes an over-long name and empty languages through" do
+      long = String.duplicate("a", 70)
+      text = Wire.encode_server_hello(long, %{languages: []})
+      assert Jason.decode!(text)["payload"] == %{"name" => long, "languages" => []}
+    end
   end
 
   describe "client/hello" do
@@ -580,6 +643,30 @@ defmodule UniversalProxy.Sendspin.WireTest do
       assert payload["device_info"]["product_name"] == cut
       assert payload["device_info"]["software_version"] == cut
       assert payload["device_info"]["manufacturer"] == "bbangert"
+    end
+
+    test "nil device_info fields are omitted and mac_address is carried and capped" do
+      fields = %{
+        @base
+        | device_info: %{
+            product_name: nil,
+            manufacturer: "bbangert",
+            mac_address: String.duplicate("a", 63) <> "é"
+          }
+      }
+
+      assert build_client_hello_payload(fields)["device_info"] == %{
+               "manufacturer" => "bbangert",
+               "mac_address" => String.duplicate("a", 63)
+             }
+
+      assert build_client_hello_payload(%{@base | device_info: %{}})["device_info"] == %{}
+    end
+
+    test "a non-string device_info value fails fast like every other malformed field" do
+      assert_raise FunctionClauseError, fn ->
+        Wire.encode_client_hello(%{@base | device_info: %{product_name: :foo}})
+      end
     end
 
     defp build_client_hello_payload(fields) do
@@ -766,6 +853,11 @@ defmodule UniversalProxy.Sendspin.WireTest do
              }
     end
 
+    test "client/state omits the client object unless given" do
+      payload = Jason.decode!(Wire.encode_client_state(true, %{signal: :present}))["payload"]
+      refute Map.has_key?(payload, "client")
+    end
+
     test "round-trips the client-level object" do
       text = Wire.encode_client_state(true, nil, %{supported_commands: [:set_name], name: "Den"})
 
@@ -773,6 +865,67 @@ defmodule UniversalProxy.Sendspin.WireTest do
                "supported_commands" => ["set_name"],
                "name" => "Den"
              }
+
+      assert {:ok, %{client: %{supported_commands: [:set_name], name: "Den"}}} =
+               Wire.decode_client_state(text)
+    end
+
+    test "decode rejects a malformed signal and malformed source fields" do
+      for signal <- [nil, 1, "loud"] do
+        text = client_state(%{"available" => true, "source" => %{"signal" => signal}})
+
+        assert {:error, {:invalid_field, {"source.signal", ^signal}}} =
+                 Wire.decode_client_state(text)
+      end
+
+      for source <- ["present", 1, [], true] do
+        text = client_state(%{"available" => true, "source" => source})
+        assert {:error, {:invalid_field, "source"}} = Wire.decode_client_state(text)
+      end
+
+      for commands <- ["set_name", 1, ["set_name", 2]] do
+        text =
+          client_state(%{
+            "available" => true,
+            "source" => %{"signal" => "present", "supported_commands" => commands}
+          })
+
+        assert {:error, {:invalid_field, "supported_commands"}} = Wire.decode_client_state(text)
+      end
+
+      for name <- [1, true, ["x"]] do
+        text =
+          client_state(%{
+            "available" => true,
+            "source" => %{"signal" => "present", "name" => name}
+          })
+
+        assert {:error, {:invalid_field, "source.name"}} = Wire.decode_client_state(text)
+      end
+    end
+
+    test "decode rejects a malformed client object" do
+      valid = %{"supported_commands" => ["set_name"], "name" => "Den"}
+
+      for client <- ["Den", 1, []] do
+        text = client_state(%{"available" => true, "client" => client})
+        assert {:error, {:invalid_field, "client"}} = Wire.decode_client_state(text)
+      end
+
+      for {client, reason} <- [
+            {Map.delete(valid, "supported_commands"), {:missing_field, "supported_commands"}},
+            {Map.delete(valid, "name"), {:missing_field, "name"}},
+            {%{valid | "name" => 1}, {:invalid_field, "name"}},
+            {%{valid | "supported_commands" => "set_name"},
+             {:invalid_field, "supported_commands"}},
+            {%{valid | "name" => String.duplicate("a", 65)}, {:out_of_range, "client.name"}}
+          ] do
+        text = client_state(%{"available" => true, "client" => client})
+        assert {:error, ^reason} = Wire.decode_client_state(text)
+      end
+
+      unknown = %{valid | "supported_commands" => ["set_name", "mute"]}
+      text = client_state(%{"available" => true, "client" => unknown})
 
       assert {:ok, %{client: %{supported_commands: [:set_name], name: "Den"}}} =
                Wire.decode_client_state(text)
@@ -799,9 +952,6 @@ defmodule UniversalProxy.Sendspin.WireTest do
 
       assert {:error, {:out_of_range, "source.name"}} = Wire.decode_client_state(long)
     end
-
-    defp client_state(payload),
-      do: Jason.encode!(%{"type" => "client/state", "payload" => payload})
   end
 
   describe "server/command (source object)" do
@@ -853,6 +1003,28 @@ defmodule UniversalProxy.Sendspin.WireTest do
 
       long = server_command(%{"command" => "set_name", "name" => String.duplicate("a", 65)})
       assert {:error, {:out_of_range, "source.name"}} = Wire.decode_server_command(long)
+
+      for name <- [1, nil, ["x"]] do
+        bad = server_command(%{"command" => "set_name", "name" => name})
+        assert {:error, _} = Wire.decode_server_command(bad)
+      end
+
+      for name <- [String.duplicate("a", 64), String.duplicate("é", 32)] do
+        ok = server_command(%{"command" => "set_name", "name" => name})
+
+        assert {:ok, %{source: %{command: :set_name, name: ^name}}} =
+                 Wire.decode_server_command(ok)
+      end
+    end
+
+    test "start and stop tolerate extra fields" do
+      text = server_command(%{"command" => "start", "future" => 1})
+      assert {:ok, %{source: %{command: :start}}} = Wire.decode_server_command(text)
+
+      text = server_command(%{"command" => "stop", "future" => [1]})
+
+      assert {:ok, %{source: %{command: :stop, unsupported_format: false}}} =
+               Wire.decode_server_command(text)
     end
 
     test "an unknown command decodes to {:unknown, string}, not an error or a new atom" do
@@ -869,9 +1041,6 @@ defmodule UniversalProxy.Sendspin.WireTest do
       assert {:error, {:invalid_field, "command"}} =
                Wire.decode_server_command(server_command(%{"command" => 1}))
     end
-
-    defp server_command(source),
-      do: Jason.encode!(%{"type" => "server/command", "payload" => %{"source" => source}})
   end
 
   describe "client-stream/start and client-stream/end" do
@@ -931,6 +1100,13 @@ defmodule UniversalProxy.Sendspin.WireTest do
       text = Wire.encode_client_stream_end(["source"])
       assert Jason.decode!(text)["payload"] == %{"roles" => ["source"]}
       assert {:ok, {:client_stream_end, %{roles: ["source"]}}} = Wire.decode_message(text)
+    end
+
+    test "client-stream/end encoder rejects an empty roles list; a mixed list does not decode" do
+      assert_raise FunctionClauseError, fn -> apply(Wire, :encode_client_stream_end, [[]]) end
+
+      text = Wire.encode_client_stream_end(["source", 1])
+      assert {:error, {:invalid_field, "roles"}} = Wire.decode_client_stream_end(text)
     end
 
     test "client-stream/end rejects an empty or malformed roles list" do
@@ -1139,4 +1315,13 @@ defmodule UniversalProxy.Sendspin.WireTest do
       assert is_binary(pin)
     end
   end
+
+  defp server_hello(payload),
+    do: Jason.encode!(%{"type" => "server/hello", "payload" => payload})
+
+  defp client_state(payload),
+    do: Jason.encode!(%{"type" => "client/state", "payload" => payload})
+
+  defp server_command(source),
+    do: Jason.encode!(%{"type" => "server/command", "payload" => %{"source" => source}})
 end
