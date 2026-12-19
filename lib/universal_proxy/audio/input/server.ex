@@ -809,14 +809,18 @@ defmodule UniversalProxy.Audio.Input.Server do
     end
   end
 
+  # Broadcast only: `state.inputs` is the one copy of the setting, so it is
+  # not cached in `connection_state` (which would shadow it in reads).
   defp publish_line_sense(state, key) do
     case Map.fetch(state.inputs, key) do
       {:ok, %{line_sense: line_sense}} ->
-        update_input_state(state, key, %{line_sense: line_sense})
+        broadcast_state(key, Map.put(current_input_state(state, key), :line_sense, line_sense))
 
       _ ->
-        state
+        :ok
     end
+
+    state
   end
 
   defp store_set_line_sense(store, key, patch) do

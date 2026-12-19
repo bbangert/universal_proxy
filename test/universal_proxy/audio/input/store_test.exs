@@ -522,6 +522,7 @@ defmodule UniversalProxy.Audio.Input.StoreTest do
 
       assert record.psk_id == UniversalProxy.Sendspin.Pairing.psk_id_for(psk)
       refute Map.has_key?(cfg, :psk) or Map.has_key?(cfg, :psk_category)
+      assert cfg.line_sense == Store.default_line_sense()
 
       # The next write persists the new shape and keeps the record.
       :ok = Store.save_config(server, @key, %{friendly_name: "Renamed"})
@@ -529,11 +530,16 @@ defmodule UniversalProxy.Audio.Input.StoreTest do
       assert [%{psk: ^psk}] = cfg.pairings
       assert [{@key, raw}] = :dets.lookup(@table, @key)
       refute Map.has_key?(raw, :psk)
+      refute Map.has_key?(raw, :line_sense)
     end
 
     test "a flat record without a usable server_id is dropped", %{dets_path: path} do
       server = legacy_row!(path, %{psk: <<42::256>>, psk_id: "x", server_id: nil})
-      assert {:ok, %{pairings: [], friendly_name: "Old Input"}} = Store.get_config(server, @key)
+
+      assert {:ok, %{pairings: [], friendly_name: "Old Input"} = cfg} =
+               Store.get_config(server, @key)
+
+      assert cfg.line_sense == Store.default_line_sense()
     end
 
     test "an unpaired old row keeps its identity and gets no records", %{dets_path: path} do
@@ -574,7 +580,14 @@ defmodule UniversalProxy.Audio.Input.StoreTest do
     defp line_sense_row!(path, line_sense),
       do: raw_row!(path, Map.put(paired_row(), :line_sense, line_sense))
 
-    test "a new input senses at -60 dBFS", %{server: server} do
+    defp raw!(server) do
+      # A call first, so any cast sent to the store before it has been handled.
+      _ = Store.get_config(server, @key)
+      [{@key, raw}] = :dets.lookup(@table, @key)
+      raw
+    end
+
+    test "a new input senses at -60 dBFS without storing the default", %{server: server} do
       assert Store.default_line_sense() == %{enabled: true, threshold_dbfs: -60}
 
       :ok = Store.save_config(server, @key, %{})
@@ -582,8 +595,118 @@ defmodule UniversalProxy.Audio.Input.StoreTest do
       assert {:ok, %{line_sense: %{enabled: true, threshold_dbfs: -60}}} =
                Store.get_config(server, @key)
 
-      assert [{@key, %{line_sense: %{enabled: true, threshold_dbfs: -60}}}] =
-               :dets.lookup(@table, @key)
+      assert %{@key => %{line_sense: %{enabled: true, threshold_dbfs: -60}}} =
+               Store.all_configs(server)
+
+      refute Map.has_key?(raw!(server), :line_sense)
+
+      # Seeding an existing row again (as every boot does) still writes no default.
+      :ok = Store.save_config(server, @key, %{})
+      refute Map.has_key?(raw!(server), :line_sense)
+    end
+
+    test "a seed write leaves a row from before line sensing byte-identical", %{
+      dets_path: path
+    } do
+      row = paired_row()
+      server = raw_row!(path, row)
+
+      :ok = Store.save_config(server, @key, %{})
+
+      assert raw!(server) == row
+    end
+
+    test "a partial update stores only that field; the other follows the default", %{
+      server: server
+    } do
+      :ok = Store.save_config(server, @key, %{})
+      :ok = Store.save_line_sense(server, @key, %{enabled: false})
+
+      assert raw!(server).line_sense == %{enabled: false}
+      # No threshold is stored, so a re-tuned default reaches this input.
+      assert {:ok, %{line_sense: line_sense}} = Store.get_config(server, @key)
+
+      assert line_sense == %{
+               enabled: false,
+               threshold_dbfs: Store.default_line_sense().threshold_dbfs
+             }
+
+      :ok = Store.save_line_sense(server, @key, %{threshold_dbfs: -50})
+      assert raw!(server).line_sense == %{enabled: false, threshold_dbfs: -50}
+    end
+
+    test "setting a field to its default stores it as the user's choice", %{server: server} do
+      :ok = Store.save_line_sense(server, @key, %{threshold_dbfs: -60})
+
+      assert raw!(server).line_sense == %{threshold_dbfs: -60}
+    end
+
+    test "every other write keeps the stored overrides exactly", %{server: server} do
+      writes = [
+        fn -> Store.save_config(server, @key, %{}) end,
+        fn -> Store.save_config(server, @key, %{friendly_name: "Renamed"}) end,
+        fn -> Store.ensure_client_keypair(server, @key) end,
+        fn -> Store.ensure_pairing_psk(server, @key) end,
+        fn -> Store.regenerate_pairing_psk(server, @key) end,
+        fn -> Store.save_pairing(server, @key, %{psk: <<7::256>>, server_id: server_id(7)}) end,
+        fn ->
+          Store.touch_pairing(
+            server,
+            @key,
+            UniversalProxy.Sendspin.Pairing.psk_id_for(<<7::256>>)
+          )
+        end,
+        fn -> Store.remove_pairing(server, @key, server_id: server_id(7)) end,
+        fn -> Store.clear_pairing(server, @key) end
+      ]
+
+      for overrides <- [%{threshold_dbfs: -50}, %{enabled: false, threshold_dbfs: -33}] do
+        :ok = Store.delete_config(server, @key)
+        :ok = Store.save_line_sense(server, @key, overrides)
+
+        for write <- writes do
+          result = write.()
+          assert result == :ok or match?({:ok, _}, result)
+          assert raw!(server).line_sense == overrides, "after #{inspect(write)}"
+        end
+      end
+    end
+
+    test "every other write leaves an unset row unset", %{server: server} do
+      :ok = Store.save_config(server, @key, %{})
+      {:ok, _} = Store.ensure_client_keypair(server, @key)
+      {:ok, _} = Store.ensure_pairing_psk(server, @key)
+      :ok = Store.save_pairing(server, @key, %{psk: <<7::256>>, server_id: server_id(7)})
+
+      :ok =
+        Store.touch_pairing(server, @key, UniversalProxy.Sendspin.Pairing.psk_id_for(<<7::256>>))
+
+      :ok = Store.remove_pairing(server, @key, server_id: server_id(7))
+
+      refute Map.has_key?(raw!(server), :line_sense)
+    end
+
+    test "save_config/3 does not write line_sense", %{server: server} do
+      for key <- [:line_sense, "line_sense"] do
+        :ok = Store.delete_config(server, @key)
+        :ok = Store.save_config(server, @key, %{key => %{enabled: false, threshold_dbfs: -30}})
+        refute Map.has_key?(raw!(server), :line_sense), "#{inspect(key)} on a new row"
+
+        :ok = Store.save_line_sense(server, @key, %{threshold_dbfs: -50})
+        :ok = Store.save_config(server, @key, %{key => %{enabled: false, threshold_dbfs: -30}})
+        assert raw!(server).line_sense == %{threshold_dbfs: -50}, "#{inspect(key)} on a set row"
+      end
+    end
+
+    test "a non-line-sense write carries a malformed stored value over as stored", %{
+      dets_path: path
+    } do
+      stored = %{enabled: "yes", threshold_dbfs: -5}
+      server = line_sense_row!(path, stored)
+
+      :ok = Store.save_config(server, @key, %{friendly_name: "Renamed"})
+
+      assert raw!(server).line_sense == stored
     end
 
     test "a row stored without it reads the default and keeps everything else", %{
@@ -598,11 +721,12 @@ defmodule UniversalProxy.Audio.Input.StoreTest do
       # A read writes nothing back.
       assert [{@key, ^row}] = :dets.lookup(@table, @key)
 
-      # The next write adds the key and leaves every other field as it was.
+      # A line-sense write adds just the set field and leaves every other
+      # field as it was.
       :ok = Store.save_line_sense(server, @key, %{threshold_dbfs: -45})
 
       assert [{@key, raw}] = :dets.lookup(@table, @key)
-      assert raw == Map.put(row, :line_sense, %{enabled: true, threshold_dbfs: -45})
+      assert raw == Map.put(row, :line_sense, %{threshold_dbfs: -45})
     end
 
     test "survives a store restart", %{dets_path: path} do
@@ -663,6 +787,8 @@ defmodule UniversalProxy.Audio.Input.StoreTest do
         %{level: -60},
         %{enabled: false, extra: 1},
         %{enabled: false, threshold_dbfs: -10},
+        %{enabled: true, threshold_dbfs: -60.0},
+        %{:enabled => true, "threshold_dbfs" => -50},
         %{},
         [enabled: false],
         nil
@@ -690,6 +816,8 @@ defmodule UniversalProxy.Audio.Input.StoreTest do
         {%{threshold_dbfs: -80}, %{enabled: true, threshold_dbfs: -80}},
         {%{enabled: "no", threshold_dbfs: -40}, %{enabled: true, threshold_dbfs: -40}},
         {%{enabled: false, threshold_dbfs: -40.0}, %{enabled: false, threshold_dbfs: -60}},
+        {%{enabled: false, threshold_dbfs: -60.0}, %{enabled: false, threshold_dbfs: -60}},
+        {%{:enabled => false, "threshold_dbfs" => -50}, %{enabled: false, threshold_dbfs: -60}},
         {%{enabled: false, threshold_dbfs: -91}, %{enabled: false, threshold_dbfs: -60}},
         {%{enabled: false, threshold_dbfs: -19}, %{enabled: false, threshold_dbfs: -60}},
         {%{enabled: false, threshold_dbfs: -90, junk: 1}, %{enabled: false, threshold_dbfs: -90}}
@@ -707,12 +835,14 @@ defmodule UniversalProxy.Audio.Input.StoreTest do
       end
     end
 
-    test "an update onto a malformed stored value merges onto the defaults", %{dets_path: path} do
-      server = line_sense_row!(path, %{enabled: "yes", threshold_dbfs: -5})
+    test "a line-sense write drops malformed stored fields", %{dets_path: path} do
+      server = line_sense_row!(path, %{enabled: "yes", threshold_dbfs: -5, junk: 1})
       :ok = Store.save_line_sense(server, @key, %{enabled: false})
 
-      assert [{@key, %{line_sense: %{enabled: false, threshold_dbfs: -60}}}] =
-               :dets.lookup(@table, @key)
+      assert raw!(server).line_sense == %{enabled: false}
+
+      assert {:ok, %{line_sense: %{enabled: false, threshold_dbfs: -60}}} =
+               Store.get_config(server, @key)
     end
   end
 

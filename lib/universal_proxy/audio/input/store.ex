@@ -23,7 +23,8 @@ defmodule UniversalProxy.Audio.Input.Store do
             last_used: DateTime.t()
           }
         ],
-        line_sense: %{enabled: boolean(), threshold_dbfs: -90..-20}
+        # only the fields a user set; absent until then (see below)
+        line_sense: %{optional(:enabled) => boolean(), optional(:threshold_dbfs) => -90..-20}
       }
 
   Unlike `Audio.Store`'s `client_id` (generated eagerly on every save),
@@ -58,9 +59,21 @@ defmodule UniversalProxy.Audio.Input.Store do
 
   `line_sense` is the input's signal-presence detection setting
   (`Audio.Input.LineSense`): on by default at a peak threshold of −60 dBFS,
-  adjustable with `save_line_sense/3`. Rows that predate it, and stored values
-  that are malformed, read back with the default for each field that is
-  missing or invalid; the key is written on the row's next write.
+  adjustable with `save_line_sense/3`. Reads (`get_config/2`,
+  `all_configs/1`) always return both fields, but the row stores only the
+  fields a user set through `save_line_sense/3` — `%{enabled: false}`,
+  `%{threshold_dbfs: -50}` or both — and no `line_sense` key at all until
+  then. Every other field resolves to the current default when it is read, so
+  a change to a default reaches every input whose owner never set that field.
+  Setting a field to the value it already defaults to still stores it: the
+  user chose it, and a later change of default leaves it alone.
+
+  Only `save_line_sense/3` writes the key. Every other write (`save_config/3`,
+  which ignores a `line_sense` param, and the pairing and keypair writes)
+  carries the stored value over exactly as it is. A stored field that is
+  malformed reads as the default and is dropped at the next
+  `save_line_sense/3`. Firmware older than line sensing drops the key on its
+  first write to the row.
 
   The file holds private key material, so it is kept owner-only (`0600`).
 
@@ -110,7 +123,7 @@ defmodule UniversalProxy.Audio.Input.Store do
           line_sense: line_sense()
         }
 
-  @type line_sense :: %{enabled: boolean(), threshold_dbfs: integer()}
+  @type line_sense :: %{enabled: boolean(), threshold_dbfs: -90..-20}
 
   @type pairing_record :: %{
           psk: <<_::256>>,
@@ -153,7 +166,10 @@ defmodule UniversalProxy.Audio.Input.Store do
   `{slot_sub, vid, pid}`. Missing fields fall back to defaults
   (`friendly_name: slot_sub`, everything pairing-related `nil`) —
   explicit `nil`/`false` values supplied in `params` are preserved
-  rather than clobbered (presence-check merge, see `pick/4`).
+  rather than clobbered (presence-check merge, see `pick/4`). Keys other
+  than `friendly_name`, `client_keypair`, `pairing_psk` and `pairings` are
+  ignored, `line_sense` included (atom or string key): only
+  `save_line_sense/3` writes it, and this keeps its stored value as it is.
 
   Returns `:ok` on success or `{:error, reason}` if DETS rejects the
   write (e.g. `:system_limit` on a full data partition).
@@ -375,8 +391,10 @@ defmodule UniversalProxy.Audio.Input.Store do
 
   @doc """
   Update an input's line-sense setting. `attrs` is checked by
-  `validate_line_sense/1`; a field it leaves out keeps its stored value. Every
-  other field of the row is untouched.
+  `validate_line_sense/1`; each field it holds is stored as the user's choice,
+  even when it equals the default, and a field it leaves out keeps its stored
+  value (or stays unset, following the default). Every other field of the row
+  is untouched.
 
   `:ok`, `{:error, :invalid_line_sense}`, or `{:error, reason}` if DETS
   rejects the write.
@@ -435,7 +453,7 @@ defmodule UniversalProxy.Audio.Input.Store do
   def handle_call({:get, key}, _from, state) do
     result =
       case :dets.lookup(state.table, key) do
-        [{^key, cfg}] when is_map(cfg) -> {:ok, normalize(cfg)}
+        [{^key, cfg}] when is_map(cfg) -> {:ok, resolve(cfg)}
         _ -> :error
       end
 
@@ -450,10 +468,9 @@ defmodule UniversalProxy.Audio.Input.Store do
 
   def handle_call({:save_line_sense, key, patch}, _from, state) do
     existing = lookup(state.table, key)
-    line_sense = Map.merge(Map.get(existing, :line_sense, @line_sense_defaults), patch)
-
-    {:reply, write(state.table, key, merge_defaults(existing, %{line_sense: line_sense}, key)),
-     state}
+    overrides = existing |> Map.get(:line_sense) |> line_sense_overrides() |> Map.merge(patch)
+    row = merge_defaults(Map.put(existing, :line_sense, overrides), %{}, key)
+    {:reply, write(state.table, key, row), state}
   end
 
   def handle_call({:remove_pairing, key, field, id}, _from, state) do
@@ -478,7 +495,7 @@ defmodule UniversalProxy.Audio.Input.Store do
       :dets.foldl(
         fn
           {{_slot, _vid, _pid} = key, cfg}, acc when is_map(cfg) ->
-            Map.put(acc, key, normalize(cfg))
+            Map.put(acc, key, resolve(cfg))
 
           _other, acc ->
             acc
@@ -610,9 +627,12 @@ defmodule UniversalProxy.Audio.Input.Store do
     )
   end
 
+  # The row as stored, for a read-modify-write: pairings converted from the
+  # pre-rc1 shape, `line_sense` left exactly as stored (absent, or the user's
+  # overrides). Never resolve defaults into a row that is written back.
   defp lookup(table, key) do
     case :dets.lookup(table, key) do
-      [{^key, cfg}] when is_map(cfg) -> normalize(cfg)
+      [{^key, cfg}] when is_map(cfg) -> normalize_pairings(cfg)
       _ -> %{}
     end
   end
@@ -642,10 +662,14 @@ defmodule UniversalProxy.Audio.Input.Store do
     end
   end
 
-  defp normalize(cfg) do
+  # The row as callers see it, with every line-sense field resolved.
+  defp resolve(cfg) do
     cfg
     |> normalize_pairings()
-    |> Map.put(:line_sense, normalize_line_sense(Map.get(cfg, :line_sense)))
+    |> Map.put(
+      :line_sense,
+      Map.merge(@line_sense_defaults, line_sense_overrides(cfg[:line_sense]))
+    )
   end
 
   # Convert a row written before rc1 (one flat record) to the `pairings` list.
@@ -656,25 +680,17 @@ defmodule UniversalProxy.Audio.Input.Store do
     cfg |> Map.drop(@legacy_pairing_keys) |> Map.put(:pairings, legacy_pairings(cfg))
   end
 
-  # Per field: a missing or invalid value takes the default, a valid one is
-  # kept, and anything else in the map is dropped.
-  defp normalize_line_sense(%{} = stored) do
-    enabled =
-      case Map.get(stored, :enabled) do
-        value when is_boolean(value) -> value
-        _missing_or_invalid -> @line_sense_defaults.enabled
-      end
-
-    threshold =
-      case Map.get(stored, :threshold_dbfs) do
-        value when is_threshold(value) -> value
-        _missing_or_invalid -> @line_sense_defaults.threshold_dbfs
-      end
-
-    %{enabled: enabled, threshold_dbfs: threshold}
+  # The valid user-set fields of a stored `line_sense`; anything missing,
+  # malformed or unknown is left out (and so follows the default).
+  defp line_sense_overrides(%{} = stored) do
+    Map.filter(stored, fn
+      {:enabled, value} -> is_boolean(value)
+      {:threshold_dbfs, value} -> is_threshold(value)
+      _other -> false
+    end)
   end
 
-  defp normalize_line_sense(_missing_or_invalid), do: @line_sense_defaults
+  defp line_sense_overrides(_missing_or_invalid), do: %{}
 
   defp legacy_pairings(%{psk: <<_::256>> = psk, server_id: server_id} = cfg)
        when is_binary(server_id) and byte_size(server_id) == 43 do
@@ -703,14 +719,21 @@ defmodule UniversalProxy.Audio.Input.Store do
   # unlike `Audio.Store`'s eager `client_id` generation — they only come into
   # existence via `ensure_client_keypair/2`, `ensure_pairing_psk/2` and
   # `save_pairing/4`.
+  #
+  # `line_sense` never comes from `params`: the stored value (if any) is
+  # carried over untouched, and no default is written in.
   defp merge_defaults(existing, params, {slot_sub, _vid, _pid}) do
-    %{
+    row = %{
       friendly_name: pick(params, existing, :friendly_name, slot_sub),
       client_keypair: pick(params, existing, :client_keypair, nil),
       pairing_psk: pick(params, existing, :pairing_psk, nil),
-      pairings: pick(params, existing, :pairings, []),
-      line_sense: normalize_line_sense(pick(params, existing, :line_sense, @line_sense_defaults))
+      pairings: pick(params, existing, :pairings, [])
     }
+
+    case Map.fetch(existing, :line_sense) do
+      {:ok, stored} -> Map.put(row, :line_sense, stored)
+      :error -> row
+    end
   end
 
   # Uses presence checks (via `Params.has_key?/2`) rather than `||`

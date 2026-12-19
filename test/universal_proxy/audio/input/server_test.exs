@@ -245,6 +245,34 @@ defmodule UniversalProxy.Audio.Input.ServerTest do
     pid
   end
 
+  # The row exactly as stored in DETS, defaults unresolved.
+  defp raw_row!(key) do
+    [{^key, raw}] = :dets.lookup(@store_table, key)
+    raw
+  end
+
+  defp server_id(n), do: Base.url_encode64(<<n::256>>, padding: false)
+
+  # A second Server on the same store, as after a reboot; it seeds every
+  # enumerated input again.
+  defp reboot_server!(store) do
+    server =
+      start_supervised!(
+        {Server,
+         name: nil,
+         store: store,
+         enumerate_module: EnumerateStub,
+         start_timer: false,
+         source_supervisor: nil,
+         mdns_module: nil},
+        id: :reboot_server
+      )
+
+    EnumerateStub.set(%{@usb_key => @usb_info})
+    :ok = Server.check_now(server)
+    server
+  end
+
   describe "convergence: add" do
     test "seeds DETS, starts a source on an allocated port, and broadcasts", %{
       server: server,
@@ -446,6 +474,12 @@ defmodule UniversalProxy.Audio.Input.ServerTest do
       assert [%{line_sense: ^expected}] = Server.list_inputs(server)
       assert {:ok, %{line_sense: ^expected}} = Server.get_input(server, @usb_key)
       assert {:ok, %{line_sense: ^expected}} = Store.get_config(store, @usb_key)
+
+      # One copy: the input row, not a cached one in the live state.
+      refute Map.has_key?(
+               Map.get(:sys.get_state(server).connection_state, @usb_key, %{}),
+               :line_sense
+             )
     end
 
     test "the setting survives a re-detection after an unplug", %{server: server} do
@@ -461,12 +495,14 @@ defmodule UniversalProxy.Audio.Input.ServerTest do
 
     test "rejects invalid attrs and unknown inputs, changing nothing", %{
       server: server,
-      store: store
+      store: store,
+      source_sup: sup
     } do
       assert Server.set_line_sense(server, @usb_key, %{enabled: false}) == {:error, :unavailable}
       assert Store.get_config(store, @usb_key) == :error
 
       add_bound_usb_card!(server)
+      raw_before = raw_row!(@usb_key)
 
       for attrs <- [%{threshold_dbfs: -19}, %{threshold_dbfs: -91}, %{}, %{enabled: "no"}] do
         assert Server.set_line_sense(server, @usb_key, attrs) == {:error, :invalid_line_sense}
@@ -478,6 +514,54 @@ defmodule UniversalProxy.Audio.Input.ServerTest do
 
       assert {:ok, %{line_sense: %{enabled: true, threshold_dbfs: -60}}} =
                Store.get_config(store, @usb_key)
+
+      assert raw_row!(@usb_key) == raw_before
+
+      # Barrier: something the server does send the source, then a synchronous
+      # round trip to the source, so everything sent before it is recorded.
+      :ok = Server.regenerate_pairing_token(server, @usb_key)
+      _ = :sys.get_state(source_pid(sup))
+
+      assert [{:started, @usb_key, _, _}, {:pairings_changed, @usb_key}] =
+               SourceStubCalls.calls()
+    end
+
+    test "boot seeding stores no default and keeps the user's overrides", %{
+      server: server,
+      store: store
+    } do
+      add_usb_card!(server)
+      refute Map.has_key?(raw_row!(@usb_key), :line_sense)
+
+      :ok = Server.set_line_sense(server, @usb_key, %{threshold_dbfs: -50})
+      assert raw_row!(@usb_key).line_sense == %{threshold_dbfs: -50}
+
+      :ok = Store.save_pairing(store, @usb_key, %{psk: <<11::256>>, server_id: server_id(1)})
+      raw_before = raw_row!(@usb_key)
+
+      # A fresh Server simulates a reboot: the row is seeded again.
+      reboot_server!(store)
+      assert_receive {:sendspin_input_added, %{line_sense: line_sense}}
+
+      assert raw_row!(@usb_key) == raw_before
+      assert raw_before.line_sense == %{threshold_dbfs: -50}
+      # The unset field follows the (re-tunable) default.
+      assert line_sense == %{Store.default_line_sense() | threshold_dbfs: -50}
+    end
+
+    test "boot seeding leaves a paired row with no setting byte-identical", %{store: store} do
+      :ok = Store.save_config(store, @usb_key, %{friendly_name: "Turntable"})
+      :ok = Store.save_pairing(store, @usb_key, %{psk: <<11::256>>, server_id: server_id(1)})
+      {:ok, _} = Store.ensure_client_keypair(store, @usb_key)
+      {:ok, _} = Store.ensure_pairing_psk(store, @usb_key)
+      raw_before = raw_row!(@usb_key)
+      refute Map.has_key?(raw_before, :line_sense)
+
+      reboot_server!(store)
+      assert_receive {:sendspin_input_added, %{line_sense: line_sense}}
+
+      assert raw_row!(@usb_key) == raw_before
+      assert line_sense == Store.default_line_sense()
     end
 
     test "a store that is down is :unavailable", %{server: server} do
@@ -1126,6 +1210,33 @@ defmodule UniversalProxy.Audio.Input.ServerTest do
       assert Input.set_line_sense(@usb_key, %{enabled: nil}) == {:error, :invalid_line_sense}
       assert Input.allow_pairing(@usb_key) == :ok
       assert Input.cancel_pairing(@usb_key) == :ok
+    end
+
+    test "set_line_sense/2 reaches a live server", %{store: store} do
+      :ok = Supervisor.terminate_child(UniversalProxy.Supervisor, Input.Supervisor)
+
+      on_exit(fn ->
+        Supervisor.restart_child(UniversalProxy.Supervisor, Input.Supervisor)
+      end)
+
+      start_supervised!(
+        {Server,
+         store: store,
+         enumerate_module: EnumerateStub,
+         start_timer: false,
+         source_supervisor: nil,
+         mdns_module: nil},
+        id: :facade_server
+      )
+
+      EnumerateStub.set(%{@usb_key => @usb_info})
+      :ok = Input.check_now()
+      assert_receive {:sendspin_input_added, %{key: @usb_key}}
+
+      assert Input.set_line_sense(@usb_key, %{enabled: false}) == :ok
+      assert_receive {:input_state, @usb_key, %{line_sense: %{enabled: false}}}
+      assert {:ok, %{line_sense: %{enabled: false}}} = Input.get_input(@usb_key)
+      assert raw_row!(@usb_key).line_sense == %{enabled: false}
     end
 
     test "a cancel the input server did not answer in time is an error, not :ok" do
