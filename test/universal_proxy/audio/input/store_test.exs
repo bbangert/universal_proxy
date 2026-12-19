@@ -791,7 +791,10 @@ defmodule UniversalProxy.Audio.Input.StoreTest do
         %{:enabled => true, "threshold_dbfs" => -50},
         %{},
         [enabled: false],
-        nil
+        nil,
+        %URI{},
+        MapSet.new(),
+        ~D[2026-01-01]
       ]
 
       :ok = Store.save_line_sense(server, @key, %{enabled: true, threshold_dbfs: -55})
@@ -811,6 +814,9 @@ defmodule UniversalProxy.Audio.Input.StoreTest do
       cases = [
         {"off", %{enabled: true, threshold_dbfs: -60}},
         {nil, %{enabled: true, threshold_dbfs: -60}},
+        {MapSet.new(), %{enabled: true, threshold_dbfs: -60}},
+        {~D[2026-01-01], %{enabled: true, threshold_dbfs: -60}},
+        {%URI{}, %{enabled: true, threshold_dbfs: -60}},
         {%{}, %{enabled: true, threshold_dbfs: -60}},
         {%{enabled: false}, %{enabled: false, threshold_dbfs: -60}},
         {%{threshold_dbfs: -80}, %{enabled: true, threshold_dbfs: -80}},

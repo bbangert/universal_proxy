@@ -370,11 +370,12 @@ defmodule UniversalProxy.Audio.Input.Store do
   @doc """
   Check a line-sense update: a non-empty map with atom keys `:enabled` (a
   boolean) and/or `:threshold_dbfs` (an integer in −90..−20). Anything else,
-  including an empty map, an unknown key or a float, is
+  including an empty map, a struct, an unknown key or a float, is
   `{:error, :invalid_line_sense}`.
   """
   @spec validate_line_sense(term()) :: {:ok, map()} | {:error, :invalid_line_sense}
-  def validate_line_sense(attrs) when is_map(attrs) and map_size(attrs) > 0 do
+  def validate_line_sense(attrs)
+      when is_map(attrs) and not is_struct(attrs) and map_size(attrs) > 0 do
     Enum.reduce_while(attrs, {:ok, %{}}, fn
       {:enabled, value}, {:ok, acc} when is_boolean(value) ->
         {:cont, {:ok, Map.put(acc, :enabled, value)}}
@@ -668,7 +669,7 @@ defmodule UniversalProxy.Audio.Input.Store do
     |> normalize_pairings()
     |> Map.put(
       :line_sense,
-      Map.merge(@line_sense_defaults, line_sense_overrides(cfg[:line_sense]))
+      Map.merge(@line_sense_defaults, line_sense_overrides(Map.get(cfg, :line_sense)))
     )
   end
 
@@ -682,7 +683,7 @@ defmodule UniversalProxy.Audio.Input.Store do
 
   # The valid user-set fields of a stored `line_sense`; anything missing,
   # malformed or unknown is left out (and so follows the default).
-  defp line_sense_overrides(%{} = stored) do
+  defp line_sense_overrides(%{} = stored) when not is_struct(stored) do
     Map.filter(stored, fn
       {:enabled, value} -> is_boolean(value)
       {:threshold_dbfs, value} -> is_threshold(value)
