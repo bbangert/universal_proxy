@@ -49,6 +49,9 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
       # A later attempt on one connection opens at once instead of after the
       # production backoff, so no test races that timer; one test sets it back.
       |> Keyword.put_new(:pairing_backoff_ms, 0)
+      # These tests describe the capture lifetime without line sensing (the
+      # product default is on); `source_line_sense_test.exs` covers it on.
+      |> Keyword.put_new(:line_sense, %{enabled: false, threshold_dbfs: -60})
 
     pid = start_supervised!({Source, opts})
     port = Source.port(pid)

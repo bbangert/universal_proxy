@@ -99,6 +99,9 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
       # unless a test sets its own interval the next one starts as soon as the
       # last ends.
       |> Keyword.put_new(:time_burst_ms, 20)
+      # These tests describe the capture lifetime without line sensing (the
+      # product default is on); `source_line_sense_test.exs` covers it on.
+      |> Keyword.put_new(:line_sense, %{enabled: false, threshold_dbfs: -60})
 
     pid = start_supervised!({Source, opts})
     {pid, Source.port(pid)}

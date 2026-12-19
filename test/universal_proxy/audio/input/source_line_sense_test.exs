@@ -1,0 +1,682 @@
+defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
+  # The capture lifetime with line sensing on: started at activation, kept
+  # across stop/start, respawned after an exit, stopped on every teardown.
+  # async: false for the same reason as `SourceTest` (a constant DETS table
+  # atom).
+  use ExUnit.Case, async: false
+
+  import ExUnit.CaptureLog
+
+  alias UniversalProxy.Audio.Input.Source
+  alias UniversalProxy.Audio.Input.Store
+  alias UniversalProxy.Sendspin.Noise
+  alias UniversalProxy.Sendspin.Pairing
+  alias UniversalProxy.SendspinSourcePeer, as: Peer
+
+  @moduletag :python3
+
+  @table :audio_input_source_line_sense_test
+  @key {"USB Capture Card", 0x1D6B, 0x0105}
+  @frame_bytes 3_840
+  @clock_offset_us 1_000_000_000
+  @on %{enabled: true, threshold_dbfs: -60}
+  @off %{enabled: false, threshold_dbfs: -60}
+
+  setup do
+    path =
+      Path.join(
+        System.tmp_dir!(),
+        "audio_input_source_line_sense_test_#{System.unique_integer([:positive])}.dets"
+      )
+
+    on_exit(fn -> File.rm(path) end)
+
+    store =
+      start_supervised!({Store, name: nil, table: @table, dets_path: path})
+
+    {:ok, store: store, fake: write_fake_arecord!()}
+  end
+
+  # A stand-in `arecord` that appends a line to `marker` as soon as it starts
+  # (so every spawn is counted, and is on disk before its first frame), then
+  # writes 20 ms frames at about real-time pace until `trigger` appears, which
+  # it deletes before exiting with `exit_code` (so only the capture running at
+  # the time exits). With `frames: n` it exits after `n` frames instead.
+  defp write_fake_arecord!(opts \\ []) do
+    id = System.unique_integer([:positive])
+    dir = System.tmp_dir!()
+    path = Path.join(dir, "line_sense_fake_arecord_#{id}.py")
+    marker = Path.join(dir, "line_sense_fake_arecord_#{id}.spawns")
+    trigger = Path.join(dir, "line_sense_fake_arecord_#{id}.exit")
+    limit = opts |> Keyword.get(:frames) |> inspect() |> String.replace("nil", "None")
+
+    script = """
+    #!/usr/bin/env python3
+    import os, sys, time
+
+    FRAME = #{@frame_bytes}
+    LIMIT = #{limit}
+
+    with open(#{inspect(marker)}, "a") as marker:
+        marker.write("spawn\\n")
+
+    i = 0
+    while LIMIT is None or i < LIMIT:
+        if os.path.exists(#{inspect(trigger)}):
+            os.remove(#{inspect(trigger)})
+            sys.exit(#{Keyword.get(opts, :exit_code, 3)})
+        sys.stdout.buffer.write(bytes((i + j) % 256 for j in range(FRAME)))
+        sys.stdout.buffer.flush()
+        time.sleep(0.01)
+        i += 1
+
+    sys.exit(#{Keyword.get(opts, :exit_code, 3)})
+    """
+
+    File.write!(path, script)
+    File.chmod!(path, 0o755)
+    on_exit(fn -> Enum.each([path, marker, trigger], &File.rm/1) end)
+
+    %{path: path, marker: marker, trigger: trigger}
+  end
+
+  defp spawns(%{marker: marker}) do
+    case File.read(marker) do
+      {:ok, text} -> text |> String.split("\n", trim: true) |> length()
+      {:error, :enoent} -> 0
+    end
+  end
+
+  # The test is the respawn timer: each arm is reported, and the test fires it
+  # by sending the message itself.
+  defp start_source!(ctx, opts \\ []) do
+    test = self()
+
+    opts =
+      opts
+      |> Keyword.put_new(:key, @key)
+      |> Keyword.put_new(:alsa_device, "plughw:9,0")
+      |> Keyword.put_new(:name, "USB Capture")
+      |> Keyword.put_new(:store, ctx.store)
+      |> Keyword.put_new(:owner, self())
+      |> Keyword.put_new(:port, 0)
+      |> Keyword.put_new(:time_burst_ms, 20)
+      |> Keyword.put_new(:line_sense, @on)
+      |> Keyword.put_new(:capture_opts, arecord_path: ctx.fake.path)
+      |> Keyword.put_new(:send_after, fn dest, message, ms ->
+        send(test, {:respawn_armed, dest, message, ms})
+        make_ref()
+      end)
+
+    pid = start_supervised!({Source, opts})
+    port = Source.port(pid)
+    assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
+    {pid, port}
+  end
+
+  defp pair!(ctx) do
+    psk = Pairing.generate_psk()
+    :ok = Store.save_pairing(ctx.store, @key, %{psk: psk, server_id: Peer.default_server_id()})
+    psk
+  end
+
+  defp connect_available!(port, psk) do
+    peer = Peer.connect!(port, clock_offset_us: @clock_offset_us, psk: psk)
+    peer = peer |> Peer.handshake!() |> Peer.hello!()
+    {_hello, peer} = Peer.await_json!(peer, "client/hello")
+    peer = Peer.activate!(peer)
+    {state, peer} = Peer.await_client_state!(peer)
+    assert state == %{"available" => true, "source" => %{"signal" => "present"}}
+    peer
+  end
+
+  # A paired, active, idle source with its line-sense capture delivering.
+  defp sensing!(ctx, opts \\ []) do
+    psk = pair!(ctx)
+    {source, port} = start_source!(ctx, opts)
+    peer = connect_available!(port, psk)
+    await_source_frame!(source)
+    capture = :sys.get_state(source).capture
+    assert is_pid(capture)
+    {source, peer, psk, capture}
+  end
+
+  # Wait until a capture frame reaches the source's mailbox. Returns the
+  # message, so a test can tell a peak-carrying frame from a plain one.
+  defp await_source_frame!(source) do
+    1 = :erlang.trace(source, true, [:receive])
+
+    frame =
+      receive do
+        {:trace, ^source, :receive, {:capture_frame, _, _, _} = frame} -> frame
+        {:trace, ^source, :receive, {:capture_frame, _, _} = frame} -> frame
+      after
+        5_000 -> flunk("no capture frame reached the source")
+      end
+
+    :erlang.trace(source, false, [:receive])
+    flush_traces(source)
+    frame
+  end
+
+  defp flush_traces(source) do
+    receive do
+      {:trace, ^source, :receive, _message} -> flush_traces(source)
+    after
+      0 -> :ok
+    end
+  end
+
+  defp open_stream!(peer) do
+    peer = Peer.command!(peer, "start")
+    {_stream, peer} = Peer.await_json!(peer, "client-stream/start")
+    assert_receive {:source_event, @key, :streaming}, 2_000
+    {_ts, payload, peer} = Peer.await_audio!(peer)
+    assert byte_size(payload) == @frame_bytes
+    peer
+  end
+
+  # Close the stream and forget any audio read on the way: whatever arrives
+  # after the `client-stream/end` was sent outside the stream.
+  defp close_stream!(peer) do
+    peer = Peer.command!(peer, "stop")
+    {_end, peer} = Peer.await_json!(peer, "client-stream/end")
+    assert_receive {:source_event, @key, :stopped}, 2_000
+    %{peer | audio: []}
+  end
+
+  # The idle source has had a frame in its mailbox and handled it, and every
+  # frame it sent since reached the peer: none of them was audio.
+  defp assert_idle_frames_dropped!(peer, source) do
+    await_source_frame!(source)
+    peer = peer |> Peer.barrier!(source) |> Peer.assert_no_stray!()
+    assert peer.audio == []
+    peer
+  end
+
+  defp exit_capture!(%{trigger: trigger}), do: File.write!(trigger, "")
+
+  defp assert_stopped!(capture) do
+    ref = Process.monitor(capture)
+    assert_receive {:DOWN, ^ref, :process, ^capture, _reason}, 5_000
+  end
+
+  describe "capture lifetime" do
+    test "starts at activation, with peaks, and frames while idle are not sent", ctx do
+      {source, peer, _psk, _capture} = sensing!(ctx)
+
+      assert {:capture_frame, _ts, _frame, peak} = await_source_frame!(source)
+      assert is_integer(peak)
+      assert Source.status(source) == :ready
+      assert spawns(ctx.fake) == 1
+      assert_idle_frames_dropped!(peer, source)
+    end
+
+    test "with sensing off nothing captures until a start", ctx do
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx, line_sense: @off)
+      peer = port |> connect_available!(psk) |> Peer.barrier!(source)
+
+      assert %{fsm: :ready, capture: nil} = :sys.get_state(source)
+      assert spawns(ctx.fake) == 0
+
+      peer = open_stream!(peer)
+      assert {:capture_frame, _ts, _frame} = await_source_frame!(source)
+      assert spawns(ctx.fake) == 1
+      close_stream!(peer)
+    end
+
+    test "stop then start reuses the one capture and audio flows again", ctx do
+      {source, peer, _psk, capture} = sensing!(ctx)
+
+      peer = peer |> open_stream!() |> close_stream!()
+      assert %{fsm: :ready, capture: ^capture, stopping_capture: nil} = :sys.get_state(source)
+      peer = assert_idle_frames_dropped!(peer, source)
+
+      # The start opens at once on the running capture.
+      peer = open_stream!(peer)
+      assert %{fsm: :streaming, capture: ^capture} = :sys.get_state(source)
+      peer = close_stream!(peer)
+      _peer = open_stream!(peer)
+
+      assert :sys.get_state(source).capture == capture
+      assert spawns(ctx.fake) == 1
+    end
+
+    test "nothing captures while listening, during pairing or idle-activated", ctx do
+      {source, port} = start_source!(ctx)
+      assert %{fsm: :listening, capture: nil} = :sys.get_state(source)
+
+      # An unpaired session offered pairing: held for the operator.
+      peer = port |> Peer.connect!() |> Peer.handshake!() |> Peer.hello!()
+      {_hello, peer} = Peer.await_json!(peer, "client/hello")
+
+      peer =
+        Peer.activate!(peer,
+          roles: [],
+          activities: ["pairing"],
+          pairing: %{"method" => "dynamic_pairing_code", "format" => "digits"}
+        )
+
+      assert_receive {:source_event, @key, {:pairing_required, _params}}, 2_000
+      _peer = Peer.barrier!(peer, source)
+      assert %{fsm: :pairing_required, capture: nil} = :sys.get_state(source)
+
+      # A paired session whose activation carries no role.
+      psk = pair!(ctx)
+      peer = Peer.connect!(port, psk: psk)
+      assert_receive {:source_event, @key, :disconnected}, 2_000
+      peer = peer |> Peer.handshake!() |> Peer.hello!()
+      {_hello, peer} = Peer.await_json!(peer, "client/hello")
+      _peer = peer |> Peer.activate!(roles: [], activities: []) |> Peer.barrier!(source)
+      assert %{fsm: :awaiting_activate, capture: nil} = :sys.get_state(source)
+
+      assert spawns(ctx.fake) == 0
+    end
+
+    test "an unpaired session asking for the role is refused without capturing", ctx do
+      {source, port} = start_source!(ctx)
+      peer = port |> Peer.connect!() |> Peer.handshake!() |> Peer.hello!()
+      {_hello, peer} = Peer.await_json!(peer, "client/hello")
+      peer = Peer.activate!(peer)
+
+      {goodbye, _peer} = Peer.await_json!(peer, "client/goodbye")
+      assert goodbye == %{"reason" => "pairing_required"}
+      assert_receive {:source_event, @key, :disconnected}, 2_000
+      assert %{fsm: :listening, capture: nil} = :sys.get_state(source)
+      assert spawns(ctx.fake) == 0
+    end
+
+    test "the trust check still refuses a line-sense capture below trust user", ctx do
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx, line_sense: @off)
+      _peer = connect_available!(port, psk)
+
+      # Unreachable through the FSM (only trust `user` activates the role):
+      # force it to prove the spawn itself is guarded.
+      :sys.replace_state(source, &%{&1 | trust: :none})
+
+      log =
+        capture_log(fn ->
+          :ok = Source.set_line_sense(source, @on)
+          assert_receive {:source_event, @key, {:error, {:capture_requires_trust, :none}}}, 2_000
+        end)
+
+      assert log =~ "refusing to capture at trust :none"
+      assert %{capture: nil, fsm: :ready} = :sys.get_state(source)
+      assert spawns(ctx.fake) == 0
+    end
+  end
+
+  describe "teardown stops the capture" do
+    test "when the connection drops", ctx do
+      {source, peer, _psk, capture} = sensing!(ctx)
+      :ok = Peer.close!(peer)
+
+      assert_receive {:source_event, @key, :disconnected}, 2_000
+      assert_stopped!(capture)
+      assert %{fsm: :listening, capture: nil, sense: %{respawn: nil}} = :sys.get_state(source)
+    end
+
+    test "on a client/goodbye", ctx do
+      {source, peer, _psk, capture} = sensing!(ctx)
+
+      # A long-term session offered pairing is told `unauthorized` and closed.
+      peer = Peer.activate!(peer, activities: ["pairing"], roles: [])
+      {goodbye, _peer} = Peer.await_json!(peer, "client/goodbye")
+      assert goodbye == %{"reason" => "unauthorized"}
+
+      assert_receive {:source_event, @key, :disconnected}, 2_000
+      assert_stopped!(capture)
+      assert %{fsm: :listening, capture: nil} = :sys.get_state(source)
+    end
+
+    test "on a protocol error", ctx do
+      {source, peer, _psk, capture} = sensing!(ctx)
+      _peer = Peer.send_message!(peer, "server/command", %{"source" => %{"command" => 42}})
+
+      assert_receive {:source_event, @key, :disconnected}, 2_000
+      assert_stopped!(capture)
+      assert %{fsm: :listening, capture: nil} = :sys.get_state(source)
+    end
+
+    test "when the role is removed, and starts again when it returns", ctx do
+      {source, peer, _psk, capture} = sensing!(ctx)
+      peer = peer |> Peer.activate!(roles: [], activities: []) |> Peer.barrier!(source)
+
+      assert_stopped!(capture)
+      assert %{fsm: :awaiting_activate, capture: nil} = :sys.get_state(source)
+
+      # Started at this activation, or at the old capture's `{:EXIT, _}` if
+      # that arrives later; delivering either way.
+      _peer = Peer.activate!(peer)
+      await_source_frame!(source)
+      assert %{fsm: :ready, capture: capture2} = :sys.get_state(source)
+      assert is_pid(capture2) and capture2 != capture
+      assert spawns(ctx.fake) == 2
+    end
+
+    test "when a re-handshake drops the session below trust user", ctx do
+      {source, peer, _psk, capture} = sensing!(ctx)
+
+      sentinel = Noise.sentinel_psk()
+      peer = Peer.rehandshake!(peer, sentinel, category: :sentinel, tolerate_time: true)
+      assert_stopped!(capture)
+      assert %{conn: %{rekeying: true}, capture: nil, trust: :none} = :sys.get_state(source)
+
+      _peer = peer |> Peer.activate!(roles: [], activities: []) |> Peer.barrier!(source)
+      assert %{fsm: :awaiting_activate, capture: nil} = :sys.get_state(source)
+      assert spawns(ctx.fake) == 1
+    end
+
+    test "when a parked challenger displaces the session", ctx do
+      {source, _peer, _psk, capture} = sensing!(ctx)
+
+      challenger =
+        spawn(fn ->
+          receive do
+            {:sendspin_ws_close, _reason} -> :ok
+          end
+        end)
+
+      on_exit(fn -> Process.exit(challenger, :kill) end)
+      send(source, {:sendspin_ws_open, challenger})
+      %{liveness_gen: gen, parked_socket: ^challenger} = :sys.get_state(source)
+
+      # The incumbent "failed" its liveness probe.
+      send(source, {:incumbent_liveness_timeout, gen})
+      assert_receive {:source_event, @key, :disconnected}, 2_000
+      assert_stopped!(capture)
+      assert %{socket: ^challenger, capture: nil} = :sys.get_state(source)
+    end
+
+    test "when the source shuts down", ctx do
+      {source, _peer, _psk, capture} = sensing!(ctx)
+      ref = Process.monitor(capture)
+
+      :ok = stop_supervised(Source)
+      refute Process.alive?(source)
+      assert_receive {:DOWN, ^ref, :process, ^capture, _reason}, 5_000
+    end
+  end
+
+  describe "capture loss" do
+    test "an idle exit is respawned on the timer, without an error", ctx do
+      {source, _peer, _psk, capture} = sensing!(ctx)
+
+      log =
+        capture_log(fn ->
+          exit_capture!(ctx.fake)
+          assert_receive {:respawn_armed, ^source, {:capture_respawn, _gen} = fire, 1_000}, 5_000
+          send(source, fire)
+          _ = :sys.get_state(source)
+        end)
+
+      assert log =~ "line-sense capture exited with status 3"
+      refute_received {:source_event, @key, {:error, _}}
+      refute_received {:source_event, @key, :stopped}
+
+      assert %{fsm: :ready, capture: capture2, sense: %{respawn: nil}} = :sys.get_state(source)
+      assert is_pid(capture2) and capture2 != capture
+      assert {:capture_frame, _, _, _} = await_source_frame!(source)
+      assert spawns(ctx.fake) == 2
+    end
+
+    test "the backoff doubles while captures deliver nothing, up to the cap", ctx do
+      fake = write_fake_arecord!(frames: 0)
+      psk = pair!(ctx)
+
+      {source, port} =
+        start_source!(ctx, capture_opts: [arecord_path: fake.path])
+
+      capture_log(fn ->
+        _peer = connect_available!(port, psk)
+
+        delays =
+          for _n <- 1..7 do
+            assert_receive {:respawn_armed, ^source, fire, delay}, 5_000
+            send(source, fire)
+            delay
+          end
+
+        assert delays == [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]
+        assert_receive {:respawn_armed, ^source, _fire, 30_000}, 5_000
+      end)
+
+      assert spawns(fake) == 8
+    end
+
+    test "a capture that delivered frames resets the backoff", ctx do
+      {source, _peer, _psk, _capture} = sensing!(ctx)
+      :sys.replace_state(source, &put_in(&1.sense.backoff_ms, 16_000))
+
+      capture_log(fn ->
+        exit_capture!(ctx.fake)
+        assert_receive {:respawn_armed, ^source, _fire, 1_000}, 5_000
+      end)
+
+      assert :sys.get_state(source).sense.backoff_ms == 2_000
+    end
+
+    test "a stale respawn timer is ignored", ctx do
+      {source, _peer, _psk, _capture} = sensing!(ctx)
+
+      capture_log(fn ->
+        exit_capture!(ctx.fake)
+        assert_receive {:respawn_armed, ^source, {:capture_respawn, gen} = fire, _}, 5_000
+        send(source, fire)
+        await_source_frame!(source)
+        exit_capture!(ctx.fake)
+        assert_receive {:respawn_armed, ^source, {:capture_respawn, gen2}, _}, 5_000
+        assert gen2 != gen
+
+        # The first arm's message again, from a timer since replaced.
+        send(source, fire)
+        assert %{capture: nil, sense: %{respawn: {_timer, ^gen2}}} = :sys.get_state(source)
+      end)
+
+      assert spawns(ctx.fake) == 2
+    end
+
+    test "no respawn after a teardown", ctx do
+      {source, peer, _psk, _capture} = sensing!(ctx)
+
+      {fire, _log} =
+        with_log(fn ->
+          exit_capture!(ctx.fake)
+          assert_receive {:respawn_armed, ^source, fire, _}, 5_000
+          fire
+        end)
+
+      :ok = Peer.close!(peer)
+      assert_receive {:source_event, @key, :disconnected}, 2_000
+      assert :sys.get_state(source).sense.respawn == nil
+
+      send(source, fire)
+      assert %{fsm: :listening, capture: nil} = :sys.get_state(source)
+      assert spawns(ctx.fake) == 1
+    end
+
+    test "no respawn after sensing is turned off", ctx do
+      {source, _peer, _psk, _capture} = sensing!(ctx)
+
+      {fire, _log} =
+        with_log(fn ->
+          exit_capture!(ctx.fake)
+          assert_receive {:respawn_armed, ^source, fire, _}, 5_000
+          fire
+        end)
+
+      :ok = Source.set_line_sense(source, @off)
+      assert :sys.get_state(source).sense.respawn == nil
+
+      send(source, fire)
+      assert %{fsm: :ready, capture: nil} = :sys.get_state(source)
+      assert spawns(ctx.fake) == 1
+    end
+
+    test "a respawn waits for a capture still releasing the device", ctx do
+      {source, _peer, _psk, _capture} = sensing!(ctx)
+
+      {fire, _log} =
+        with_log(fn ->
+          exit_capture!(ctx.fake)
+          assert_receive {:respawn_armed, ^source, fire, _}, 5_000
+          fire
+        end)
+
+      releasing = spawn(fn -> :ok end)
+      :sys.replace_state(source, &%{&1 | stopping_capture: releasing})
+      send(source, fire)
+      assert %{capture: nil, stopping_capture: ^releasing} = :sys.get_state(source)
+
+      send(source, {:EXIT, releasing, :normal})
+      assert %{capture: capture2, stopping_capture: nil} = :sys.get_state(source)
+      assert is_pid(capture2)
+    end
+
+    test "a streaming exit keeps today's events, then respawns", ctx do
+      {source, peer, _psk, _capture} = sensing!(ctx)
+      peer = open_stream!(peer)
+
+      log =
+        capture_log(fn ->
+          exit_capture!(ctx.fake)
+          assert_receive {:source_event, @key, {:error, {:capture_exit, 3}}}, 5_000
+          assert_receive {:source_event, @key, :stopped}, 2_000
+          assert_receive {:respawn_armed, ^source, fire, 1_000}, 2_000
+          send(source, fire)
+        end)
+
+      assert log =~ ~r/\} capture exited with status 3/
+      {_end, peer} = Peer.await_json!(peer, "client-stream/end")
+      peer = %{peer | audio: []}
+      assert %{fsm: :ready, capture: capture2} = :sys.get_state(source)
+      assert is_pid(capture2)
+      peer = assert_idle_frames_dropped!(peer, source)
+
+      # The next start opens on the respawned capture.
+      _peer = open_stream!(peer)
+      assert :sys.get_state(source).capture == capture2
+      assert spawns(ctx.fake) == 2
+    end
+
+    test "with sensing off a streaming exit is reported and nothing respawns", ctx do
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx, line_sense: @off)
+      peer = port |> connect_available!(psk) |> open_stream!()
+
+      capture_log(fn ->
+        exit_capture!(ctx.fake)
+        assert_receive {:source_event, @key, {:error, {:capture_exit, 3}}}, 5_000
+        assert_receive {:source_event, @key, :stopped}, 2_000
+      end)
+
+      {_end, peer} = Peer.await_json!(peer, "client-stream/end")
+      _peer = Peer.barrier!(peer, source)
+      refute_received {:respawn_armed, _, _, _}
+      assert %{fsm: :ready, capture: nil, sense: %{respawn: nil}} = :sys.get_state(source)
+    end
+  end
+
+  describe "toggling live" do
+    test "off then on while idle stops and restarts the capture", ctx do
+      {source, peer, _psk, capture} = sensing!(ctx)
+
+      :ok = Source.set_line_sense(source, @off)
+      assert_stopped!(capture)
+      _peer = Peer.barrier!(peer, source)
+      assert %{fsm: :ready, capture: nil} = :sys.get_state(source)
+
+      :ok = Source.set_line_sense(source, @on)
+      assert {:capture_frame, _, _, _} = await_source_frame!(source)
+      assert %{capture: capture2} = :sys.get_state(source)
+      assert is_pid(capture2) and capture2 != capture
+      assert spawns(ctx.fake) == 2
+    end
+
+    test "off mid-stream leaves the stream; the capture stops when it ends", ctx do
+      {source, peer, _psk, capture} = sensing!(ctx)
+      peer = open_stream!(peer)
+
+      :ok = Source.set_line_sense(source, @off)
+      {_ts, _payload, peer} = Peer.await_audio!(peer)
+      assert %{fsm: :streaming, capture: ^capture} = :sys.get_state(source)
+
+      _peer = close_stream!(peer)
+      assert_stopped!(capture)
+      assert %{fsm: :ready, capture: nil} = :sys.get_state(source)
+      assert spawns(ctx.fake) == 1
+    end
+
+    test "on mid-stream changes nothing until the stream ends, then captures with peaks",
+         ctx do
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx, line_sense: @off)
+      peer = port |> connect_available!(psk) |> open_stream!()
+      capture = :sys.get_state(source).capture
+
+      :ok = Source.set_line_sense(source, @on)
+      {_ts, _payload, peer} = Peer.await_audio!(peer)
+      assert %{fsm: :streaming, capture: ^capture} = :sys.get_state(source)
+      assert {:capture_frame, _, _} = await_source_frame!(source)
+
+      # The stream's capture has no peaks and cannot gain them: it is replaced.
+      _peer = close_stream!(peer)
+      assert_stopped!(capture)
+      assert {:capture_frame, _, _, _} = await_source_frame!(source)
+      assert %{fsm: :ready, capture: capture2} = :sys.get_state(source)
+      assert capture2 != capture
+      assert spawns(ctx.fake) == 2
+    end
+
+    test "a threshold change only updates the setting", ctx do
+      {source, peer, _psk, capture} = sensing!(ctx)
+
+      :ok = Source.set_line_sense(source, %{enabled: true, threshold_dbfs: -40})
+      _peer = Peer.barrier!(peer, source)
+
+      assert %{capture: ^capture, sense: %{enabled: true, threshold_dbfs: -40}} =
+               :sys.get_state(source)
+
+      assert spawns(ctx.fake) == 1
+    end
+  end
+
+  describe "re-handshake" do
+    test "nothing but the handshake goes out while re-keying, and the capture is kept", ctx do
+      {source, peer, psk, capture} = sensing!(ctx)
+
+      peer = Peer.rehandshake!(peer, psk, tolerate_time: true)
+      await_source_frame!(source)
+      peer = peer |> Peer.barrier!(source, answer_time: false) |> Peer.assert_no_stray!()
+      assert peer.audio == []
+
+      peer = peer |> Peer.activate!() |> Peer.barrier!(source)
+      assert %{fsm: :ready, capture: ^capture, conn: %{rekeying: false}} = :sys.get_state(source)
+      _peer = open_stream!(peer)
+      assert spawns(ctx.fake) == 1
+    end
+
+    test "a respawn due while re-keying waits for the activation", ctx do
+      {source, peer, psk, _capture} = sensing!(ctx)
+
+      {fire, _log} =
+        with_log(fn ->
+          exit_capture!(ctx.fake)
+          assert_receive {:respawn_armed, ^source, fire, _}, 5_000
+          fire
+        end)
+
+      peer = Peer.rehandshake!(peer, psk, tolerate_time: true)
+      send(source, fire)
+      assert %{capture: nil, sense: %{respawn: nil}} = :sys.get_state(source)
+
+      _peer = peer |> Peer.activate!() |> Peer.barrier!(source)
+      assert %{fsm: :ready, capture: capture2, trust: :user} = :sys.get_state(source)
+      assert is_pid(capture2)
+      await_source_frame!(source)
+      assert spawns(ctx.fake) == 2
+    end
+  end
+end
