@@ -504,7 +504,15 @@ defmodule UniversalProxy.Audio.Input.ServerTest do
       add_bound_usb_card!(server)
       raw_before = raw_row!(@usb_key)
 
-      for attrs <- [%{threshold_dbfs: -19}, %{threshold_dbfs: -91}, %{}, %{enabled: "no"}] do
+      for attrs <- [
+            %{threshold_dbfs: -19},
+            %{threshold_dbfs: -91},
+            %{},
+            %{enabled: "no"},
+            %URI{},
+            MapSet.new(),
+            ~D[2026-01-01]
+          ] do
         assert Server.set_line_sense(server, @usb_key, attrs) == {:error, :invalid_line_sense}
       end
 
@@ -1208,6 +1216,11 @@ defmodule UniversalProxy.Audio.Input.ServerTest do
       assert Input.set_line_sense(@usb_key, %{enabled: false}) == {:error, :unavailable}
       # Validation runs before the server is asked.
       assert Input.set_line_sense(@usb_key, %{enabled: nil}) == {:error, :invalid_line_sense}
+
+      for attrs <- [%URI{}, MapSet.new(), ~D[2026-01-01]] do
+        assert Input.set_line_sense(@usb_key, attrs) == {:error, :invalid_line_sense}
+      end
+
       assert Input.allow_pairing(@usb_key) == :ok
       assert Input.cancel_pairing(@usb_key) == :ok
     end
@@ -1236,6 +1249,12 @@ defmodule UniversalProxy.Audio.Input.ServerTest do
       assert Input.set_line_sense(@usb_key, %{enabled: false}) == :ok
       assert_receive {:input_state, @usb_key, %{line_sense: %{enabled: false}}}
       assert {:ok, %{line_sense: %{enabled: false}}} = Input.get_input(@usb_key)
+      assert raw_row!(@usb_key).line_sense == %{enabled: false}
+
+      for attrs <- [%URI{}, MapSet.new(), ~D[2026-01-01]] do
+        assert Input.set_line_sense(@usb_key, attrs) == {:error, :invalid_line_sense}
+      end
+
       assert raw_row!(@usb_key).line_sense == %{enabled: false}
     end
 
