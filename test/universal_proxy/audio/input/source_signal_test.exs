@@ -9,8 +9,10 @@ defmodule UniversalProxy.Audio.Input.SourceSignalTest do
 
   import ExUnit.CaptureLog
 
+  alias UniversalProxy.Audio.Input.LineSense
   alias UniversalProxy.Audio.Input.Source
   alias UniversalProxy.Audio.Input.Store
+  alias UniversalProxy.Sendspin.Noise
   alias UniversalProxy.Sendspin.Pairing
   alias UniversalProxy.Sendspin.Wire
   alias UniversalProxy.SendspinSourcePeer, as: Peer
@@ -362,19 +364,72 @@ defmodule UniversalProxy.Audio.Input.SourceSignalTest do
       assert %{sense: %{verdict: :present, settle: nil}} = :sys.get_state(source)
     end
 
-    test "a new session starts from nothing", ctx do
-      {source, peer, psk, port} = settled!(ctx, :absent)
+    test "a new session starts from nothing: the owner hears unknown, the detector is reset",
+         ctx do
+      {source, peer, psk, port} = settled!(ctx, :present)
+      assert owner_signals() == [:present]
+
       :ok = Peer.close!(peer)
       assert_receive {:source_event, @key, :disconnected}, 2_000
-      assert %{sense: %{sent: nil, verdict: nil}} = :sys.get_state(source)
+      assert owner_signals() == [:unknown]
+      assert %{sense: %{sent: nil, verdict: nil, detector: detector}} = :sys.get_state(source)
+      refute LineSense.settled?(detector)
 
+      # A detector left `present` would never decide again, so this would
+      # never go out.
       peer = port |> hello!(psk) |> activate_synced!(source)
       assert {[], peer} = feed!(peer, source, "L", 4)
+      assert {[:present], _peer} = feed!(peer, source, "L", 1)
+      assert owner_signals() == [:present]
+    end
+
+    test "a new session does not count the last session's loud run", ctx do
+      {source, peer, psk, port} = settled!(ctx, :absent)
+      # Four loud frames: one short of flipping to present.
+      assert {[], peer} = feed!(peer, source, "L", 4)
+
+      :ok = Peer.close!(peer)
+      assert_receive {:source_event, @key, :disconnected}, 2_000
+
+      peer = port |> hello!(psk) |> activate_synced!(source)
+      assert {[], peer} = feed!(peer, source, "L", 1)
+      assert {[], peer} = feed!(peer, source, "L", 3)
       assert {[:present], _peer} = feed!(peer, source, "L", 1)
     end
   end
 
   describe "transitions" do
+    test "absent after the production default of 250 quiet frames", ctx do
+      {source, peer, _psk, _port} = settled!(ctx, :present, line_sense_detector: [])
+
+      assert {[], peer} = feed!(peer, source, "Q", 249)
+      assert {[:absent], _peer} = feed!(peer, source, "Q", 1)
+    end
+
+    test "a malformed peak is dropped without crashing or being logged", ctx do
+      {source, peer, _psk, _port} = settled!(ctx, :present)
+      frame = :binary.copy(<<0, 0>>, 1_920)
+
+      log =
+        with_log_level(:debug, fn ->
+          for peak <- [:bogus_peak, -1, 1.5, "loud", nil, {16_384}] do
+            send(source, {:capture_frame, 0, frame, peak})
+          end
+
+          assert {[], _peer} = peer |> Peer.barrier!(source) |> take_signals()
+        end)
+
+      assert count(log, ~r/ignoring a malformed frame peak/) == 6
+      refute log =~ "bogus_peak"
+      refute log =~ "1.5"
+      refute log =~ "16384"
+      assert %{sense: %{verdict: :present}} = :sys.get_state(source)
+
+      # The detector saw none of them: three quiet frames are still M.
+      assert {[], peer} = feed!(peer, source, "Q", @absent_frames - 1)
+      assert {[:absent], _peer} = feed!(peer, source, "Q", 1)
+    end
+
     test "present after K loud frames, absent after M quiet ones, each sent once", ctx do
       {source, peer, _psk, _port} = settled!(ctx, :present)
       assert owner_signals() == [:present]
@@ -451,6 +506,25 @@ defmodule UniversalProxy.Audio.Input.SourceSignalTest do
     end
   end
 
+  describe "deactivation" do
+    test "removing the role tells the owner unknown; the next activation starts afresh", ctx do
+      {source, peer, _psk, _port} = settled!(ctx, :present)
+      assert owner_signals() == [:present]
+
+      peer = peer |> Peer.activate!(roles: [], activities: []) |> Peer.barrier!(source)
+      assert {[], peer} = take_signals(peer)
+      assert owner_signals() == [:unknown]
+      assert :sys.get_state(source).fsm == :awaiting_activate
+
+      peer = activate_synced!(peer, source)
+      assert {[], peer} = take_signals(peer)
+      assert owner_signals() == []
+      assert {[], peer} = feed!(peer, source, "L", 4)
+      assert {[:present], _peer} = feed!(peer, source, "L", 1)
+      assert owner_signals() == [:present]
+    end
+  end
+
   describe "re-keying" do
     test "a change is held until the activation that ends the window", ctx do
       {source, peer, psk, _port} = settled!(ctx, :present)
@@ -473,6 +547,24 @@ defmodule UniversalProxy.Audio.Input.SourceSignalTest do
 
       peer = peer |> Peer.activate!() |> Peer.barrier!(source)
       assert {[], _peer} = take_signals(peer)
+    end
+
+    test "a re-key below trust user resets the signal at once and sends nothing", ctx do
+      {source, peer, _psk, _port} = settled!(ctx, :present)
+      assert owner_signals() == [:present]
+
+      sentinel = Noise.sentinel_psk()
+      peer = Peer.rehandshake!(peer, sentinel, category: :sentinel, tolerate_time: true)
+      peer = peer |> Peer.barrier!(source, answer_time: false) |> Peer.assert_no_stray!()
+      assert owner_signals() == [:unknown]
+
+      assert %{conn: %{rekeying: true}, sense: %{sent: nil, verdict: nil}} =
+               :sys.get_state(source)
+
+      peer = peer |> Peer.activate!(roles: [], activities: []) |> Peer.barrier!(source)
+      assert {[], _peer} = take_signals(peer)
+      assert :sys.get_state(source).fsm == :awaiting_activate
+      assert owner_signals() == []
     end
 
     test "the initial state is held while syncing too", ctx do
@@ -523,6 +615,38 @@ defmodule UniversalProxy.Audio.Input.SourceSignalTest do
       assert {[:absent], _peer} = feed!(peer, source, "Q", 1)
     end
 
+    test "turned on, the owner sees unknown until the new detector decides", ctx do
+      {source, peer, _psk, _port} = settled!(ctx, :absent)
+      :ok = Source.set_line_sense(source, @off)
+      assert {[:present], peer} = peer |> Peer.barrier!(source) |> take_signals()
+      assert owner_signals() == [:absent, :present]
+
+      :ok = Source.set_line_sense(source, @on)
+      assert {[], peer} = peer |> Peer.barrier!(source) |> take_signals()
+      assert owner_signals() == [:unknown]
+
+      assert {[], peer} = feed!(peer, source, "Q", 4)
+      assert owner_signals() == []
+      assert {[:absent], _peer} = feed!(peer, source, "Q", 1)
+      assert owner_signals() == [:absent]
+    end
+
+    test "turned off while the initial state waits for the detector, it goes out present",
+         ctx do
+      {source, peer, _psk, _port} = synced!(ctx)
+      assert_received {:settle_armed, ^source, {:signal_settle_timeout, _gen} = fire, 2_000}
+      assert :sys.get_state(source).fsm == :syncing
+      assert owner_signals() == []
+
+      :ok = Source.set_line_sense(source, @off)
+      assert {[:present], peer} = peer |> Peer.barrier!(source) |> take_signals()
+      assert %{fsm: :ready, sense: %{settle: nil}} = :sys.get_state(source)
+      assert owner_signals() == [:present]
+
+      send(source, fire)
+      assert {[], _peer} = peer |> Peer.barrier!(source) |> take_signals()
+    end
+
     test "turned on keeping present, a loud decision sends nothing", ctx do
       {source, peer, _psk, _port} = settled!(ctx, :absent)
       :ok = Source.set_line_sense(source, @off)
@@ -565,6 +689,76 @@ defmodule UniversalProxy.Audio.Input.SourceSignalTest do
     end
   end
 
+  describe "degraded" do
+    # Sensing off, active, its initial state sent, and degraded by a stream
+    # start that found no capture binary.
+    defp degraded!(ctx) do
+      missing = Path.join(System.tmp_dir!(), "signal_missing_#{System.unique_integer()}")
+      psk = pair!(ctx)
+
+      {source, port} =
+        start_source!(ctx, line_sense: @off, capture_opts: [arecord_path: missing])
+
+      peer = port |> hello!(psk) |> Peer.activate!()
+      {state, peer} = Peer.await_client_state!(peer)
+      assert state == %{"available" => true, "source" => %{"signal" => "present"}}
+
+      {{_end, peer}, _log} =
+        with_log(fn ->
+          peer |> Peer.command!("start") |> Peer.await_json!("client-stream/end")
+        end)
+
+      peer = Peer.barrier!(peer, source)
+      assert %{fsm: :degraded, conn: %{degraded_by: :binary_missing}} = :sys.get_state(source)
+      assert owner_signals() == [:present]
+      {source, peer}
+    end
+
+    test "turning sensing on reports absent at once; off reports present again", ctx do
+      {source, peer} = degraded!(ctx)
+
+      :ok = Source.set_line_sense(source, @on)
+      assert {[:absent], peer} = peer |> Peer.barrier!(source) |> take_signals()
+      assert owner_signals() == [:absent]
+      assert :sys.get_state(source).fsm == :degraded
+
+      :ok = Source.set_line_sense(source, @off)
+      assert {[:present], _peer} = peer |> Peer.barrier!(source) |> take_signals()
+      assert owner_signals() == [:present]
+    end
+
+    test "turned on while degraded, the next activation is absent too", ctx do
+      {source, peer} = degraded!(ctx)
+      :ok = Source.set_line_sense(source, @on)
+      assert {[:absent], peer} = peer |> Peer.barrier!(source) |> take_signals()
+
+      peer = peer |> Peer.activate!(roles: [], activities: []) |> Peer.barrier!(source)
+      assert {[], peer} = take_signals(peer)
+
+      capture_log(fn ->
+        peer = peer |> Peer.activate!() |> Peer.barrier!(source)
+        assert {[:absent], _peer} = take_signals(peer)
+      end)
+
+      assert owner_signals() == [:absent, :unknown, :absent]
+    end
+
+    test "with sensing on, degrading keeps the absent already sent", ctx do
+      missing = Path.join(System.tmp_dir!(), "signal_missing_#{System.unique_integer()}")
+
+      capture_log(fn ->
+        {source, peer, _psk, _port} = synced!(ctx, capture_opts: [arecord_path: missing])
+        assert {[:absent], peer} = take_signals(peer)
+
+        {_end, peer} = peer |> Peer.command!("start") |> Peer.await_json!("client-stream/end")
+        assert {[], _peer} = peer |> Peer.barrier!(source) |> take_signals()
+        assert :sys.get_state(source).fsm == :degraded
+      end)
+
+      assert owner_signals() == [:absent]
+    end
+  end
+
   describe "threshold" do
     test "a live change flips the verdict only through the normal counting", ctx do
       {source, peer, _psk, _port} = synced!(ctx)
@@ -580,6 +774,21 @@ defmodule UniversalProxy.Audio.Input.SourceSignalTest do
       assert {[], peer} = peer |> Peer.barrier!(source) |> take_signals()
       assert {[], peer} = feed!(peer, source, "M", 4)
       assert {[:present], _peer} = feed!(peer, source, "M", 1)
+    end
+  end
+
+  defp count(log, regex), do: regex |> Regex.scan(log) |> length()
+
+  # `capture_log/2` at `level`, with the primary level lowered so the lines
+  # are emitted at all.
+  defp with_log_level(level, fun) do
+    previous = Logger.level()
+    Logger.configure(level: level)
+
+    try do
+      capture_log([level: level], fun)
+    after
+      Logger.configure(level: previous)
     end
   end
 

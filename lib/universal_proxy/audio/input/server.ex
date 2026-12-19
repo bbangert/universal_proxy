@@ -70,9 +70,10 @@ defmodule UniversalProxy.Audio.Input.Server do
     * `:streaming` — capture running, audio frames going out
     * `:degraded` — active but capture cannot start (no `arecord`)
 
-  `:signal` is the `signal` the source reports to the paired server while
-  `source@v1` is active (`:present` or `:absent`, see "Signal" in
-  `Audio.Input.Source`), `:unknown` otherwise. It changes only on the source's
+  `:signal` is the input's current verdict (`:present` or `:absent`, see
+  "Signal" in `Audio.Input.Source`); `:unknown` while the role is inactive or
+  the verdict is undecided. It can run ahead of what the paired server was
+  sent (a re-key holds the wire update), and changes only on the source's
   transitions, never per frame.
 
   The same map is merged into `list_inputs/1` rows so a LiveView that mounts
@@ -1062,7 +1063,8 @@ defmodule UniversalProxy.Audio.Input.Server do
       status: :waiting,
       connection: :disconnected,
       pin: nil,
-      awaiting_pairing_offer: false
+      awaiting_pairing_offer: false,
+      signal: :unknown
     })
   end
 

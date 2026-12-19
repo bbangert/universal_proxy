@@ -238,16 +238,19 @@ defmodule UniversalProxy.Audio.Input.Source do
       capture known to be unavailable (a spawn failure, a missing binary, an
       exit before the detector settled) makes the verdict `absent` at once,
       and a capture that delivers nothing within 2 s of the activation makes
-      it `absent` then.
+      it `absent` then. So does turning sensing on while `:degraded` by a
+      missing binary or a trust below `user`, where no capture can start.
     * After that, each change of the verdict goes out as a full
       `client/state`, compared against the value last sent, so none is
       repeated or skipped. Losing the capture resets the detector and makes
       the verdict `absent`; a respawned capture's first decision corrects it.
     * While re-keying nothing is sent; the activation that ends the window
-      sends the verdict if it then differs from the value last sent.
-    * Turning sensing off reports `present`; turning it on keeps the value
-      last sent until the new detector decides. A threshold change applies to
-      the running detector without resetting it.
+      sends the verdict if it then differs from the value last sent. A
+      re-key that drops below trust `user` resets the signal at once.
+    * Turning sensing off reports `present`; turning it on leaves the value
+      last sent on the wire until the new detector decides (the owner sees
+      `:unknown` meanwhile). A threshold change applies to the running
+      detector without resetting it.
 
   Every activation starts afresh: nothing sent, the detector undecided.
 
@@ -283,9 +286,10 @@ defmodule UniversalProxy.Audio.Input.Source do
                                   are back connected-and-idle
       :streaming                  capture up, client-stream/start sent
       :stopped                    streaming ended (server stop or capture exit)
-      {:signal, signal}           the signal this source reports changed:
+      {:signal, signal}           the input's current verdict changed:
                                   `:present` or `:absent` while the role is
-                                  active and decided, `:unknown` otherwise
+                                  active and decided, `:unknown` otherwise;
+                                  ahead of the wire, which a re-key holds
       :disconnected               connection gone; the listener stays up
       {:capture_missing, path}    no arecord binary — FSM is :degraded
       {:error, reason}            protocol/crypto/capture failure
@@ -1266,9 +1270,16 @@ defmodule UniversalProxy.Audio.Input.Source do
 
   # The current capture's peak feeds the detector (by the same reasoning as
   # `count_frame/1`, a frame arriving while `capture` is set is from it). A
-  # decision of the detector becomes the verdict.
+  # decision of the detector becomes the verdict. Total on `peak`: the message
+  # also carries the frame, so nothing here may raise; a peak that is not a
+  # magnitude is dropped (and never logged).
   defp sense_peak(%__MODULE__{capture: nil} = state, _peak), do: state
   defp sense_peak(%__MODULE__{sense: %{detector: nil}} = state, _peak), do: state
+
+  defp sense_peak(state, peak) when not (is_integer(peak) and peak >= 0) do
+    Logger.debug("Audio.Input.Source #{inspect(state.key)} ignoring a malformed frame peak")
+    state
+  end
 
   defp sense_peak(%__MODULE__{sense: sense} = state, peak) do
     case LineSense.feed(sense.detector, peak) do
@@ -2849,7 +2860,9 @@ defmodule UniversalProxy.Audio.Input.Source do
         conn: %{state.conn | rekeying: true, record_id: record_id, pairing_discard: false}
     }
 
-    if downgrade?, do: state |> end_stream() |> stop_sense_capture(), else: state
+    if downgrade?,
+      do: state |> end_stream() |> stop_sense_capture() |> reset_signal(),
+      else: state
   end
 
   # -- Time sync --
@@ -3121,8 +3134,9 @@ defmodule UniversalProxy.Audio.Input.Source do
   end
 
   # The detector follows the setting: built undecided when sensing is turned
-  # on (the verdict keeps the value last sent until it decides), dropped when
-  # it is turned off, and re-thresholded in place otherwise.
+  # on (the verdict is undecided too, so the wire keeps the value last sent
+  # until it decides while the owner sees `:unknown`), dropped when it is
+  # turned off, and re-thresholded in place otherwise.
   defp apply_detector_toggle(state, true, true) do
     detector = LineSense.set_threshold_dbfs(state.sense.detector, state.sense.threshold_dbfs)
     put_in(state.sense.detector, detector)
@@ -3130,7 +3144,7 @@ defmodule UniversalProxy.Audio.Input.Source do
 
   defp apply_detector_toggle(state, false, true) do
     sense = state.sense
-    sense = %{sense | detector: new_detector(sense), verdict: sense.sent}
+    sense = %{sense | detector: new_detector(sense), verdict: nil}
     arm_signal_settle(%{state | sense: sense})
   end
 
@@ -3548,6 +3562,11 @@ defmodule UniversalProxy.Audio.Input.Source do
          true
        ),
        do: ensure_sense_capture(%{state | fsm: :ready, conn: %{conn | degraded_by: nil}})
+
+  # Degraded otherwise (a missing binary, or below trust `user`), no capture
+  # can start until the next activation: the input has nothing to offer.
+  defp apply_sense_toggle(%__MODULE__{fsm: :degraded} = state, _was, true),
+    do: sense_lost(state)
 
   defp apply_sense_toggle(state, _was, true), do: ensure_sense_capture(state)
 
