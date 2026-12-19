@@ -906,6 +906,28 @@ defmodule UniversalProxy.Audio.Input.ServerTest do
       assert_receive {:input_state, @usb_key, %{status: :paired}}
     end
 
+    test "the source's signal rides input_state, once per change", %{
+      server: server,
+      source: source
+    } do
+      assert [%{signal: :unknown}] = Server.list_inputs(server)
+
+      :ok = SourceStub.emit(source, {:signal, :present})
+      assert_receive {:input_state, @usb_key, %{signal: :present}}
+
+      # A repeat is no change: nothing is broadcast for it. The next change is
+      # the barrier proving the repeat was handled first.
+      :ok = SourceStub.emit(source, {:signal, :present})
+      :ok = SourceStub.emit(source, {:signal, :absent})
+      assert_receive {:input_state, @usb_key, state}
+      assert state.signal == :absent
+      assert [%{signal: :absent}] = Server.list_inputs(server)
+
+      :ok = SourceStub.emit(source, {:signal, :unknown})
+      assert_receive {:input_state, @usb_key, %{signal: :unknown}}
+      refute_received {:input_state, @usb_key, _}
+    end
+
     test "a failed pairing clears the stale PIN but stays in :pairing", %{source: source} do
       :ok = SourceStub.emit(source, {:pairing_pin, "111111"})
       assert_receive {:input_state, @usb_key, %{pin: "111111"}}
