@@ -242,7 +242,7 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
   # Put the source mid-way through a failure streak, with the backoff grown.
   defp failing!(source, backoff_ms) do
     :sys.replace_state(source, fn state ->
-      %{state | sense: %{state.sense | backoff_ms: backoff_ms, failing: true}}
+      %{state | sense: %{state.sense | backoff_ms: backoff_ms, failing: true, frames: 0}}
     end)
   end
 
@@ -849,6 +849,153 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
       refute_received {:respawn_armed, _, _, _}
       assert %{fsm: :ready, capture: nil, sense: %{respawn: nil}} = :sys.get_state(source)
     end
+
+    test "an idle capture killed without an exit report is reported once per streak", ctx do
+      {source, _peer, _psk, capture} = sensing!(ctx)
+
+      log =
+        with_log_level(:debug, fn ->
+          Process.exit(capture, :kill)
+          assert_receive {:respawn_armed, ^source, fire, 1_000}, 5_000
+          send(source, fire)
+          await_source_frame!(source)
+          capture2 = :sys.get_state(source).capture
+          assert is_pid(capture2) and capture2 != capture
+
+          Process.exit(capture2, :kill)
+          assert_receive {:respawn_armed, ^source, _fire, 2_000}, 5_000
+        end)
+
+      # Each arm follows its loss's report, so both have been handled.
+      assert_received {:source_event, @key, {:error, {:capture_crashed, :killed}}}
+      refute_received {:source_event, @key, {:error, _}}
+      refute_received {:source_event, @key, :stopped}
+      assert count(log, ~r/\[warning\].*line-sense capture crashed \(:killed\)$/m) == 1
+      assert count(log, ~r/\[debug\].*line-sense capture crashed \(:killed\) \(still/) == 1
+      assert %{fsm: :ready, capture: nil, sense: %{failing: true}} = :sys.get_state(source)
+    end
+
+    test "a streaming capture killed without an exit report is reported every time", ctx do
+      {source, peer, _psk, capture} = sensing!(ctx)
+      peer = open_stream!(peer)
+
+      log =
+        with_log_level(:debug, fn ->
+          Process.exit(capture, :kill)
+          assert_receive {:source_event, @key, {:error, {:capture_crashed, :killed}}}, 5_000
+          assert_receive {:source_event, @key, :stopped}, 2_000
+          assert_receive {:respawn_armed, ^source, fire, 1_000}, 2_000
+          send(source, fire)
+        end)
+
+      {_end, peer} = Peer.await_json!(peer, "client-stream/end")
+      await_source_frame!(source)
+      peer = open_stream!(%{peer | audio: []})
+      capture2 = :sys.get_state(source).capture
+      assert is_pid(capture2) and capture2 != capture
+
+      log2 =
+        with_log_level(:debug, fn ->
+          Process.exit(capture2, :kill)
+          assert_receive {:source_event, @key, {:error, {:capture_crashed, :killed}}}, 5_000
+          assert_receive {:source_event, @key, :stopped}, 2_000
+          assert_receive {:respawn_armed, ^source, _fire, 2_000}, 2_000
+        end)
+
+      {_end, _peer} = Peer.await_json!(peer, "client-stream/end")
+
+      for log <- [log, log2] do
+        assert count(log, ~r/\[warning\].*\} capture crashed \(:killed\)$/m) == 1
+        refute log =~ "still failing"
+      end
+    end
+
+    test "an exit report followed by the process exit is reported once", ctx do
+      {source, _peer, _psk, capture} = sensing!(ctx)
+      1 = :erlang.trace(source, true, [:receive])
+
+      log =
+        capture_log(fn ->
+          exit_capture!(ctx.fake)
+          assert_receive {:trace, ^source, :receive, {:EXIT, ^capture, :normal}}, 5_000
+          :erlang.trace(source, false, [:receive])
+          flush_traces(source)
+          _ = :sys.get_state(source)
+        end)
+
+      assert_received {:source_event, @key, {:error, {:capture_exit, 3}}}
+      refute_received {:source_event, @key, {:error, _}}
+      assert_received {:respawn_armed, ^source, _fire, 1_000}
+      refute_received {:respawn_armed, _, _, _}
+      refute log =~ "crashed"
+    end
+
+    test "a start during a spawn-failure backoff is declined, keeping the respawn armed",
+         ctx do
+      # Not executable yet, so every spawn fails until the test fixes it.
+      fake = write_fake_arecord!()
+      File.chmod!(fake.path, 0o644)
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx, capture_opts: [arecord_path: fake.path])
+
+      {{peer, fire}, log} =
+        with_log(fn ->
+          peer = connect_available!(port, psk)
+          assert_receive {:respawn_armed, ^source, {:capture_respawn, gen} = fire, 1_000}, 5_000
+          assert_received {:source_event, @key, {:error, {:capture_failed, _reason}}}
+
+          peer = Peer.command!(peer, "start")
+          {decline, peer} = Peer.await_json!(peer, "client-stream/end")
+          assert decline == %{}
+          peer = peer |> Peer.barrier!(source) |> Peer.assert_no_stray!()
+
+          assert %{
+                   fsm: :ready,
+                   capture: nil,
+                   start_requested: false,
+                   sense: %{respawn: {_timer, ^gen}, failing: true}
+                 } = :sys.get_state(source)
+
+          {peer, fire}
+        end)
+
+      # The start's failed spawn continues the streak: declined, not reported.
+      assert log =~ "declining start: :capture_unavailable"
+      refute_received {:source_event, @key, {:error, _}}
+      refute_received {:source_event, @key, {:capture_missing, _}}
+      refute_received {:respawn_armed, _, _, _}
+
+      # The device problem clears; the pending respawn recovers.
+      File.chmod!(fake.path, 0o755)
+      send(source, fire)
+      assert {:capture_frame, _, _, _} = await_source_frame!(source)
+      assert %{fsm: :ready, capture: capture} = :sys.get_state(source)
+      assert is_pid(capture)
+
+      _peer = open_stream!(peer)
+      assert spawns(fake) == 1
+    end
+
+    test "a start during a spawn-failure backoff streams once the capture can spawn", ctx do
+      fake = write_fake_arecord!()
+      File.chmod!(fake.path, 0o644)
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx, capture_opts: [arecord_path: fake.path])
+
+      {peer, _log} =
+        with_log(fn ->
+          peer = connect_available!(port, psk)
+          assert_receive {:respawn_armed, ^source, _fire, 1_000}, 5_000
+          peer
+        end)
+
+      File.chmod!(fake.path, 0o755)
+      peer = open_stream!(peer)
+      assert %{fsm: :streaming, capture: capture, sense: %{respawn: nil}} = :sys.get_state(source)
+      assert is_pid(capture)
+      assert spawns(fake) == 1
+      _peer = close_stream!(peer)
+    end
   end
 
   describe "toggling live" do
@@ -878,6 +1025,33 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
       _peer = close_stream!(peer)
       assert_stopped!(capture)
       assert %{fsm: :ready, capture: nil} = :sys.get_state(source)
+    end
+
+    test "off mid-stream ends the failure streak, so a later enable starts a fresh one", ctx do
+      {source, peer, _psk, capture} = sensing!(ctx)
+      # A stream opened during a streak, stopped long before 250 frames.
+      failing!(source, 16_000)
+      peer = open_stream!(peer)
+
+      :ok = Source.set_line_sense(source, @off)
+      {_ts, _payload, peer} = Peer.await_audio!(peer)
+
+      assert %{fsm: :streaming, capture: ^capture, sense: sense} = :sys.get_state(source)
+      assert %{failing: false, backoff_ms: 1_000, respawn: nil} = sense
+
+      _peer = close_stream!(peer)
+      assert_stopped!(capture)
+
+      log =
+        capture_log(fn ->
+          :ok = Source.set_line_sense(source, @on)
+          await_source_frame!(source)
+          exit_capture!(ctx.fake)
+          assert_receive {:respawn_armed, ^source, _fire, 1_000}, 5_000
+        end)
+
+      assert_received {:source_event, @key, {:error, {:capture_exit, 3}}}
+      assert log =~ "line-sense capture exited with status 3"
     end
 
     test "on mid-stream changes nothing until the stream ends, then captures with peaks",
