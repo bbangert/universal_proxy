@@ -147,6 +147,59 @@ defmodule UniversalProxy.Audio.Input.CaptureTest do
   # Interleaved S16LE samples.
   defp pcm(samples), do: for(s <- samples, into: <<>>, do: <<s::signed-little-16>>)
 
+  # A fake `arecord` the test drives: each line `N` written to its stdin
+  # (`Port.command/2` on the capture's port) makes it write the next `N`
+  # bytes of the running sequence `expected_binary/1` describes. It exits
+  # when stdin closes, i.e. when the capture closes the port.
+  defp write_driven_capture! do
+    path =
+      Path.join(
+        System.tmp_dir!(),
+        "capture_driven_#{System.unique_integer([:positive])}.py"
+      )
+
+    File.write!(path, """
+    #!/usr/bin/env python3
+    import sys
+
+    pos = 0
+    for line in sys.stdin.buffer:
+        size = int(line)
+        sys.stdout.buffer.write(bytes((pos + i) % 256 for i in range(size)))
+        sys.stdout.buffer.flush()
+        pos += size
+    """)
+
+    File.chmod!(path, 0o755)
+    on_exit(fn -> File.rm(path) end)
+    path
+  end
+
+  defp write_bytes!(pid, size), do: Port.command(:sys.get_state(pid).port, "#{size}\n")
+
+  # Wait until `size` bytes of port data have reached `pid`'s mailbox
+  # (`pid` is traced for `:receive`), whether or not it has handled them.
+  defp await_port_bytes!(_pid, size) when size <= 0, do: :ok
+
+  defp await_port_bytes!(pid, size) do
+    receive do
+      {:trace, ^pid, :receive, {port, {:data, data}}} when is_port(port) ->
+        await_port_bytes!(pid, size - byte_size(data))
+    after
+      @await_ms -> flunk("#{size} more bytes never reached the capture")
+    end
+  end
+
+  # The frames received before `pid`'s sync reply for `ref`, in order.
+  defp frames_until_synced!(pid, ref, acc \\ []) do
+    receive do
+      {:capture_frame, _ts, frame} -> frames_until_synced!(pid, ref, [frame | acc])
+      {:capture_synced, ^pid, ^ref} -> Enum.reverse(acc)
+    after
+      @await_ms -> flunk("no sync reply from #{inspect(pid)}")
+    end
+  end
+
   # Every `:capture_frame` message, whatever its shape, until `pid`'s exit.
   defp frame_messages_until_exit(pid, acc \\ []) do
     receive do
@@ -422,6 +475,55 @@ defmodule UniversalProxy.Audio.Input.CaptureTest do
 
         assert {:error, {%ArgumentError{}, _stacktrace}} = result
       end
+    end
+  end
+
+  describe "sync/2" do
+    @describetag :python3
+
+    test "replies after every frame from data that reached the capture before it" do
+      pid = start_capture!(arecord_path: write_driven_capture!())
+      1 = :erlang.trace(pid, true, [:receive])
+
+      # Held, so the data queues inside the capture ahead of the sync.
+      :ok = :sys.suspend(pid)
+      write_bytes!(pid, 2 * @default_frame_bytes + 320)
+      await_port_bytes!(pid, 2 * @default_frame_bytes + 320)
+      ref = make_ref()
+      :ok = Capture.sync(pid, ref)
+      :ok = :sys.resume(pid)
+
+      <<frame_1::binary-size(@default_frame_bytes), frame_2::binary-size(@default_frame_bytes),
+        _partial::binary>> = expected_binary(2 * @default_frame_bytes + 320)
+
+      assert frames_until_synced!(pid, ref) == [frame_1, frame_2]
+      :erlang.trace(pid, false, [:receive])
+
+      # The partial frame (320 bytes, sample-aligned) is gone and nothing
+      # followed the reply.
+      assert :sys.get_state(pid).buffer == <<>>
+      refute_received {:capture_frame, _, _}
+    end
+
+    test "drops the partial frame but keeps the sample alignment" do
+      pid = start_capture!(arecord_path: write_driven_capture!())
+      expected = expected_binary(5_002 + @default_frame_bytes)
+
+      # One frame and a 1,162-byte partial: 290 samples and 2 bytes of the
+      # next one.
+      write_bytes!(pid, 5_002)
+      first = binary_part(expected, 0, @default_frame_bytes)
+      assert_receive {:capture_frame, _, ^first}, @await_ms
+
+      ref = make_ref()
+      :ok = Capture.sync(pid, ref)
+      assert_receive {:capture_synced, ^pid, ^ref}, @await_ms
+      assert :sys.get_state(pid).buffer == binary_part(expected, 5_000, 2)
+
+      # The next frame starts on the sample boundary at byte 5,000.
+      write_bytes!(pid, @default_frame_bytes)
+      next = binary_part(expected, 5_000, @default_frame_bytes)
+      assert_receive {:capture_frame, _, ^next}, @await_ms
     end
   end
 

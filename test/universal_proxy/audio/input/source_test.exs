@@ -3,12 +3,15 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
   # table name must be an atom, and reusing one constant atom across tests
   # keeps the atom table from growing. Listener ports are ephemeral (`port:
   # 0`), so nothing else here is globally shared.
-  use ExUnit.Case, async: false
+  # Every test runs with line sensing off and again on (the product default);
+  # see `LineSenseFixture`.
+  use ExUnit.Case, async: false, parameterize: UniversalProxy.LineSenseFixture.parameters()
 
   import ExUnit.CaptureLog
 
   alias UniversalProxy.Audio.Input.Source
   alias UniversalProxy.Audio.Input.Store
+  alias UniversalProxy.LineSenseFixture
   alias UniversalProxy.Sendspin.Pairing
   alias UniversalProxy.Sendspin.Wire
   alias UniversalProxy.SendspinSourcePeer, as: Peer
@@ -99,6 +102,7 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
       # unless a test sets its own interval the next one starts as soon as the
       # last ends.
       |> Keyword.put_new(:time_burst_ms, 20)
+      |> LineSenseFixture.source_opts(ctx)
 
     pid = start_supervised!({Source, opts})
     {pid, Source.port(pid)}
@@ -1132,7 +1136,9 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
       assert Source.status(source) == :streaming
     end
 
+    # The capture is replaced across the stop/start (with sensing on it is kept).
     @tag :python3
+    @tag sensing_off_only: true
     test "a stop immediately followed by start never opens a second arecord", ctx do
       arecord = write_fake_arecord!()
       psk = pair!(ctx)
@@ -1279,7 +1285,11 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
       assert decline == %{}
       _peer = peer |> Peer.barrier!(source) |> Peer.assert_no_stray!()
       assert_receive {:source_event, @key, {:error, {:capture_failed, _reason}}}, 2_000
-      assert Source.status(source) == :degraded
+
+      # With sensing on the failure is a line-sense one: retried, not parked
+      # (`source_line_sense_test.exs` covers that path).
+      expected = if ctx.line_sense == :on, do: :ready, else: :degraded
+      assert Source.status(source) == expected
     end
   end
 
@@ -1523,7 +1533,9 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
       assert Source.status(source) == :ready
     end
 
+    # The capture is replaced across the stop/start (with sensing on it is kept).
     @tag :python3
+    @tag sensing_off_only: true
     test "removing the role cancels a start deferred behind the old capture's exit", ctx do
       arecord = write_fake_arecord!()
       psk = pair!(ctx)
@@ -1558,7 +1570,9 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
       assert_receive {:source_event, @key, :streaming}, 2_000
     end
 
+    # The capture is replaced across the stop/start (with sensing on it is kept).
     @tag :python3
+    @tag sensing_off_only: true
     test "the stopping capture's exit report does not cancel a start deferred behind it",
          ctx do
       arecord = write_fake_arecord!()
@@ -2238,7 +2252,9 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
       refute_received {:source_event, @key, :disconnected}
     end
 
+    # The capture is replaced across the stop/start (with sensing on it is kept).
     @tag :python3
+    @tag sensing_off_only: true
     test "a start deferred behind the old capture opens only after the activation", ctx do
       arecord = write_fake_arecord!()
       psk = pair!(ctx)
@@ -2893,6 +2909,8 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
       assert %{fsm: :ready, capture: nil, stopping_capture: nil} = :sys.get_state(source)
     end
 
+    # The capture is replaced across the stop/start (with sensing on it is kept).
+    @tag sensing_off_only: true
     test "an exit report from a replaced or unknown capture leaves the stream open", ctx do
       arecord = write_fake_arecord!()
       psk = pair!(ctx)
@@ -2950,9 +2968,15 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
       # Kill the capture process out from under the FSM.
       capture = :sys.get_state(source).capture
       assert is_pid(capture)
-      Process.exit(capture, :kill)
 
-      assert_receive {:source_event, @key, :stopped}, 2_000
+      log =
+        capture_log(fn ->
+          Process.exit(capture, :kill)
+          assert_receive {:source_event, @key, {:error, {:capture_crashed, :killed}}}, 2_000
+          assert_receive {:source_event, @key, :stopped}, 2_000
+        end)
+
+      assert log =~ "capture crashed (:killed)"
       assert Source.status(source) == :ready
     end
   end

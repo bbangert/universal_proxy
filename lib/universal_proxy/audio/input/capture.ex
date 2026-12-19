@@ -41,6 +41,7 @@ defmodule UniversalProxy.Audio.Input.Capture do
 
       {:capture_frame, ts_us, frame_binary}
       {:capture_exit, capture_pid, exit_status}
+      {:capture_synced, capture_pid, ref}
 
   With `peak: true` each frame message instead carries the frame's peak
   sample magnitude (`LineSense.peak_s16le/1` over exactly
@@ -48,6 +49,9 @@ defmodule UniversalProxy.Audio.Input.Capture do
   process rather than the subscriber:
 
       {:capture_frame, ts_us, frame_binary, peak}
+
+  `{:capture_synced, capture_pid, ref}` answers `sync/2` (see "Sync
+  boundary" below).
 
   `capture_pid` is this process, so a subscriber that replaces its
   capture can tell a stale exit from the current one by pid. The exit
@@ -86,6 +90,32 @@ defmodule UniversalProxy.Audio.Input.Capture do
   is preserved automatically — no separate alignment bookkeeping is
   needed.
 
+  ## Sync boundary
+
+  `sync/2` gives the subscriber a freshness boundary in the byte stream.
+  This process handles its mailbox in order, so by the time it handles
+  the sync every port message queued ahead of it has been turned into
+  frames, all sent before the `{:capture_synced, self(), ref}` reply; and
+  messages between two processes arrive in the order sent, so the
+  subscriber sees all of those frames before the reply. Everything it
+  receives after the reply was read from `arecord` after the sync.
+
+  The sync also discards the buffered partial frame, which holds audio
+  read before it, except for its last `rem(byte_size, 4)` bytes: the
+  buffer always starts on a sample boundary, and those few bytes (less
+  than one stereo sample) are the start of a sample whose rest is still
+  to come. Dropping them too would shift every later frame by a byte or
+  two, swapping bytes and channels into loud noise.
+
+  What the boundary cannot cover is audio already produced but not yet
+  in this process's mailbox when it handles the sync: the ALSA buffer
+  (`-B 40000`, 40 ms), the period `arecord` is writing (20 ms) and
+  whatever sits in the pipe. The VM reads the pipe as data arrives,
+  whatever this process is doing, so the pipe normally holds at most a
+  period; only if the VM stopped reading it could it fill (64 KiB on
+  Linux, about 340 ms at 192 kB/s). So the first audio after the reply
+  may have been captured up to about 60–80 ms before the sync.
+
   ## No `:stderr_to_stdout`
 
   Unlike some Port-wrapped tools, this port is opened WITHOUT
@@ -119,6 +149,8 @@ defmodule UniversalProxy.Audio.Input.Capture do
   @default_arecord_path "/usr/bin/arecord"
   # 20 ms @ 48 kHz / 16-bit / stereo: 48_000 * 2 * 2 * 0.020
   @default_frame_bytes 3_840
+  # One interleaved S16 stereo sample: 2 channels x 2 bytes.
+  @sample_bytes 4
 
   defstruct [
     :alsa_device,
@@ -173,6 +205,15 @@ defmodule UniversalProxy.Audio.Input.Capture do
   def start_link(opts) do
     GenServer.start_link(__MODULE__, opts, name: Keyword.get(opts, :name))
   end
+
+  @doc """
+  Ask for a sync boundary: discard the buffered partial frame (keeping
+  sample alignment) and reply `{:capture_synced, capture_pid, ref}` to the
+  subscriber after every frame from data received before this request.
+  See "Sync boundary" in the moduledoc.
+  """
+  @spec sync(GenServer.server(), reference()) :: :ok
+  def sync(server, ref) when is_reference(ref), do: GenServer.cast(server, {:sync, ref})
 
   @doc "Stop the capture process, running the terminate/2 cleanup."
   @spec stop(GenServer.server()) :: :ok
@@ -229,6 +270,14 @@ defmodule UniversalProxy.Audio.Input.Capture do
 
       {:stop, {:binary_missing, arecord_path}}
     end
+  end
+
+  @impl true
+  def handle_cast({:sync, ref}, state) do
+    keep = rem(byte_size(state.buffer), @sample_bytes)
+    buffer = binary_part(state.buffer, byte_size(state.buffer) - keep, keep)
+    send(state.subscriber, {:capture_synced, self(), ref})
+    {:noreply, %{state | buffer: buffer}}
   end
 
   @impl true
