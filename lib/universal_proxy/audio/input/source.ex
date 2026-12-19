@@ -288,7 +288,8 @@ defmodule UniversalProxy.Audio.Input.Source do
       :stopped                    streaming ended (server stop or capture exit)
       {:signal, signal}           the input's current verdict changed:
                                   `:present` or `:absent` while the role is
-                                  active and decided, `:unknown` otherwise;
+                                  active at trust `user` and decided,
+                                  `:unknown` otherwise;
                                   ahead of the wire, which a re-key holds
       :disconnected               connection gone; the listener stays up
       {:capture_missing, path}    no arecord binary — FSM is :degraded
@@ -3080,8 +3081,10 @@ defmodule UniversalProxy.Audio.Input.Source do
 
   defp sync_signal(state), do: {:ok, state}
 
-  # The owner sees the reported signal while the role is active, `:unknown`
-  # otherwise, and hears only of changes.
+  # The owner sees the reported signal while the role is active at trust
+  # `user`, `:unknown` otherwise, and hears only of changes. A re-key below
+  # trust `user` leaves the FSM active until the activation that ends the
+  # window, so the FSM alone does not say the role is live.
   defp notify_signal(state) do
     signal = owner_signal(state)
 
@@ -3093,7 +3096,7 @@ defmodule UniversalProxy.Audio.Input.Source do
     end
   end
 
-  defp owner_signal(%__MODULE__{fsm: fsm} = state) when fsm in @active_states,
+  defp owner_signal(%__MODULE__{fsm: fsm, trust: :user} = state) when fsm in @active_states,
     do: reported_signal(state) || :unknown
 
   defp owner_signal(_state), do: :unknown
