@@ -154,4 +154,25 @@ defmodule UniversalProxy.Audio.Input do
   catch
     :exit, _ -> {:error, :unavailable}
   end
+
+  @doc """
+  Set an input's signal-presence detection (line sense): `attrs` holds
+  `:enabled` (a boolean) and/or `:threshold_dbfs` (an integer peak level in
+  −90..−20); a field left out keeps its current value. Every input starts with
+  `%{enabled: true, threshold_dbfs: -60}`. The new value is persisted and
+  published as the input's `line_sense` on `input_state`.
+
+  `{:error, :invalid_line_sense}` for anything else in `attrs` (an unknown or
+  string key, a float, `nil`, or an empty map, which sets nothing), checked
+  before the subsystem is asked, so it is returned even when the subsystem is
+  down. `{:error, :unavailable}` when the input isn't present, the subsystem is
+  down, or it did not answer in time (the change may then still have been
+  applied).
+  """
+  @spec set_line_sense(key(), map()) :: :ok | {:error, :invalid_line_sense | :unavailable}
+  def set_line_sense({_, _, _} = key, attrs) do
+    Server.set_line_sense(key, attrs)
+  catch
+    :exit, _ -> {:error, :unavailable}
+  end
 end

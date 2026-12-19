@@ -39,8 +39,9 @@ defmodule UniversalProxy.Audio.Input.Server do
 
   `input_map` is what `list_inputs/1` returns for a single entry: enumerate
   info merged with the *non-secret* half of the persisted config (the name,
-  and a `pairings` summary of `%{server_id, paired_at}` per paired server,
-  which also rides `input_state` when it changes). The PSKs,
+  the `line_sense` setting, and a `pairings` summary of
+  `%{server_id, paired_at}` per paired server; `pairings` and `line_sense`
+  also ride `input_state` when they change). The PSKs,
   the PSK id and the client keypair never leave this subsystem — a LiveView
   assign is the last place long-term key material should live. The one
   exception is `pairing_token/2`, answered only to an explicit request (the
@@ -255,6 +256,22 @@ defmodule UniversalProxy.Audio.Input.Server do
     GenServer.call(server, {:regenerate_pairing_token, key})
   end
 
+  @doc """
+  Update a currently-present input's line-sense setting (see
+  `Audio.Input.set_line_sense/2`) and publish the result on `input_state`.
+  `attrs` is checked by `Store.validate_line_sense/1` in the caller, before the
+  server is asked. `{:error, :unavailable}` for an absent input or a store
+  failure.
+  """
+  @spec set_line_sense(GenServer.server(), key(), map()) ::
+          :ok | {:error, :invalid_line_sense | :unavailable}
+  def set_line_sense(server \\ __MODULE__, {slot_sub, _vid, _pid} = key, attrs)
+      when is_binary(slot_sub) do
+    with {:ok, patch} <- Store.validate_line_sense(attrs) do
+      GenServer.call(server, {:set_line_sense, key, patch})
+    end
+  end
+
   # -- Server callbacks --
 
   @impl GenServer
@@ -365,6 +382,16 @@ defmodule UniversalProxy.Audio.Input.Server do
     with true <- Map.has_key?(state.inputs, key),
          :ok <- store_regenerate(state.store, key) do
       {:reply, :ok, pairings_changed(state, key)}
+    else
+      _ -> {:reply, {:error, :unavailable}, state}
+    end
+  end
+
+  # Persisted and published only: no running Source consumes line sense yet.
+  def handle_call({:set_line_sense, key, patch}, _from, state) do
+    with true <- Map.has_key?(state.inputs, key),
+         :ok <- store_set_line_sense(state.store, key, patch) do
+      {:reply, :ok, state |> refresh_config(key) |> publish_line_sense(key)}
     else
       _ -> {:reply, {:error, :unavailable}, state}
     end
@@ -598,10 +625,11 @@ defmodule UniversalProxy.Audio.Input.Server do
 
   @hardware_keys [:name, :alsa_device, :card_index, :vid, :pid, :usb_port]
   # Only the non-secret half of the persisted config crosses this boundary:
-  # the name, and per pairing record just the server's public key and when it
-  # paired. The records' PSKs and ids, the pairing PSK and `client_keypair`
-  # are key material and stay inside the Store / Source pair.
-  @public_config_keys [:friendly_name]
+  # the name, the line-sense setting, and per pairing record just the server's
+  # public key and when it paired. The records' PSKs and ids, the pairing PSK
+  # and `client_keypair` are key material and stay inside the Store / Source
+  # pair.
+  @public_config_keys [:friendly_name, :line_sense]
 
   defp merge(key, info, config) do
     pairings = pairing_summaries(config)
@@ -779,6 +807,22 @@ defmodule UniversalProxy.Audio.Input.Server do
       {:ok, %{pairings: pairings}} -> update_input_state(state, key, %{pairings: pairings})
       _ -> state
     end
+  end
+
+  defp publish_line_sense(state, key) do
+    case Map.fetch(state.inputs, key) do
+      {:ok, %{line_sense: line_sense}} ->
+        update_input_state(state, key, %{line_sense: line_sense})
+
+      _ ->
+        state
+    end
+  end
+
+  defp store_set_line_sense(store, key, patch) do
+    Store.save_line_sense(store, key, patch)
+  catch
+    :exit, _ -> {:error, :unavailable}
   end
 
   defp store_unpair(store, key, which) do
