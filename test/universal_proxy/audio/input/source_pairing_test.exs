@@ -2,12 +2,15 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
   # async: false for the same reason as `Audio.Input.SourceTest` — the DETS
   # table name must be an atom, so one constant atom is reused rather than
   # growing the atom table per test.
-  use ExUnit.Case, async: false
+  # Every test runs with line sensing off and again on (the product default);
+  # see `LineSenseFixture`.
+  use ExUnit.Case, async: false, parameterize: UniversalProxy.LineSenseFixture.parameters()
 
   import ExUnit.CaptureLog
 
   alias UniversalProxy.Audio.Input.Source
   alias UniversalProxy.Audio.Input.Store
+  alias UniversalProxy.LineSenseFixture
   alias UniversalProxy.Sendspin.Noise
   alias UniversalProxy.Sendspin.Pairing
   alias UniversalProxy.SendspinSourcePeer, as: Peer
@@ -49,9 +52,7 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
       # A later attempt on one connection opens at once instead of after the
       # production backoff, so no test races that timer; one test sets it back.
       |> Keyword.put_new(:pairing_backoff_ms, 0)
-      # These tests describe the capture lifetime without line sensing (the
-      # product default is on); `source_line_sense_test.exs` covers it on.
-      |> Keyword.put_new(:line_sense, %{enabled: false, threshold_dbfs: -60})
+      |> LineSenseFixture.source_opts(ctx)
 
     pid = start_supervised!({Source, opts})
     port = Source.port(pid)
