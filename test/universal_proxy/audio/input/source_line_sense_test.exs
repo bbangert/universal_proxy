@@ -136,6 +136,10 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
     %{capture: capture} = :sys.get_state(source)
     assert is_pid(capture)
     capture_port = :sys.get_state(capture).port
+
+    # Traced before the frame is requested: the driven capture sends nothing
+    # else, so a frame delivered before the trace was on would never show.
+    1 = :erlang.trace(source, true, [:receive])
     write_frames!(capture_port, 1)
     await_source_frame!(source)
     {source, peer, capture, capture_port}
@@ -231,7 +235,9 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
   end
 
   # Wait until a capture frame reaches the source's mailbox. Returns the
-  # message, so a test can tell a peak-carrying frame from a plain one.
+  # message, so a test can tell a peak-carrying frame from a plain one. The
+  # trace is (re-)enabled here, so the trigger must be one that keeps producing
+  # frames, or the source must already be traced.
   defp await_source_frame!(source) do
     1 = :erlang.trace(source, true, [:receive])
 
