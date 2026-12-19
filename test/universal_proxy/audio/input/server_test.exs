@@ -81,6 +81,7 @@ defmodule UniversalProxy.Audio.Input.ServerTest do
 
     def pairings_changed(pid), do: GenServer.cast(pid, :pairings_changed)
     def cancel_pairing(pid), do: GenServer.cast(pid, :cancel_pairing)
+    def set_line_sense(pid, line_sense), do: GenServer.cast(pid, {:set_line_sense, line_sense})
 
     @impl true
     def handle_cast(:pairings_changed, state) do
@@ -90,6 +91,11 @@ defmodule UniversalProxy.Audio.Input.ServerTest do
 
     def handle_cast(:cancel_pairing, state) do
       record({:cancel_pairing, state.key})
+      {:noreply, state}
+    end
+
+    def handle_cast({:set_line_sense, line_sense}, state) do
+      record({:set_line_sense, state.key, line_sense})
       {:noreply, state}
     end
 
@@ -572,25 +578,62 @@ defmodule UniversalProxy.Audio.Input.ServerTest do
       assert [%{line_sense: %{enabled: true}}] = Server.list_inputs(server)
     end
 
-    test "neither restarts nor messages the source", %{server: server, source_sup: sup} do
+    test "starts the source with the input's setting", %{server: server, store: store} do
+      :ok = Store.save_line_sense(store, @usb_key, %{enabled: false, threshold_dbfs: -44})
+      add_bound_usb_card!(server)
+
+      assert [{:started, @usb_key, _port, opts}] = SourceStubCalls.calls()
+      assert opts[:line_sense] == %{enabled: false, threshold_dbfs: -44}
+    end
+
+    test "pushes the new setting to the running source without restarting it", %{
+      server: server,
+      source_sup: sup
+    } do
       add_bound_usb_card!(server)
       source = source_pid(sup)
       mdns_before = MdnsStub.calls()
-      assert [{:started, @usb_key, _, _}] = SourceStubCalls.calls()
+      assert [{:started, @usb_key, _, opts}] = SourceStubCalls.calls()
+      assert opts[:line_sense] == Store.default_line_sense()
 
       assert :ok = Server.set_line_sense(server, @usb_key, %{enabled: false, threshold_dbfs: -30})
       assert_receive {:input_state, @usb_key, %{line_sense: %{enabled: false}}}
 
-      # Barrier: something the server does send the source, then a synchronous
-      # round trip to the source, so everything sent before it is recorded.
-      :ok = Server.regenerate_pairing_token(server, @usb_key)
+      # A synchronous round trip to the source, so the cast is recorded.
       _ = :sys.get_state(source)
 
-      assert [{:started, @usb_key, _, _}, {:pairings_changed, @usb_key}] =
-               SourceStubCalls.calls()
+      assert [
+               {:started, @usb_key, _, _},
+               {:set_line_sense, @usb_key, %{enabled: false, threshold_dbfs: -30}}
+             ] = SourceStubCalls.calls()
 
       assert source_pid(sup) == source
       assert MdnsStub.calls() == mdns_before
+    end
+
+    test "a source module without set_line_sense/2 does not crash the server", %{store: store} do
+      sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one, name: nil}, id: :bare)
+
+      bare_server =
+        start_supervised!(
+          {Server,
+           name: nil,
+           store: store,
+           enumerate_module: EnumerateStub,
+           start_timer: false,
+           source_supervisor: sup,
+           source_module: BareSource,
+           mdns_module: MdnsStub},
+          id: :bare_server
+        )
+
+      EnumerateStub.set(%{@usb_key => @usb_info})
+      :ok = Server.check_now(bare_server)
+      assert_receive {:sendspin_input_added, _}
+
+      refute function_exported?(BareSource, :set_line_sense, 2)
+      assert Server.set_line_sense(bare_server, @usb_key, %{enabled: false}) == :ok
+      assert [%{line_sense: %{enabled: false}}] = Server.list_inputs(bare_server)
     end
   end
 

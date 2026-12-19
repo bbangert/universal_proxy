@@ -258,10 +258,11 @@ defmodule UniversalProxy.Audio.Input.Server do
 
   @doc """
   Update a currently-present input's line-sense setting (see
-  `Audio.Input.set_line_sense/2`) and publish the result on `input_state`.
-  `attrs` is checked by `Store.validate_line_sense/1` in the caller, before the
-  server is asked. `{:error, :unavailable}` for an absent input or a store
-  failure.
+  `Audio.Input.set_line_sense/2`), hand it to the input's running Source
+  (`Source.set_line_sense/2`, no restart) and publish the result on
+  `input_state`. `attrs` is checked by `Store.validate_line_sense/1` in the
+  caller, before the server is asked. `{:error, :unavailable}` for an absent
+  input or a store failure.
   """
   @spec set_line_sense(GenServer.server(), key(), map()) ::
           :ok | {:error, :invalid_line_sense | :unavailable}
@@ -387,11 +388,14 @@ defmodule UniversalProxy.Audio.Input.Server do
     end
   end
 
-  # Persisted and published only: no running Source consumes line sense yet.
+  # Persisted, handed to the running Source (which applies it without a
+  # restart) and published.
   def handle_call({:set_line_sense, key, patch}, _from, state) do
     with true <- Map.has_key?(state.inputs, key),
          :ok <- store_set_line_sense(state.store, key, patch) do
-      {:reply, :ok, state |> refresh_config(key) |> publish_line_sense(key)}
+      state = refresh_config(state, key)
+      push_line_sense(state, key)
+      {:reply, :ok, publish_line_sense(state, key)}
     else
       _ -> {:reply, {:error, :unavailable}, state}
     end
@@ -729,7 +733,8 @@ defmodule UniversalProxy.Audio.Input.Server do
       name: merged.friendly_name,
       store: state.store,
       owner: self(),
-      port: port
+      port: port,
+      line_sense: Map.get(merged, :line_sense, Store.default_line_sense())
     ]
 
     case DynamicSupervisor.start_child(state.source_supervisor, {state.source_module, opts}) do
@@ -821,6 +826,23 @@ defmodule UniversalProxy.Audio.Input.Server do
     end
 
     state
+  end
+
+  defp push_line_sense(state, key) do
+    with {:ok, %{pid: pid}} <- Map.fetch(state.sources, key),
+         {:ok, %{line_sense: line_sense}} <- Map.fetch(state.inputs, key) do
+      source_set_line_sense(state.source_module, pid, line_sense)
+    end
+
+    :ok
+  end
+
+  defp source_set_line_sense(module, pid, line_sense) do
+    module.set_line_sense(pid, line_sense)
+  rescue
+    UndefinedFunctionError -> :ok
+  catch
+    :exit, _ -> :ok
   end
 
   defp store_set_line_sense(store, key, patch) do
