@@ -180,15 +180,24 @@ defmodule UniversalProxy.Audio.Input.Source do
   the role activates (`:syncing`; only a trust-`user` session gets there, and
   the trust check in front of every spawn still applies) and survives
   `stop`/`start`: a `stop` only sends `client-stream/end`, and a `start` with
-  the capture running opens the stream at once. Frames reaching us outside
-  `:streaming` are dropped, as before. Every path that leaves the active
-  session (connection close, goodbye, a role removal, a re-key below trust
-  `user`, shutdown) stops it.
+  the capture running opens the stream at once. That stream carries only
+  frames captured after it opened: ones stamped earlier (still queued when
+  the `start` arrived) are dropped. Frames reaching us outside `:streaming`
+  are dropped, as before. Every path that leaves the active session
+  (connection close, goodbye, a role removal, a re-key below trust `user`,
+  shutdown) stops it.
 
-  A line-sense capture is started with `peak: true`. One that exits while
-  idle is not an error: it is respawned after a backoff (1 s, doubling to
-  30 s, back to 1 s after a capture that delivered a frame); one that exits mid-stream ends the stream as without
-  sensing, and is then respawned the same way.
+  A line-sense capture is started with `peak: true`. One that fails to spawn
+  or exits is respawned after a backoff: 1 s, doubling to 30 s, and back to
+  1 s only once a capture has delivered 250 frames (5 s of audio). One that
+  exits mid-stream ends the stream as without sensing (a warning and an
+  `{:error, {:capture_exit, status}}` every time), and is then respawned the
+  same way. The failures of one streak, the run of spawn failures and exits
+  up to that backoff reset (or until the session ends or sensing is turned
+  off), are reported once: the first is logged as a warning or error and sent
+  to the owner as an `{:error, _}`, and the rest are logged at debug only. A
+  missing `arecord` binary is reported (`{:capture_missing, path}`) at each
+  activation that tries to start the capture and is never retried.
 
   Turning sensing off while idle stops the capture; mid-stream the stream is
   left alone and the capture stops when it ends. Turning it on while idle
@@ -433,11 +442,12 @@ defmodule UniversalProxy.Audio.Input.Source do
   # audio is the correct failure for a real-time capture path.
   @max_outbound_backlog 32
 
-  # A line-sense capture that exits while the role is active is respawned after
-  # a delay that doubles per capture that died without delivering a frame, up to
-  # the cap; one that delivered frames resets it.
+  # A line-sense capture that fails while the role is active is respawned after
+  # a delay that doubles per failure, up to the cap; a capture that has
+  # delivered `@capture_healthy_frames` frames (5 s of 20 ms frames) resets it.
   @capture_respawn_ms 1_000
   @capture_respawn_max_ms 30_000
+  @capture_healthy_frames 250
 
   # Ranch per-listener connection cap. One MA connection at a time plus a
   # little slack for a parked challenger and reconnect races.
@@ -567,10 +577,14 @@ defmodule UniversalProxy.Audio.Input.Source do
     hold_times: [],
     # Line sensing (see "Line-sense capture" in the moduledoc): the input's
     # `enabled` and `threshold_dbfs` setting; `peak`, whether the running
-    # capture was started with `peak: true`; `delivered`, whether it has sent
-    # a frame yet; `respawn`, the `{timer, gen}` of a pending respawn after a
-    # capture exit, and `backoff_ms`, the delay the next one will use;
-    # `send_after`, the timer function (a test seam).
+    # capture was started with `peak: true`; `frames`, how many frames it has
+    # delivered (counted up to `@capture_healthy_frames`); `respawn`, the
+    # `{timer, gen}` of a pending respawn after a capture failure, and
+    # `backoff_ms`, the delay the next one will use; `failing`, whether a
+    # failure streak has already been reported; `stream_from_us`, the
+    # monotonic instant a stream opened on an already-running capture (frames
+    # stamped before it are not sent), or nil; `send_after`, the timer
+    # function (a test seam).
     sense: nil
   ]
 
@@ -790,6 +804,14 @@ defmodule UniversalProxy.Audio.Input.Source do
     state = %{state | sense: %{state.sense | enabled: enabled, threshold_dbfs: threshold}}
 
     {:noreply, apply_sense_toggle(state, was_enabled, enabled)}
+  end
+
+  def handle_cast({:set_line_sense, _malformed}, state) do
+    Logger.warning(
+      "Audio.Input.Source #{inspect(state.key)} ignoring a malformed line-sense setting"
+    )
+
+    {:noreply, state}
   end
 
   @impl GenServer
@@ -1025,11 +1047,13 @@ defmodule UniversalProxy.Audio.Input.Source do
 
   # A line-sense capture's frames carry their peak; nothing consumes it yet.
   def handle_info({:capture_frame, ts_us, frame, _peak}, state),
-    do: {:noreply, capture_frame(note_delivered(state), ts_us, frame)}
+    do: {:noreply, capture_frame(count_frame(state), ts_us, frame)}
 
   def handle_info({:capture_frame, ts_us, frame}, state),
-    do: {:noreply, capture_frame(note_delivered(state), ts_us, frame)}
+    do: {:noreply, capture_frame(count_frame(state), ts_us, frame)}
 
+  # Losing the stream's audio is reported every time; it also starts (or
+  # continues) the failure streak of the line-sense respawns that follow.
   def handle_info({:capture_exit, pid, status}, %{capture: pid, fsm: :streaming} = state)
       when is_pid(pid) do
     Logger.warning(
@@ -1037,15 +1061,19 @@ defmodule UniversalProxy.Audio.Input.Source do
     )
 
     notify(state, {:error, {:capture_exit, status}})
-    {:noreply, capture_lost(state)}
+    {:noreply, state |> mark_failing() |> capture_lost()}
   end
 
   # Outside a stream only a line-sense capture runs; losing it stops no audio
-  # anyone is listening to, so it is respawned rather than reported.
+  # anyone is listening to, so it is respawned, and reported once per streak.
   def handle_info({:capture_exit, pid, status}, %{capture: pid} = state) when is_pid(pid) do
-    Logger.warning(
-      "Audio.Input.Source #{inspect(state.key)} line-sense capture exited with status #{status}"
-    )
+    state =
+      report_capture_failure(
+        state,
+        :warning,
+        "line-sense capture exited with status #{status}",
+        {:capture_exit, status}
+      )
 
     {:noreply, capture_lost(state)}
   end
@@ -1123,14 +1151,39 @@ defmodule UniversalProxy.Audio.Input.Source do
 
   # Any frame reaching us while a capture is current is from that capture: a
   # stopped one's frames all precede its `{:EXIT, _}`, and no new capture
-  # starts before that arrives.
-  defp note_delivered(%__MODULE__{capture: pid, sense: %{delivered: false}} = state)
-       when is_pid(pid),
-       do: put_in(state.sense.delivered, true)
+  # starts before that arrives. A capture that has delivered a sustained run
+  # of frames is healthy: the respawn backoff starts afresh and the failure
+  # streak, if any, is over.
+  defp count_frame(%__MODULE__{capture: pid, sense: %{frames: frames}} = state)
+       when is_pid(pid) and frames < @capture_healthy_frames - 1,
+       do: put_in(state.sense.frames, frames + 1)
 
-  defp note_delivered(state), do: state
+  defp count_frame(%__MODULE__{capture: pid, sense: %{frames: frames} = sense} = state)
+       when is_pid(pid) and frames == @capture_healthy_frames - 1 do
+    %{
+      state
+      | sense: %{
+          sense
+          | frames: @capture_healthy_frames,
+            backoff_ms: @capture_respawn_ms,
+            failing: false
+        }
+    }
+  end
 
-  defp capture_frame(%__MODULE__{fsm: :streaming, conn: %{rekeying: false}} = state, ts_us, frame) do
+  defp count_frame(state), do: state
+
+  # A stream opened on an already-running capture: frames captured before it
+  # opened (queued in our mailbox when the `start` arrived) are not sent.
+  defp capture_frame(%__MODULE__{sense: %{stream_from_us: from}} = state, ts_us, _frame)
+       when is_integer(from) and ts_us < from,
+       do: state
+
+  defp capture_frame(
+         %__MODULE__{fsm: :streaming, conn: %{rekeying: false}} = state,
+         ts_us,
+         frame
+       ) do
     if outbound_congested?(state) do
       drop_frame(state)
     else
@@ -2978,10 +3031,11 @@ defmodule UniversalProxy.Audio.Input.Source do
   defp maybe_start_streaming(%{conn: %{rekeying: true}} = state), do: {:ok, state}
 
   # A line-sense capture is already running: the stream opens on it, with no
-  # spawn and so no gap.
+  # spawn and so no gap, and from this instant (on `Capture`'s monotonic
+  # basis): frames it captured before are not the stream's.
   defp maybe_start_streaming(%{fsm: :ready, start_requested: true, capture: pid} = state)
        when is_pid(pid) do
-    open_stream(state)
+    open_stream(put_in(state.sense.stream_from_us, System.monotonic_time(:microsecond)))
   end
 
   defp maybe_start_streaming(%{fsm: :ready, start_requested: true} = state) do
@@ -3033,12 +3087,23 @@ defmodule UniversalProxy.Audio.Input.Source do
     })
   end
 
-  # The stream's own capture: a spawn failure parks the FSM in `:degraded`,
-  # where every start is declined.
+  # The stream's own capture: a spawn failure is reported every time and parks
+  # the FSM in `:degraded`, where every start is declined.
   defp start_capture(state) do
     case spawn_capture(state) do
-      {:ok, state} -> {:ok, state}
-      {:error, _why, state} -> {:degraded, %{state | fsm: :degraded}}
+      {:ok, state} ->
+        {:ok, state}
+
+      {:error, {:spawn_failed, reason}, state} ->
+        Logger.error(
+          "Audio.Input.Source #{inspect(state.key)} could not start capture: #{inspect(reason)}"
+        )
+
+        notify(state, {:error, {:capture_failed, reason}})
+        {:degraded, %{state | fsm: :degraded}}
+
+      {:error, _why, state} ->
+        {:degraded, %{state | fsm: :degraded}}
     end
   end
 
@@ -3070,19 +3135,15 @@ defmodule UniversalProxy.Audio.Input.Source do
         # uses (`System.monotonic_time/1`), so frames feed `server_time/2`
         # directly — no realtime→monotonic conversion.
         state = cancel_capture_respawn(state)
-        {:ok, %{state | capture: pid, sense: %{state.sense | peak: peak, delivered: false}}}
+        sense = %{state.sense | peak: peak, frames: 0, stream_from_us: nil}
+        {:ok, %{state | capture: pid, sense: sense}}
 
       {:error, {:binary_missing, path}} ->
         notify(state, {:capture_missing, path})
         {:error, :binary_missing, state}
 
       {:error, reason} ->
-        Logger.error(
-          "Audio.Input.Source #{inspect(state.key)} could not start capture: #{inspect(reason)}"
-        )
-
-        notify(state, {:error, {:capture_failed, reason}})
-        {:error, :spawn_failed, state}
+        {:error, {:spawn_failed, reason}, state}
     end
   end
 
@@ -3091,7 +3152,7 @@ defmodule UniversalProxy.Audio.Input.Source do
   # re-runs this), no respawn backoff pending (its timer re-runs this), and not
   # inside a re-handshake window (the activation that ends it re-runs this).
   # A missing binary is not retried (the next activation tries again); any
-  # other spawn failure is, after the backoff.
+  # other spawn failure is, after the backoff, and counts toward the streak.
   defp ensure_sense_capture(
          %__MODULE__{
            sense: %{enabled: true, respawn: nil},
@@ -3103,13 +3164,45 @@ defmodule UniversalProxy.Audio.Input.Source do
        )
        when fsm in [:syncing, :ready] do
     case spawn_capture(state) do
-      {:ok, state} -> state
-      {:error, :spawn_failed, state} -> arm_capture_respawn(state)
-      {:error, _why, state} -> state
+      {:ok, state} ->
+        state
+
+      {:error, {:spawn_failed, reason}, state} ->
+        state
+        |> report_capture_failure(
+          :error,
+          "could not start the line-sense capture: #{inspect(reason)}",
+          {:capture_failed, reason}
+        )
+        |> arm_capture_respawn()
+
+      {:error, _why, state} ->
+        state
     end
   end
 
   defp ensure_sense_capture(state), do: state
+
+  # One line-sense failure streak (see "Line-sense capture" in the moduledoc)
+  # is reported once: the first failure is logged at `level` and sent to the
+  # owner, and the rest are logged at debug.
+  defp report_capture_failure(%__MODULE__{sense: %{failing: true}} = state, _level, what, _e) do
+    Logger.debug("Audio.Input.Source #{inspect(state.key)} #{what} (still failing)")
+    state
+  end
+
+  defp report_capture_failure(state, level, what, event) do
+    Logger.log(level, "Audio.Input.Source #{inspect(state.key)} #{what}")
+    notify(state, {:error, event})
+    mark_failing(state)
+  end
+
+  # Only a line-sense capture is respawned, so only with sensing on does a
+  # failure start a streak.
+  defp mark_failing(%__MODULE__{sense: %{enabled: true}} = state),
+    do: put_in(state.sense.failing, true)
+
+  defp mark_failing(state), do: state
 
   # The current capture is gone (it exited, or crashed). A stream it fed ends;
   # with sensing on, a replacement is due after the backoff.
@@ -3121,7 +3214,7 @@ defmodule UniversalProxy.Audio.Input.Source do
 
   defp arm_capture_respawn(%__MODULE__{sense: %{enabled: true} = sense, fsm: fsm} = state)
        when fsm in [:syncing, :ready] do
-    delay = if sense.delivered, do: @capture_respawn_ms, else: sense.backoff_ms
+    delay = sense.backoff_ms
     state = cancel_capture_respawn(state)
     {gen, state} = next_timer_gen(state)
     timer = sense.send_after.(self(), {:capture_respawn, gen}, delay)
@@ -3135,7 +3228,6 @@ defmodule UniversalProxy.Audio.Input.Source do
       | sense: %{
           state.sense
           | respawn: {timer, gen},
-            delivered: false,
             backoff_ms: min(delay * 2, @capture_respawn_max_ms)
         }
     }
@@ -3151,11 +3243,11 @@ defmodule UniversalProxy.Audio.Input.Source do
   end
 
   # Leaving the active session (or turning sensing off while idle): stop the
-  # capture, drop any pending respawn and start the next session's backoff
-  # afresh.
+  # capture, drop any pending respawn and end any failure streak, so the next
+  # session's backoff and reporting start afresh.
   defp stop_sense_capture(state) do
     state = state |> cancel_capture_respawn() |> stop_capture()
-    put_in(state.sense.backoff_ms, @capture_respawn_ms)
+    %{state | sense: %{state.sense | backoff_ms: @capture_respawn_ms, failing: false}}
   end
 
   # See "Line-sense capture" in the moduledoc. A threshold-only change has no
@@ -3171,9 +3263,11 @@ defmodule UniversalProxy.Audio.Input.Source do
       enabled: enabled,
       threshold_dbfs: threshold,
       peak: false,
-      delivered: false,
+      frames: 0,
       respawn: nil,
       backoff_ms: @capture_respawn_ms,
+      failing: false,
+      stream_from_us: nil,
       send_after: send_after
     }
   end

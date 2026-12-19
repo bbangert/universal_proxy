@@ -393,7 +393,7 @@ defmodule UniversalProxy.Audio.Input.Server do
   def handle_call({:set_line_sense, key, patch}, _from, state) do
     with true <- Map.has_key?(state.inputs, key),
          :ok <- store_set_line_sense(state.store, key, patch) do
-      state = refresh_config(state, key)
+      state = refresh_line_sense(state, key, patch)
       push_line_sense(state, key)
       {:reply, :ok, publish_line_sense(state, key)}
     else
@@ -826,6 +826,28 @@ defmodule UniversalProxy.Audio.Input.Server do
     end
 
     state
+  end
+
+  # The row as saved, re-read. Should the re-read fail, the cached setting with
+  # `patch` applied is what was just written: the Store merged the same patch
+  # over the same stored fields, so resolving it gives the value a read would.
+  defp refresh_line_sense(state, key, patch) do
+    case store_get_config(state.store, key) do
+      {:ok, saved} ->
+        put_in(state.inputs[key], merge(key, state.inputs[key], saved))
+
+      _error ->
+        update_in(state.inputs[key], fn cached ->
+          saved = Map.merge(Map.get(cached, :line_sense, %{}), patch)
+          Map.put(cached, :line_sense, Store.resolve_line_sense(saved))
+        end)
+    end
+  end
+
+  defp store_get_config(store, key) do
+    Store.get_config(store, key)
+  catch
+    :exit, _ -> :error
   end
 
   defp push_line_sense(state, key) do

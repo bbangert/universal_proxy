@@ -153,6 +153,28 @@ defmodule UniversalProxy.Audio.Input.ServerTest do
     def init(_opts), do: {:ok, %{}}
   end
 
+  defmodule ReadFailingStore do
+    @moduledoc "Forwards to a real `Store`; once told to, every read fails."
+    use GenServer
+
+    def start_link(store), do: GenServer.start_link(__MODULE__, store)
+    def fail_reads(pid), do: GenServer.call(pid, :fail_reads)
+
+    @impl true
+    def init(store), do: {:ok, %{store: store, fail_reads: false}}
+
+    @impl true
+    def handle_call(:fail_reads, _from, state), do: {:reply, :ok, %{state | fail_reads: true}}
+    def handle_call({:get, _key}, _from, %{fail_reads: true} = state), do: {:reply, :error, state}
+    def handle_call(msg, _from, state), do: {:reply, GenServer.call(state.store, msg), state}
+
+    @impl true
+    def handle_cast(msg, state) do
+      GenServer.cast(state.store, msg)
+      {:noreply, state}
+    end
+  end
+
   defmodule SourceStubCalls do
     @moduledoc false
     use Agent
@@ -617,6 +639,40 @@ defmodule UniversalProxy.Audio.Input.ServerTest do
 
       assert source_pid(sup) == source
       assert MdnsStub.calls() == mdns_before
+    end
+
+    test "a re-read failing after the save still pushes and publishes the saved value", %{
+      store: store
+    } do
+      proxy = start_supervised!({ReadFailingStore, store})
+      sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one, name: nil}, id: :rf)
+
+      server =
+        start_supervised!(
+          {Server,
+           name: nil,
+           store: proxy,
+           enumerate_module: EnumerateStub,
+           start_timer: false,
+           source_supervisor: sup,
+           source_module: SourceStub,
+           mdns_module: MdnsStub},
+          id: :rf_server
+        )
+
+      :ok = Store.save_line_sense(store, @usb_key, %{threshold_dbfs: -50})
+      add_bound_usb_card!(server)
+      source = source_pid(sup)
+      :ok = ReadFailingStore.fail_reads(proxy)
+
+      assert :ok = Server.set_line_sense(server, @usb_key, %{enabled: false})
+      saved = %{enabled: false, threshold_dbfs: -50}
+      assert {:ok, %{line_sense: ^saved}} = Store.get_config(store, @usb_key)
+      assert_receive {:input_state, @usb_key, %{line_sense: ^saved}}
+
+      _ = :sys.get_state(source)
+      assert {:set_line_sense, @usb_key, ^saved} = List.last(SourceStubCalls.calls())
+      assert [%{line_sense: ^saved}] = Server.list_inputs(server)
     end
 
     test "a source module without set_line_sense/2 does not crash the server", %{store: store} do

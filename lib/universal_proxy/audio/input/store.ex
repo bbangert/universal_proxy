@@ -368,6 +368,15 @@ defmodule UniversalProxy.Audio.Input.Store do
   def default_line_sense, do: @line_sense_defaults
 
   @doc """
+  A stored `line_sense` value resolved the way reads resolve it: its valid
+  user-set fields over `default_line_sense/0`, anything missing, malformed
+  or unknown following the default.
+  """
+  @spec resolve_line_sense(term()) :: line_sense()
+  def resolve_line_sense(stored),
+    do: Map.merge(@line_sense_defaults, line_sense_overrides(stored))
+
+  @doc """
   Check a line-sense update: a non-empty map with atom keys `:enabled` (a
   boolean) and/or `:threshold_dbfs` (an integer in −90..−20). Anything else,
   including an empty map, a struct, an unknown key or a float, is
@@ -667,10 +676,7 @@ defmodule UniversalProxy.Audio.Input.Store do
   defp resolve(cfg) do
     cfg
     |> normalize_pairings()
-    |> Map.put(
-      :line_sense,
-      Map.merge(@line_sense_defaults, line_sense_overrides(Map.get(cfg, :line_sense)))
-    )
+    |> Map.put(:line_sense, resolve_line_sense(Map.get(cfg, :line_sense)))
   end
 
   # Convert a row written before rc1 (one flat record) to the `pairings` list.

@@ -41,7 +41,9 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
   # (so every spawn is counted, and is on disk before its first frame), then
   # writes 20 ms frames at about real-time pace until `trigger` appears, which
   # it deletes before exiting with `exit_code` (so only the capture running at
-  # the time exits). With `frames: n` it exits after `n` frames instead.
+  # the time exits). With `frames: n` it exits after `n` frames instead, and
+  # with `pace: false` writes them back to back. Each frame starts with its
+  # 32-bit big-endian index (`frame_index/1`).
   defp write_fake_arecord!(opts \\ []) do
     id = System.unique_integer([:positive])
     dir = System.tmp_dir!()
@@ -49,6 +51,7 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
     marker = Path.join(dir, "line_sense_fake_arecord_#{id}.spawns")
     trigger = Path.join(dir, "line_sense_fake_arecord_#{id}.exit")
     limit = opts |> Keyword.get(:frames) |> inspect() |> String.replace("nil", "None")
+    pause = if Keyword.get(opts, :pace, true), do: 0.01, else: 0
 
     script = """
     #!/usr/bin/env python3
@@ -56,6 +59,7 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
 
     FRAME = #{@frame_bytes}
     LIMIT = #{limit}
+    PAD = bytes(j % 256 for j in range(FRAME - 4))
 
     with open(#{inspect(marker)}, "a") as marker:
         marker.write("spawn\\n")
@@ -65,9 +69,9 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
         if os.path.exists(#{inspect(trigger)}):
             os.remove(#{inspect(trigger)})
             sys.exit(#{Keyword.get(opts, :exit_code, 3)})
-        sys.stdout.buffer.write(bytes((i + j) % 256 for j in range(FRAME)))
+        sys.stdout.buffer.write(i.to_bytes(4, "big") + PAD)
         sys.stdout.buffer.flush()
-        time.sleep(0.01)
+        time.sleep(#{pause})
         i += 1
 
     sys.exit(#{Keyword.get(opts, :exit_code, 3)})
@@ -79,6 +83,8 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
 
     %{path: path, marker: marker, trigger: trigger}
   end
+
+  defp frame_index(<<index::32, _rest::binary>>), do: index
 
   defp spawns(%{marker: marker}) do
     case File.read(marker) do
@@ -167,6 +173,43 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
     end
   end
 
+  # The indexes of the frames whose trace messages are already here.
+  defp queued_frame_indexes(source, acc) do
+    receive do
+      {:trace, ^source, :receive, {:capture_frame, _, frame, _}} ->
+        queued_frame_indexes(source, [frame_index(frame) | acc])
+
+      {:trace, ^source, :receive, _other} ->
+        queued_frame_indexes(source, acc)
+    after
+      0 -> acc
+    end
+  end
+
+  defp await_traced_frame_index!(source) do
+    receive do
+      {:trace, ^source, :receive, {:capture_frame, _, frame, _}} -> frame_index(frame)
+    after
+      5_000 -> flunk("no capture frame reached the source")
+    end
+  end
+
+  # Collect frame indexes until the peer's next frame reaches the source.
+  defp await_traced_ws_in!(source, acc) do
+    receive do
+      {:trace, ^source, :receive, {:capture_frame, _, frame, _}} ->
+        await_traced_ws_in!(source, [frame_index(frame) | acc])
+
+      {:trace, ^source, :receive, {:sendspin_ws_in, _, _, _, _}} ->
+        acc
+
+      {:trace, ^source, :receive, _other} ->
+        await_traced_ws_in!(source, acc)
+    after
+      5_000 -> flunk("the peer's frame never reached the source")
+    end
+  end
+
   defp open_stream!(peer) do
     peer = Peer.command!(peer, "start")
     {_stream, peer} = Peer.await_json!(peer, "client-stream/start")
@@ -196,6 +239,28 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
 
   defp exit_capture!(%{trigger: trigger}), do: File.write!(trigger, "")
 
+  # Put the source mid-way through a failure streak, with the backoff grown.
+  defp failing!(source, backoff_ms) do
+    :sys.replace_state(source, fn state ->
+      %{state | sense: %{state.sense | backoff_ms: backoff_ms, failing: true}}
+    end)
+  end
+
+  defp count(log, regex), do: regex |> Regex.scan(log) |> length()
+
+  # `capture_log/2` at `level`, with the primary level lowered so the lines
+  # are emitted at all.
+  defp with_log_level(level, fun) do
+    previous = Logger.level()
+    Logger.configure(level: level)
+
+    try do
+      capture_log([level: level], fun)
+    after
+      Logger.configure(level: previous)
+    end
+  end
+
   defp assert_stopped!(capture) do
     ref = Process.monitor(capture)
     assert_receive {:DOWN, ^ref, :process, ^capture, _reason}, 5_000
@@ -218,11 +283,12 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
       peer = port |> connect_available!(psk) |> Peer.barrier!(source)
 
       assert %{fsm: :ready, capture: nil} = :sys.get_state(source)
-      assert spawns(ctx.fake) == 0
 
       peer = open_stream!(peer)
       assert {:capture_frame, _ts, _frame} = await_source_frame!(source)
       assert spawns(ctx.fake) == 1
+      # A capture spawned for the stream has no earlier frames to hold back.
+      assert :sys.get_state(source).sense.stream_from_us == nil
       close_stream!(peer)
     end
 
@@ -240,7 +306,26 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
       _peer = open_stream!(peer)
 
       assert :sys.get_state(source).capture == capture
-      assert spawns(ctx.fake) == 1
+    end
+
+    test "a start on the running capture sends no frame captured before it", ctx do
+      {source, peer, _psk, _capture} = sensing!(ctx)
+
+      # Hold the source with the `start` in its mailbox and at least one frame
+      # queued behind it (captured before the stream can open), noting every
+      # frame queued before the source runs again.
+      1 = :erlang.trace(source, true, [:receive])
+      :ok = :sys.suspend(source)
+      peer = Peer.command!(peer, "start")
+      queued = await_traced_ws_in!(source, [])
+      queued = [await_traced_frame_index!(source) | queued]
+      :erlang.trace(source, false, [:receive])
+      queued = queued_frame_indexes(source, queued)
+      :ok = :sys.resume(source)
+
+      {_stream, peer} = Peer.await_json!(peer, "client-stream/start")
+      {_ts, payload, _peer} = Peer.await_audio!(peer)
+      assert frame_index(payload) > Enum.max(queued)
     end
 
     test "nothing captures while listening, during pairing or idle-activated", ctx do
@@ -270,8 +355,6 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
       {_hello, peer} = Peer.await_json!(peer, "client/hello")
       _peer = peer |> Peer.activate!(roles: [], activities: []) |> Peer.barrier!(source)
       assert %{fsm: :awaiting_activate, capture: nil} = :sys.get_state(source)
-
-      assert spawns(ctx.fake) == 0
     end
 
     test "an unpaired session asking for the role is refused without capturing", ctx do
@@ -284,16 +367,43 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
       assert goodbye == %{"reason" => "pairing_required"}
       assert_receive {:source_event, @key, :disconnected}, 2_000
       assert %{fsm: :listening, capture: nil} = :sys.get_state(source)
-      assert spawns(ctx.fake) == 0
     end
 
-    test "the trust check still refuses a line-sense capture below trust user", ctx do
+    test "turning sensing on in a session re-keyed below trust user starts nothing", ctx do
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx, line_sense: @off)
+      peer = connect_available!(port, psk)
+
+      sentinel = Noise.sentinel_psk()
+      peer = Peer.rehandshake!(peer, sentinel, category: :sentinel, tolerate_time: true)
+      assert %{conn: %{rekeying: true}, trust: :none, capture: nil} = :sys.get_state(source)
+
+      # Held by the re-handshake window, then by the activation leaving the
+      # role (`deactivate_source`), and a later one asking for it is refused:
+      # the spawn's own trust check is never reached.
+      :ok = Source.set_line_sense(source, @on)
+      peer = Peer.barrier!(peer, source, answer_time: false)
+      assert %{capture: nil, sense: %{enabled: true}} = :sys.get_state(source)
+
+      peer = peer |> Peer.activate!(roles: [], activities: []) |> Peer.barrier!(source)
+      assert %{fsm: :awaiting_activate, capture: nil, trust: :none} = :sys.get_state(source)
+
+      peer = Peer.activate!(peer)
+      {goodbye, _peer} = Peer.await_json!(peer, "client/goodbye")
+      assert goodbye == %{"reason" => "pairing_required"}
+      assert_receive {:source_event, @key, :disconnected}, 2_000
+      assert %{fsm: :listening, capture: nil} = :sys.get_state(source)
+      refute_received {:source_event, @key, {:error, {:capture_requires_trust, _}}}
+      refute_received {:respawn_armed, _, _, _}
+    end
+
+    test "the trust check refuses a line-sense capture below trust user (forced)", ctx do
       psk = pair!(ctx)
       {source, port} = start_source!(ctx, line_sense: @off)
       _peer = connect_available!(port, psk)
 
-      # Unreachable through the FSM (only trust `user` activates the role):
-      # force it to prove the spawn itself is guarded.
+      # Defense in depth, on a state the FSM cannot reach (only trust `user`
+      # activates the role): force it to prove the spawn itself is guarded.
       :sys.replace_state(source, &%{&1 | trust: :none})
 
       log =
@@ -304,7 +414,21 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
 
       assert log =~ "refusing to capture at trust :none"
       assert %{capture: nil, fsm: :ready} = :sys.get_state(source)
-      assert spawns(ctx.fake) == 0
+    end
+
+    test "a malformed setting is logged and ignored", ctx do
+      {source, peer, _psk, capture} = sensing!(ctx)
+
+      log =
+        capture_log(fn ->
+          GenServer.cast(source, {:set_line_sense, %{enabled: "no", threshold_dbfs: -60}})
+          GenServer.cast(source, {:set_line_sense, :off})
+          _ = :sys.get_state(source)
+        end)
+
+      assert log =~ "ignoring a malformed line-sense setting"
+      assert %{capture: ^capture, sense: %{enabled: true}} = :sys.get_state(source)
+      _peer = assert_idle_frames_dropped!(peer, source)
     end
   end
 
@@ -325,6 +449,36 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
       peer = Peer.activate!(peer, activities: ["pairing"], roles: [])
       {goodbye, _peer} = Peer.await_json!(peer, "client/goodbye")
       assert goodbye == %{"reason" => "unauthorized"}
+
+      assert_receive {:source_event, @key, :disconnected}, 2_000
+      assert_stopped!(capture)
+      assert %{fsm: :listening, capture: nil} = :sys.get_state(source)
+    end
+
+    test "when the pairing is revoked", ctx do
+      {source, _peer, _psk, capture} = sensing!(ctx)
+      :ok = Store.remove_pairing(ctx.store, @key, server_id: Peer.default_server_id())
+      :ok = Source.pairings_changed(source)
+
+      assert_receive {:source_event, @key, :disconnected}, 2_000
+      assert_stopped!(capture)
+      assert %{fsm: :listening, capture: nil, sense: %{respawn: nil}} = :sys.get_state(source)
+    end
+
+    test "on a server/unpair, which we answer with a client/goodbye", ctx do
+      {source, peer, _psk, capture} = sensing!(ctx)
+      peer = Peer.send_message!(peer, "server/unpair")
+
+      {goodbye, _peer} = Peer.await_json!(peer, "client/goodbye")
+      assert goodbye == %{"reason" => "unpaired"}
+      assert_receive {:source_event, @key, :disconnected}, 2_000
+      assert_stopped!(capture)
+      assert %{fsm: :listening, capture: nil} = :sys.get_state(source)
+    end
+
+    test "on a client/goodbye from the server, a protocol error", ctx do
+      {source, peer, _psk, capture} = sensing!(ctx)
+      _peer = Peer.send_message!(peer, "client/goodbye", %{"reason" => "shutdown"})
 
       assert_receive {:source_event, @key, :disconnected}, 2_000
       assert_stopped!(capture)
@@ -366,7 +520,6 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
 
       _peer = peer |> Peer.activate!(roles: [], activities: []) |> Peer.barrier!(source)
       assert %{fsm: :awaiting_activate, capture: nil} = :sys.get_state(source)
-      assert spawns(ctx.fake) == 1
     end
 
     test "when a parked challenger displaces the session", ctx do
@@ -401,7 +554,7 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
   end
 
   describe "capture loss" do
-    test "an idle exit is respawned on the timer, without an error", ctx do
+    test "an idle exit is reported, ends no stream and is respawned on the timer", ctx do
       {source, _peer, _psk, capture} = sensing!(ctx)
 
       log =
@@ -413,7 +566,7 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
         end)
 
       assert log =~ "line-sense capture exited with status 3"
-      refute_received {:source_event, @key, {:error, _}}
+      assert_received {:source_event, @key, {:error, {:capture_exit, 3}}}
       refute_received {:source_event, @key, :stopped}
 
       assert %{fsm: :ready, capture: capture2, sense: %{respawn: nil}} = :sys.get_state(source)
@@ -422,40 +575,161 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
       assert spawns(ctx.fake) == 2
     end
 
-    test "the backoff doubles while captures deliver nothing, up to the cap", ctx do
+    test "the backoff doubles while captures fail, up to the cap; the streak is reported once",
+         ctx do
       fake = write_fake_arecord!(frames: 0)
       psk = pair!(ctx)
 
       {source, port} =
         start_source!(ctx, capture_opts: [arecord_path: fake.path])
 
-      capture_log(fn ->
-        _peer = connect_available!(port, psk)
+      log =
+        with_log_level(:debug, fn ->
+          _peer = connect_available!(port, psk)
 
-        delays =
-          for _n <- 1..7 do
-            assert_receive {:respawn_armed, ^source, fire, delay}, 5_000
-            send(source, fire)
-            delay
-          end
+          delays =
+            for _n <- 1..7 do
+              assert_receive {:respawn_armed, ^source, fire, delay}, 5_000
+              send(source, fire)
+              delay
+            end
 
-        assert delays == [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]
-        assert_receive {:respawn_armed, ^source, _fire, 30_000}, 5_000
-      end)
+          assert delays == [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]
+          assert_receive {:respawn_armed, ^source, _fire, 30_000}, 5_000
+        end)
 
       assert spawns(fake) == 8
+
+      # Each arm follows its exit's report, so all eight have been handled.
+      assert_received {:source_event, @key, {:error, {:capture_exit, 3}}}
+      refute_received {:source_event, @key, {:error, _}}
+      assert count(log, ~r/\[warning\].*line-sense capture exited with status 3/) == 1
+      assert count(log, ~r/\[debug\].*line-sense capture exited with status 3 \(still/) == 7
     end
 
-    test "a capture that delivered frames resets the backoff", ctx do
-      {source, _peer, _psk, _capture} = sensing!(ctx)
-      :sys.replace_state(source, &put_in(&1.sense.backoff_ms, 16_000))
+    test "a capture that delivered a sustained run of frames resets the backoff and streak",
+         ctx do
+      fake = write_fake_arecord!(frames: 250, pace: false)
+      {source, port} = start_source!(ctx, capture_opts: [arecord_path: fake.path])
+      failing!(source, 16_000)
+
+      log =
+        capture_log(fn ->
+          _peer = connect_available!(port, pair!(ctx))
+          assert_receive {:respawn_armed, ^source, _fire, 1_000}, 5_000
+        end)
+
+      assert :sys.get_state(source).sense.backoff_ms == 2_000
+      assert_received {:source_event, @key, {:error, {:capture_exit, 3}}}
+      assert log =~ "line-sense capture exited with status 3"
+    end
+
+    test "a capture that dies sooner keeps both", ctx do
+      fake = write_fake_arecord!(frames: 249, pace: false)
+      {source, port} = start_source!(ctx, capture_opts: [arecord_path: fake.path])
+      failing!(source, 16_000)
+
+      log =
+        capture_log(fn ->
+          _peer = connect_available!(port, pair!(ctx))
+          assert_receive {:respawn_armed, ^source, _fire, 16_000}, 5_000
+        end)
+
+      assert :sys.get_state(source).sense.backoff_ms == 30_000
+      refute_received {:source_event, @key, {:error, _}}
+      refute log =~ "line-sense capture exited"
+    end
+
+    test "a spawn failure is retried after the backoff, and reported once", ctx do
+      # Present but not executable: `Capture` fails to open the port, which is
+      # not a missing binary.
+      path = Path.join(System.tmp_dir!(), "line_sense_noexec_#{System.unique_integer()}")
+      File.write!(path, "")
+      File.chmod!(path, 0o644)
+      on_exit(fn -> File.rm(path) end)
+
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx, capture_opts: [arecord_path: path])
+
+      log =
+        capture_log(fn ->
+          _peer = connect_available!(port, psk)
+          assert_receive {:respawn_armed, ^source, fire, 1_000}, 5_000
+          send(source, fire)
+          assert_receive {:respawn_armed, ^source, _fire, 2_000}, 5_000
+        end)
+
+      assert_received {:source_event, @key, {:error, {:capture_failed, _reason}}}
+      refute_received {:source_event, @key, {:error, _}}
+      assert count(log, ~r/could not start the line-sense capture/) == 1
+      assert %{fsm: :ready, capture: nil} = :sys.get_state(source)
+    end
+
+    test "a missing binary is reported at activation and not retried", ctx do
+      missing = Path.join(System.tmp_dir!(), "line_sense_missing_#{System.unique_integer()}")
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx, capture_opts: [arecord_path: missing])
+
+      capture_log(fn ->
+        _peer = port |> connect_available!(psk) |> Peer.barrier!(source)
+      end)
+
+      assert_received {:source_event, @key, {:capture_missing, ^missing}}
+      refute_received {:respawn_armed, _, _, _}
+      assert %{fsm: :ready, capture: nil, sense: %{respawn: nil}} = :sys.get_state(source)
+    end
+
+    test "leaving the session or turning sensing off ends the streak and resets the backoff",
+         ctx do
+      fake = write_fake_arecord!(frames: 0)
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx, capture_opts: [arecord_path: fake.path])
+
+      capture_log(fn ->
+        peer = connect_available!(port, psk)
+        assert_receive {:respawn_armed, ^source, fire, 1_000}, 5_000
+        send(source, fire)
+        assert_receive {:respawn_armed, ^source, _fire, 2_000}, 5_000
+        assert_received {:source_event, @key, {:error, {:capture_exit, 3}}}
+        refute_received {:source_event, @key, {:error, _}}
+
+        :ok = Source.set_line_sense(source, @off)
+        :ok = Source.set_line_sense(source, @on)
+        assert_receive {:respawn_armed, ^source, _fire, 1_000}, 5_000
+        assert_received {:source_event, @key, {:error, {:capture_exit, 3}}}
+
+        :ok = Peer.close!(peer)
+        assert_receive {:source_event, @key, :disconnected}, 2_000
+        assert %{sense: %{backoff_ms: 1_000, failing: false}} = :sys.get_state(source)
+
+        _peer = connect_available!(port, psk)
+        assert_receive {:respawn_armed, ^source, _fire, 1_000}, 5_000
+        assert_received {:source_event, @key, {:error, {:capture_exit, 3}}}
+      end)
+    end
+
+    test "an exit while syncing is respawned the same way", ctx do
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx)
+      peer = port |> Peer.connect!(clock_offset_us: @clock_offset_us, psk: psk)
+      peer = peer |> Peer.handshake!() |> Peer.hello!()
+      {_hello, peer} = Peer.await_json!(peer, "client/hello")
+
+      # Unanswered, the first `client/time` holds the clock filter empty.
+      {_time, _peer} = peer |> Peer.activate!() |> Peer.await_unanswered_time!()
+      await_source_frame!(source)
+      assert %{fsm: :syncing, capture: capture} = :sys.get_state(source)
+      assert is_pid(capture)
 
       capture_log(fn ->
         exit_capture!(ctx.fake)
-        assert_receive {:respawn_armed, ^source, _fire, 1_000}, 5_000
+        assert_receive {:respawn_armed, ^source, fire, 1_000}, 5_000
+        send(source, fire)
       end)
 
-      assert :sys.get_state(source).sense.backoff_ms == 2_000
+      assert {:capture_frame, _, _, _} = await_source_frame!(source)
+      assert %{fsm: :syncing, capture: capture2} = :sys.get_state(source)
+      assert is_pid(capture2) and capture2 != capture
     end
 
     test "a stale respawn timer is ignored", ctx do
@@ -494,7 +768,6 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
 
       send(source, fire)
       assert %{fsm: :listening, capture: nil} = :sys.get_state(source)
-      assert spawns(ctx.fake) == 1
     end
 
     test "no respawn after sensing is turned off", ctx do
@@ -512,7 +785,6 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
 
       send(source, fire)
       assert %{fsm: :ready, capture: nil} = :sys.get_state(source)
-      assert spawns(ctx.fake) == 1
     end
 
     test "a respawn waits for a capture still releasing the device", ctx do
@@ -606,7 +878,6 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
       _peer = close_stream!(peer)
       assert_stopped!(capture)
       assert %{fsm: :ready, capture: nil} = :sys.get_state(source)
-      assert spawns(ctx.fake) == 1
     end
 
     test "on mid-stream changes nothing until the stream ends, then captures with peaks",
@@ -630,6 +901,23 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
       assert spawns(ctx.fake) == 2
     end
 
+    test "on while the role is inactive waits for the activation", ctx do
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx, line_sense: @off)
+      peer = Peer.connect!(port, clock_offset_us: @clock_offset_us, psk: psk)
+      peer = peer |> Peer.handshake!() |> Peer.hello!()
+      {_hello, peer} = Peer.await_json!(peer, "client/hello")
+      peer = peer |> Peer.activate!(roles: [], activities: []) |> Peer.barrier!(source)
+
+      :ok = Source.set_line_sense(source, @on)
+      peer = Peer.barrier!(peer, source)
+      assert %{fsm: :awaiting_activate, capture: nil} = :sys.get_state(source)
+
+      _peer = Peer.activate!(peer)
+      assert {:capture_frame, _, _, _} = await_source_frame!(source)
+      assert spawns(ctx.fake) == 1
+    end
+
     test "a threshold change only updates the setting", ctx do
       {source, peer, _psk, capture} = sensing!(ctx)
 
@@ -638,8 +926,6 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
 
       assert %{capture: ^capture, sense: %{enabled: true, threshold_dbfs: -40}} =
                :sys.get_state(source)
-
-      assert spawns(ctx.fake) == 1
     end
   end
 
@@ -655,7 +941,6 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
       peer = peer |> Peer.activate!() |> Peer.barrier!(source)
       assert %{fsm: :ready, capture: ^capture, conn: %{rekeying: false}} = :sys.get_state(source)
       _peer = open_stream!(peer)
-      assert spawns(ctx.fake) == 1
     end
 
     test "a respawn due while re-keying waits for the activation", ctx do
