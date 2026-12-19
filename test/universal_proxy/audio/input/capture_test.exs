@@ -10,6 +10,8 @@ defmodule UniversalProxy.Audio.Input.CaptureTest do
   # 20 ms @ 48 kHz/S16/stereo: matches Capture's private frame_duration_us/1
   # for @default_frame_bytes (3_840 * 1_000_000 / (48_000 * 2 * 2)).
   @frame_duration_us 20_000
+  # Upper bound for a message that includes fake-script (python) startup.
+  @await_ms 5_000
 
   # Writes a tiny Python script standing in for `arecord`: it emits
   # `chunks` (a list of byte counts) as successive stdout writes —
@@ -86,15 +88,75 @@ defmodule UniversalProxy.Audio.Input.CaptureTest do
   end
 
   # Collects `:capture_frame` messages (each tagged with its arrival
-  # timestamp) until `:capture_exit` arrives, then returns both.
-  defp drain_until_exit(timeout \\ 2_000), do: drain_until_exit([], timeout)
+  # timestamp) until `pid`'s `:capture_exit` arrives, then returns both.
+  # Only the 3-element (no `:peak`) frame shape is collected, so a frame
+  # in any other shape is left unmatched and the drain times out.
+  defp drain_until_exit(pid, timeout \\ 2_000), do: drain_until_exit(pid, [], timeout)
 
-  defp drain_until_exit(frames, timeout) do
+  defp drain_until_exit(pid, frames, timeout) do
     receive do
-      {:capture_frame, ts_us, frame} -> drain_until_exit([{ts_us, frame} | frames], timeout)
-      {:capture_exit, status} -> {Enum.reverse(frames), status}
+      {:capture_frame, ts_us, frame} -> drain_until_exit(pid, [{ts_us, frame} | frames], timeout)
+      {:capture_exit, ^pid, status} -> {Enum.reverse(frames), status}
     after
-      timeout -> flunk("timed out waiting for :capture_exit")
+      timeout -> flunk("timed out waiting for :capture_exit from #{inspect(pid)}")
+    end
+  end
+
+  # Writes a fake `arecord` that emits each binary in `writes` as its own
+  # flushed stdout write (followed by `sleep_s`, so writes tend to land as
+  # separate Port arrivals), then exits with `exit_code` — or, with
+  # `hold: true`, stays alive until killed.
+  defp write_fake_pcm!(writes, opts \\ []) do
+    exit_code = Keyword.get(opts, :exit_code, 0)
+    sleep_s = Keyword.get(opts, :sleep_s, 0.0)
+    hold = if Keyword.get(opts, :hold, false), do: "True", else: "False"
+
+    path =
+      Path.join(
+        System.tmp_dir!(),
+        "capture_fake_pcm_#{System.unique_integer([:positive])}.py"
+      )
+
+    writes_literal = "[" <> Enum.map_join(writes, ", ", &~s|"#{Base.encode16(&1)}"|) <> "]"
+
+    script = """
+    #!/usr/bin/env python3
+    import sys, time
+
+    WRITES = #{writes_literal}
+
+    for chunk in WRITES:
+        sys.stdout.buffer.write(bytes.fromhex(chunk))
+        sys.stdout.buffer.flush()
+        if #{sleep_s} > 0:
+            time.sleep(#{sleep_s})
+
+    if #{hold}:
+        time.sleep(60)
+
+    sys.exit(#{exit_code})
+    """
+
+    File.write!(path, script)
+    File.chmod!(path, 0o755)
+    on_exit(fn -> File.rm(path) end)
+
+    path
+  end
+
+  # Interleaved S16LE samples.
+  defp pcm(samples), do: for(s <- samples, into: <<>>, do: <<s::signed-little-16>>)
+
+  # Every `:capture_frame` message, whatever its shape, until `pid`'s exit.
+  defp frame_messages_until_exit(pid, acc \\ []) do
+    receive do
+      message when is_tuple(message) and elem(message, 0) == :capture_frame ->
+        frame_messages_until_exit(pid, [message | acc])
+
+      {:capture_exit, ^pid, status} ->
+        {Enum.reverse(acc), status}
+    after
+      @await_ms -> flunk("timed out waiting for :capture_exit from #{inspect(pid)}")
     end
   end
 
@@ -106,9 +168,9 @@ defmodule UniversalProxy.Audio.Input.CaptureTest do
 
     test "delivers exact frame_bytes-sized frames with correct content" do
       path = write_fake_capture!([@default_frame_bytes * 2])
-      _pid = start_capture!(arecord_path: path)
+      pid = start_capture!(arecord_path: path)
 
-      {frames, status} = drain_until_exit()
+      {frames, status} = drain_until_exit(pid)
 
       assert status == 0
       assert length(frames) == 2
@@ -126,9 +188,9 @@ defmodule UniversalProxy.Audio.Input.CaptureTest do
       # back-dated by one frame_duration_us (20_000 for the default
       # frame_bytes) rather than sharing the same stamp.
       path = write_fake_capture!([@default_frame_bytes * 2])
-      _pid = start_capture!(arecord_path: path)
+      pid = start_capture!(arecord_path: path)
 
-      {frames, _status} = drain_until_exit()
+      {frames, _status} = drain_until_exit(pid)
 
       assert [{ts_1, _}, {ts_2, _}] = frames
       assert ts_2 - ts_1 == @frame_duration_us
@@ -146,9 +208,9 @@ defmodule UniversalProxy.Audio.Input.CaptureTest do
       frame_duration_us = 1_250
 
       path = write_fake_capture!([frame_bytes * 3])
-      _pid = start_capture!(arecord_path: path, frame_bytes: frame_bytes)
+      pid = start_capture!(arecord_path: path, frame_bytes: frame_bytes)
 
-      {frames, _status} = drain_until_exit()
+      {frames, _status} = drain_until_exit(pid)
 
       assert [{ts_1, _}, {ts_2, _}, {ts_3, _}] = frames
       assert ts_2 - ts_1 == frame_duration_us
@@ -157,9 +219,9 @@ defmodule UniversalProxy.Audio.Input.CaptureTest do
 
     test "produces non-decreasing timestamps across separate port arrivals" do
       path = write_fake_capture!([@default_frame_bytes, @default_frame_bytes], 0, 0.05)
-      _pid = start_capture!(arecord_path: path)
+      pid = start_capture!(arecord_path: path)
 
-      {frames, status} = drain_until_exit(3_000)
+      {frames, status} = drain_until_exit(pid, 3_000)
 
       assert status == 0
       assert [{ts_1, _}, {ts_2, _}] = frames
@@ -172,9 +234,9 @@ defmodule UniversalProxy.Audio.Input.CaptureTest do
       # before it completes a frame). Sleep between writes forces two
       # separate arrivals so the split lands mid-frame.
       path = write_fake_capture!([1_000, 5_000], 3, 0.05)
-      _pid = start_capture!(arecord_path: path)
+      pid = start_capture!(arecord_path: path)
 
-      {frames, status} = drain_until_exit()
+      {frames, status} = drain_until_exit(pid)
 
       assert status == 3
       assert [{_ts, frame}] = frames
@@ -191,9 +253,9 @@ defmodule UniversalProxy.Audio.Input.CaptureTest do
       # multiple of 4), independent of how the raw stream was chunked.
       chunks = List.duplicate(101, 40)
       path = write_fake_capture!(chunks, 0, 0.002)
-      _pid = start_capture!(arecord_path: path)
+      pid = start_capture!(arecord_path: path)
 
-      {frames, status} = drain_until_exit(3_000)
+      {frames, status} = drain_until_exit(pid, 3_000)
 
       assert status == 0
       assert [{_ts, frame}] = frames
@@ -202,9 +264,9 @@ defmodule UniversalProxy.Audio.Input.CaptureTest do
 
     test "supports a custom :frame_bytes size" do
       path = write_fake_capture!([250])
-      _pid = start_capture!(arecord_path: path, frame_bytes: 100)
+      pid = start_capture!(arecord_path: path, frame_bytes: 100)
 
-      {frames, status} = drain_until_exit()
+      {frames, status} = drain_until_exit(pid)
 
       assert status == 0
       assert length(frames) == 2
@@ -220,9 +282,9 @@ defmodule UniversalProxy.Audio.Input.CaptureTest do
 
     test "propagates the exit status with no frames when no data is written" do
       path = write_fake_capture!([], 7)
-      _pid = start_capture!(arecord_path: path)
+      pid = start_capture!(arecord_path: path)
 
-      {frames, status} = drain_until_exit()
+      {frames, status} = drain_until_exit(pid)
 
       assert frames == []
       assert status == 7
@@ -230,12 +292,136 @@ defmodule UniversalProxy.Audio.Input.CaptureTest do
 
     test "propagates a nonzero exit status alongside any complete frames" do
       path = write_fake_capture!([@default_frame_bytes], 9)
-      _pid = start_capture!(arecord_path: path)
+      pid = start_capture!(arecord_path: path)
 
-      {frames, status} = drain_until_exit()
+      {frames, status} = drain_until_exit(pid)
 
       assert length(frames) == 1
       assert status == 9
+    end
+  end
+
+  describe "exit message" do
+    @describetag :python3
+
+    test "a normal exit is tagged with the capture's pid" do
+      pid = start_capture!(arecord_path: write_fake_capture!([], 0))
+      assert_receive {:capture_exit, ^pid, 0}, @await_ms
+    end
+
+    test "a non-zero exit is tagged with the capture's pid" do
+      pid = start_capture!(arecord_path: write_fake_capture!([], 5))
+      assert_receive {:capture_exit, ^pid, 5}, @await_ms
+    end
+
+    test "arecord stopped by a signal is reported with the capture's pid" do
+      pid =
+        start_capture!(arecord_path: write_fake_pcm!([pcm([1, 2])], hold: true), frame_bytes: 4)
+
+      # The first frame proves arecord is up before it is signalled.
+      assert_receive {:capture_frame, _ts, _frame}, @await_ms
+
+      os_pid = :sys.get_state(pid).os_pid
+      {_, 0} = System.cmd("kill", ["-TERM", Integer.to_string(os_pid)])
+
+      # 128 + SIGTERM (15).
+      assert_receive {:capture_exit, ^pid, 143}, @await_ms
+    end
+
+    test "stop/1 sends no capture_exit" do
+      pid =
+        start_capture!(arecord_path: write_fake_pcm!([pcm([1, 2])], hold: true), frame_bytes: 4)
+
+      assert_receive {:capture_frame, _ts, _frame}, @await_ms
+      mon = Process.monitor(pid)
+
+      :ok = Capture.stop(pid)
+
+      # The capture's own messages to us precede its DOWN, so once DOWN is
+      # here any capture_exit it sent would be too.
+      assert_receive {:DOWN, ^mon, :process, ^pid, :normal}, @await_ms
+      refute_received {:capture_exit, _, _}
+    end
+  end
+
+  describe ":peak option" do
+    @describetag :python3
+
+    # 8-byte frames (two stereo sample pairs) with known peaks, then 3
+    # trailing bytes that never complete a frame. The trailing partial
+    # holds the loudest sample in the stream, and shares the last arrival
+    # with the tail of frame 3 and all of frame 4, so a peak taken over
+    # anything but the emitted frame's own bytes reads 32_767.
+    @frames [
+      {[0, 0, 1_234, 0], 1_234},
+      {[0, -32_768, 0, 0], 32_768},
+      {[5, -7, 3, 0], 7},
+      {[0, 0, 0, 0], 0}
+    ]
+
+    defp peak_stream do
+      frames = Enum.map(@frames, fn {samples, _peak} -> pcm(samples) end)
+      stream = IO.iodata_to_binary(frames) <> pcm([32_767]) <> <<0>>
+      <<a::binary-size(5), b::binary-size(13), c::binary>> = stream
+      {frames, [a, b, c]}
+    end
+
+    test "each frame carries the peak of exactly its own bytes" do
+      {frames, writes} = peak_stream()
+      path = write_fake_pcm!(writes, sleep_s: 0.02)
+      pid = start_capture!(arecord_path: path, frame_bytes: 8, peak: true)
+
+      {messages, status} = frame_messages_until_exit(pid)
+
+      assert status == 0
+      expected_peaks = Enum.map(@frames, fn {_samples, peak} -> peak end)
+
+      assert [{:capture_frame, _, _, _} | _] = messages
+      assert Enum.map(messages, fn {:capture_frame, _ts, frame, _peak} -> frame end) == frames
+
+      assert Enum.map(messages, fn {:capture_frame, _ts, _frame, peak} -> peak end) ==
+               expected_peaks
+    end
+
+    test "without :peak the same stream yields 3-element frames" do
+      {frames, writes} = peak_stream()
+      path = write_fake_pcm!(writes, sleep_s: 0.02)
+      pid = start_capture!(arecord_path: path, frame_bytes: 8)
+
+      {messages, status} = frame_messages_until_exit(pid)
+
+      assert status == 0
+      assert Enum.map(messages, &tuple_size/1) == [3, 3, 3, 3]
+      assert Enum.map(messages, fn {:capture_frame, _ts, frame} -> frame end) == frames
+    end
+
+    test "peaks default-size frames" do
+      silence = div(@default_frame_bytes, 2) - 1
+      click = pcm(List.duplicate(0, silence) ++ [1_234])
+      floor = pcm([-32_768 | List.duplicate(0, silence)])
+      pid = start_capture!(arecord_path: write_fake_pcm!([click <> floor]), peak: true)
+
+      assert_receive {:capture_frame, _, ^click, 1_234}, @await_ms
+      assert_receive {:capture_frame, _, ^floor, 32_768}, @await_ms
+      assert_receive {:capture_exit, ^pid, 0}, @await_ms
+    end
+
+    for bad <- [1, nil, "true"] do
+      test "a non-boolean :peak (#{inspect(bad)}) is rejected at start" do
+        Process.flag(:trap_exit, true)
+
+        {result, _log} =
+          ExUnit.CaptureLog.with_log(fn ->
+            Capture.start_link(
+              alsa_device: "plughw:1,0",
+              subscriber: self(),
+              arecord_path: "/bin/true",
+              peak: unquote(bad)
+            )
+          end)
+
+        assert {:error, {%ArgumentError{}, _stacktrace}} = result
+      end
     end
   end
 
@@ -293,9 +479,9 @@ defmodule UniversalProxy.Audio.Input.CaptureTest do
 
     test "overrides the built-in argv, proving argv reaches the child process" do
       path = write_fake_capture!([])
-      _pid = start_capture!(arecord_path: path, args: ["--test-exit-code", "42"])
+      pid = start_capture!(arecord_path: path, args: ["--test-exit-code", "42"])
 
-      {frames, status} = drain_until_exit()
+      {frames, status} = drain_until_exit(pid)
 
       assert frames == []
       assert status == 42
@@ -303,9 +489,9 @@ defmodule UniversalProxy.Audio.Input.CaptureTest do
 
     test "default argv (no :args override) still runs the fake script normally" do
       path = write_fake_capture!([@default_frame_bytes], 0)
-      _pid = start_capture!(arecord_path: path)
+      pid = start_capture!(arecord_path: path)
 
-      {frames, status} = drain_until_exit()
+      {frames, status} = drain_until_exit(pid)
 
       assert length(frames) == 1
       assert status == 0

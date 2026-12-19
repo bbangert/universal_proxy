@@ -981,25 +981,25 @@ defmodule UniversalProxy.Audio.Input.Source do
   # open stream, and nothing but the handshake may go out while re-keying.
   def handle_info({:capture_frame, _ts_us, _frame}, state), do: {:noreply, state}
 
-  # `{:capture_exit, _}` carries no pid, but a capture sends it before its own
-  # `{:EXIT, _}`, so with no current capture it can only come from one we
-  # already asked to stop — whose exit is no news and must not cancel a start
-  # deferred behind it.
-  def handle_info({:capture_exit, status}, %{capture: nil} = state) do
-    Logger.debug(
-      "Audio.Input.Source #{inspect(state.key)} stopping capture exited with status #{status}"
-    )
-
-    {:noreply, state}
-  end
-
-  def handle_info({:capture_exit, status}, state) do
+  def handle_info({:capture_exit, pid, status}, %{capture: pid} = state) when is_pid(pid) do
     Logger.warning(
       "Audio.Input.Source #{inspect(state.key)} capture exited with status #{status}"
     )
 
     notify(state, {:error, {:capture_exit, status}})
     {:noreply, end_stream(%{state | capture: nil})}
+  end
+
+  # From a capture that is no longer the current one — one we already asked to
+  # stop, or one since replaced. Its exit is no news and must not end the
+  # current stream or cancel a start deferred behind it.
+  def handle_info({:capture_exit, pid, status}, state) do
+    Logger.debug(
+      "Audio.Input.Source #{inspect(state.key)} stale capture #{inspect(pid)} exited " <>
+        "with status #{status}"
+    )
+
+    {:noreply, state}
   end
 
   # `Capture` is linked (it stops itself after reporting `:capture_exit`), so
