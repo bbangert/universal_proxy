@@ -93,10 +93,28 @@ defmodule UniversalProxy.Audio.Input.ServerTest do
       {:noreply, state}
     end
 
+    # Anything else the server sends a source is recorded too, so a test can
+    # show that nothing was sent.
+    def handle_cast(msg, state) do
+      record({:unexpected_cast, state.key, msg})
+      {:noreply, state}
+    end
+
     @impl true
     def handle_call({:emit, event}, _from, state) do
       send(state.owner, {:source_event, state.key, event})
       {:reply, :ok, state}
+    end
+
+    def handle_call(msg, _from, state) do
+      record({:unexpected_call, state.key, msg})
+      {:reply, :ok, state}
+    end
+
+    @impl true
+    def handle_info(msg, state) do
+      record({:unexpected_info, state.key, msg})
+      {:noreply, state}
     end
 
     @impl true
@@ -215,9 +233,44 @@ defmodule UniversalProxy.Audio.Input.ServerTest do
     input
   end
 
+  # Also waits for the source's `{:listener_bound, _}` to have been handled.
+  defp add_bound_usb_card!(server) do
+    input = add_usb_card!(server)
+    assert_receive {:input_state, @usb_key, %{status: :waiting}}
+    input
+  end
+
   defp source_pid(sup) do
     [{_, pid, _, _}] = DynamicSupervisor.which_children(sup)
     pid
+  end
+
+  # The row exactly as stored in DETS, defaults unresolved.
+  defp raw_row!(key) do
+    [{^key, raw}] = :dets.lookup(@store_table, key)
+    raw
+  end
+
+  defp server_id(n), do: Base.url_encode64(<<n::256>>, padding: false)
+
+  # A second Server on the same store, as after a reboot; it seeds every
+  # enumerated input again.
+  defp reboot_server!(store) do
+    server =
+      start_supervised!(
+        {Server,
+         name: nil,
+         store: store,
+         enumerate_module: EnumerateStub,
+         start_timer: false,
+         source_supervisor: nil,
+         mdns_module: nil},
+        id: :reboot_server
+      )
+
+    EnumerateStub.set(%{@usb_key => @usb_info})
+    :ok = Server.check_now(server)
+    server
   end
 
   describe "convergence: add" do
@@ -389,6 +442,163 @@ defmodule UniversalProxy.Audio.Input.ServerTest do
       assert {:ok, "SP:0" <> _ = token} = Server.pairing_token(server, @usb_key)
       assert {:ok, ^token} = Store.pairing_token(store, @usb_key)
       refute Map.has_key?(hd(Server.list_inputs(server)), :pairing_psk)
+    end
+  end
+
+  describe "line sense" do
+    test "an input carries the default setting", %{server: server} do
+      input = add_usb_card!(server)
+
+      assert input.line_sense == %{enabled: true, threshold_dbfs: -60}
+      assert [%{line_sense: %{enabled: true, threshold_dbfs: -60}}] = Server.list_inputs(server)
+      assert {:ok, %{line_sense: %{enabled: true}}} = Server.get_input(server, @usb_key)
+    end
+
+    test "set_line_sense/3 persists, merges and publishes the new value", %{
+      server: server,
+      store: store
+    } do
+      add_usb_card!(server)
+
+      assert :ok = Server.set_line_sense(server, @usb_key, %{enabled: false})
+
+      assert_receive {:input_state, @usb_key,
+                      %{line_sense: %{enabled: false, threshold_dbfs: -60}}}
+
+      assert :ok = Server.set_line_sense(server, @usb_key, %{threshold_dbfs: -42})
+
+      assert_receive {:input_state, @usb_key,
+                      %{line_sense: %{enabled: false, threshold_dbfs: -42}}}
+
+      expected = %{enabled: false, threshold_dbfs: -42}
+      assert [%{line_sense: ^expected}] = Server.list_inputs(server)
+      assert {:ok, %{line_sense: ^expected}} = Server.get_input(server, @usb_key)
+      assert {:ok, %{line_sense: ^expected}} = Store.get_config(store, @usb_key)
+
+      # One copy: the input row, not a cached one in the live state.
+      refute Map.has_key?(
+               Map.get(:sys.get_state(server).connection_state, @usb_key, %{}),
+               :line_sense
+             )
+    end
+
+    test "the setting survives a re-detection after an unplug", %{server: server} do
+      add_usb_card!(server)
+      :ok = Server.set_line_sense(server, @usb_key, %{threshold_dbfs: -88})
+
+      EnumerateStub.set(%{})
+      :ok = Server.check_now(server)
+      assert_receive {:sendspin_input_removed, %{key: @usb_key}}
+
+      assert add_usb_card!(server).line_sense == %{enabled: true, threshold_dbfs: -88}
+    end
+
+    test "rejects invalid attrs and unknown inputs, changing nothing", %{
+      server: server,
+      store: store,
+      source_sup: sup
+    } do
+      assert Server.set_line_sense(server, @usb_key, %{enabled: false}) == {:error, :unavailable}
+      assert Store.get_config(store, @usb_key) == :error
+
+      add_bound_usb_card!(server)
+      raw_before = raw_row!(@usb_key)
+
+      for attrs <- [
+            %{threshold_dbfs: -19},
+            %{threshold_dbfs: -91},
+            %{},
+            %{enabled: "no"},
+            %URI{},
+            MapSet.new(),
+            ~D[2026-01-01]
+          ] do
+        assert Server.set_line_sense(server, @usb_key, attrs) == {:error, :invalid_line_sense}
+      end
+
+      # A round trip through the server, so any broadcast it made is here.
+      assert [%{line_sense: %{enabled: true, threshold_dbfs: -60}}] = Server.list_inputs(server)
+      refute_received {:input_state, @usb_key, _}
+
+      assert {:ok, %{line_sense: %{enabled: true, threshold_dbfs: -60}}} =
+               Store.get_config(store, @usb_key)
+
+      assert raw_row!(@usb_key) == raw_before
+
+      # Barrier: something the server does send the source, then a synchronous
+      # round trip to the source, so everything sent before it is recorded.
+      :ok = Server.regenerate_pairing_token(server, @usb_key)
+      _ = :sys.get_state(source_pid(sup))
+
+      assert [{:started, @usb_key, _, _}, {:pairings_changed, @usb_key}] =
+               SourceStubCalls.calls()
+    end
+
+    test "boot seeding stores no default and keeps the user's overrides", %{
+      server: server,
+      store: store
+    } do
+      add_usb_card!(server)
+      refute Map.has_key?(raw_row!(@usb_key), :line_sense)
+
+      :ok = Server.set_line_sense(server, @usb_key, %{threshold_dbfs: -50})
+      assert raw_row!(@usb_key).line_sense == %{threshold_dbfs: -50}
+
+      :ok = Store.save_pairing(store, @usb_key, %{psk: <<11::256>>, server_id: server_id(1)})
+      raw_before = raw_row!(@usb_key)
+
+      # A fresh Server simulates a reboot: the row is seeded again.
+      reboot_server!(store)
+      assert_receive {:sendspin_input_added, %{line_sense: line_sense}}
+
+      assert raw_row!(@usb_key) == raw_before
+      assert raw_before.line_sense == %{threshold_dbfs: -50}
+      # The unset field follows the (re-tunable) default.
+      assert line_sense == %{Store.default_line_sense() | threshold_dbfs: -50}
+    end
+
+    test "boot seeding leaves a paired row with no setting byte-identical", %{store: store} do
+      :ok = Store.save_config(store, @usb_key, %{friendly_name: "Turntable"})
+      :ok = Store.save_pairing(store, @usb_key, %{psk: <<11::256>>, server_id: server_id(1)})
+      {:ok, _} = Store.ensure_client_keypair(store, @usb_key)
+      {:ok, _} = Store.ensure_pairing_psk(store, @usb_key)
+      raw_before = raw_row!(@usb_key)
+      refute Map.has_key?(raw_before, :line_sense)
+
+      reboot_server!(store)
+      assert_receive {:sendspin_input_added, %{line_sense: line_sense}}
+
+      assert raw_row!(@usb_key) == raw_before
+      assert line_sense == Store.default_line_sense()
+    end
+
+    test "a store that is down is :unavailable", %{server: server} do
+      add_usb_card!(server)
+      :ok = stop_supervised(:store)
+
+      assert Server.set_line_sense(server, @usb_key, %{enabled: false}) == {:error, :unavailable}
+      assert [%{line_sense: %{enabled: true}}] = Server.list_inputs(server)
+    end
+
+    test "neither restarts nor messages the source", %{server: server, source_sup: sup} do
+      add_bound_usb_card!(server)
+      source = source_pid(sup)
+      mdns_before = MdnsStub.calls()
+      assert [{:started, @usb_key, _, _}] = SourceStubCalls.calls()
+
+      assert :ok = Server.set_line_sense(server, @usb_key, %{enabled: false, threshold_dbfs: -30})
+      assert_receive {:input_state, @usb_key, %{line_sense: %{enabled: false}}}
+
+      # Barrier: something the server does send the source, then a synchronous
+      # round trip to the source, so everything sent before it is recorded.
+      :ok = Server.regenerate_pairing_token(server, @usb_key)
+      _ = :sys.get_state(source)
+
+      assert [{:started, @usb_key, _, _}, {:pairings_changed, @usb_key}] =
+               SourceStubCalls.calls()
+
+      assert source_pid(sup) == source
+      assert MdnsStub.calls() == mdns_before
     end
   end
 
@@ -1003,8 +1213,49 @@ defmodule UniversalProxy.Audio.Input.ServerTest do
       assert Input.pairing_token(@usb_key) == {:error, :unavailable}
       assert Input.unpair(@usb_key, :all) == {:error, :unavailable}
       assert Input.regenerate_pairing_token(@usb_key) == {:error, :unavailable}
+      assert Input.set_line_sense(@usb_key, %{enabled: false}) == {:error, :unavailable}
+      # Validation runs before the server is asked.
+      assert Input.set_line_sense(@usb_key, %{enabled: nil}) == {:error, :invalid_line_sense}
+
+      for attrs <- [%URI{}, MapSet.new(), ~D[2026-01-01]] do
+        assert Input.set_line_sense(@usb_key, attrs) == {:error, :invalid_line_sense}
+      end
+
       assert Input.allow_pairing(@usb_key) == :ok
       assert Input.cancel_pairing(@usb_key) == :ok
+    end
+
+    test "set_line_sense/2 reaches a live server", %{store: store} do
+      :ok = Supervisor.terminate_child(UniversalProxy.Supervisor, Input.Supervisor)
+
+      on_exit(fn ->
+        Supervisor.restart_child(UniversalProxy.Supervisor, Input.Supervisor)
+      end)
+
+      start_supervised!(
+        {Server,
+         store: store,
+         enumerate_module: EnumerateStub,
+         start_timer: false,
+         source_supervisor: nil,
+         mdns_module: nil},
+        id: :facade_server
+      )
+
+      EnumerateStub.set(%{@usb_key => @usb_info})
+      :ok = Input.check_now()
+      assert_receive {:sendspin_input_added, %{key: @usb_key}}
+
+      assert Input.set_line_sense(@usb_key, %{enabled: false}) == :ok
+      assert_receive {:input_state, @usb_key, %{line_sense: %{enabled: false}}}
+      assert {:ok, %{line_sense: %{enabled: false}}} = Input.get_input(@usb_key)
+      assert raw_row!(@usb_key).line_sense == %{enabled: false}
+
+      for attrs <- [%URI{}, MapSet.new(), ~D[2026-01-01]] do
+        assert Input.set_line_sense(@usb_key, attrs) == {:error, :invalid_line_sense}
+      end
+
+      assert raw_row!(@usb_key).line_sense == %{enabled: false}
     end
 
     test "a cancel the input server did not answer in time is an error, not :ok" do
