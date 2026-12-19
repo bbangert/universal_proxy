@@ -52,7 +52,8 @@ defmodule UniversalProxy.Audio.Input.Source do
       :streaming            capture running, audio frames going out
       :degraded             connected and active, but capture cannot start
                             (no arecord binary / spawn failure); every start
-                            is declined
+                            is declined (until line sensing is turned on,
+                            after a spawn failure)
 
   Exactly one MA connection at a time. A second inbound connection
   **replaces** the first (see "Protocol decisions" below).
@@ -181,9 +182,17 @@ defmodule UniversalProxy.Audio.Input.Source do
   the trust check in front of every spawn still applies) and survives
   `stop`/`start`: a `stop` only sends `client-stream/end`, and a `start` with
   the capture running opens the stream at once. That stream carries only
-  frames captured after it opened: ones stamped earlier (still queued when
-  the `start` arrived) are dropped. Frames reaching us outside `:streaming`
-  are dropped, as before. Every path that leaves the active session
+  audio read after it opened: the `start` asks the capture for a sync
+  boundary (`Capture.sync/2`) and every frame before its
+  `{:capture_synced, pid, ref}` reply is dropped, whether it was queued
+  here or still inside the capture process (see "Sync boundary" in
+  `Capture`'s moduledoc, which also bounds the audio the boundary cannot
+  cover: what was in the ALSA buffer and the pipe, normally 60–80 ms). A
+  reply from another capture or for another `start` is ignored; a `stop`,
+  or losing the capture, before it arrives clears the wait. A capture
+  spawned for the stream has nothing older to drop and is not synced.
+  Frames reaching us outside `:streaming` are dropped, as before. Every
+  path that leaves the active session
   (connection close, goodbye, a role removal, a re-key below trust `user`,
   shutdown) stops it.
 
@@ -209,7 +218,10 @@ defmodule UniversalProxy.Audio.Input.Source do
   backoff reset either way). Turning it on while idle
   starts the capture; mid-stream the stream's capture (started without
   `peak`, which a running capture cannot change) is replaced by a
-  `peak: true` one when the stream ends.
+  `peak: true` one when the stream ends. Turning it on while `:degraded`
+  after a spawn failure returns the source to `:ready` and starts the
+  capture like any line-sense spawn (a failure counts toward a streak and
+  arms the respawn); `:degraded` for a missing binary stays as it is.
 
   ## Owner notifications
 
@@ -474,7 +486,8 @@ defmodule UniversalProxy.Audio.Input.Source do
     source_codecs: nil,
     activated: false,
     bring_up: nil,
-    pairing_discard: false
+    pairing_discard: false,
+    degraded_by: nil
   }
 
   @derive {Inspect, except: [:keypair]}
@@ -540,7 +553,8 @@ defmodule UniversalProxy.Audio.Input.Source do
     # if that activation does not arrive in time; `pairing_discard` holds from
     # our own `pair/abort` to the next `server/activate` or re-handshake,
     # while server pairing messages still in flight are dropped instead of
-    # closing the connection.
+    # closing the connection; `degraded_by` is why the FSM is `:degraded`
+    # (`:spawn_failed`, `:binary_missing` or `:untrusted`), `nil` otherwise.
     conn: @conn_defaults,
     # The operator's open "allow pairing" consent window (`pairing.md`
     # "Pairing window"), `nil` when closed: its timer, the timer's `gen`
@@ -587,10 +601,10 @@ defmodule UniversalProxy.Audio.Input.Source do
     # delivered (counted up to `@capture_healthy_frames`); `respawn`, the
     # `{timer, gen}` of a pending respawn after a capture failure, and
     # `backoff_ms`, the delay the next one will use; `failing`, whether a
-    # failure streak has already been reported; `stream_from_us`, the
-    # monotonic instant a stream opened on an already-running capture (frames
-    # stamped before it are not sent), or nil; `send_after`, the timer
-    # function (a test seam).
+    # failure streak has already been reported; `sync_ref`, the ref of the
+    # `Capture.sync/2` a stream opened on an already-running capture is
+    # waiting for (no frame is sent until its reply), or nil; `send_after`,
+    # the timer function (a test seam).
     sense: nil
   ]
 
@@ -1105,6 +1119,17 @@ defmodule UniversalProxy.Audio.Input.Source do
   # the capture itself, or sensing turned off.
   def handle_info({:capture_respawn, _gen}, state), do: {:noreply, state}
 
+  # The sync boundary a stream opened on a running capture waits for: every
+  # frame read before the stream opened has now arrived (and been dropped).
+  def handle_info({:capture_synced, pid, ref}, %{capture: pid, sense: %{sync_ref: ref}} = state)
+      when is_reference(ref) do
+    {:noreply, put_in(state.sense.sync_ref, nil)}
+  end
+
+  # A reply for a wait already cleared (a stop, a lost capture or a later
+  # start), or from a capture that is no longer the current one.
+  def handle_info({:capture_synced, _pid, _ref}, state), do: {:noreply, state}
+
   def handle_info(message, state) do
     Logger.debug("Audio.Input.Source #{inspect(state.key)} ignoring #{inspect(message)}")
     {:noreply, state}
@@ -1160,10 +1185,10 @@ defmodule UniversalProxy.Audio.Input.Source do
 
   defp count_frame(state), do: state
 
-  # A stream opened on an already-running capture: frames captured before it
-  # opened (queued in our mailbox when the `start` arrived) are not sent.
-  defp capture_frame(%__MODULE__{sense: %{stream_from_us: from}} = state, ts_us, _frame)
-       when is_integer(from) and ts_us < from,
+  # A stream opened on an already-running capture: every frame before the
+  # capture's sync reply was read before the stream opened and is not sent.
+  defp capture_frame(%__MODULE__{sense: %{sync_ref: ref}} = state, _ts_us, _frame)
+       when is_reference(ref),
        do: state
 
   defp capture_frame(
@@ -3017,12 +3042,15 @@ defmodule UniversalProxy.Audio.Input.Source do
   # decline may go out; the activation ending the window re-runs this.
   defp maybe_start_streaming(%{conn: %{rekeying: true}} = state), do: {:ok, state}
 
-  # A line-sense capture is already running: the stream opens on it, with no
-  # spawn and so no gap, and from this instant (on `Capture`'s monotonic
-  # basis): frames it captured before are not the stream's.
+  # A line-sense capture is already running: the stream opens on it at once,
+  # with no spawn and so no gap, but its audio starts at the capture's sync
+  # reply: frames it read before are not the stream's. `client-stream/start`
+  # does not wait for the reply; only the frames do.
   defp maybe_start_streaming(%{fsm: :ready, start_requested: true, capture: pid} = state)
        when is_pid(pid) do
-    open_stream(put_in(state.sense.stream_from_us, System.monotonic_time(:microsecond)))
+    ref = make_ref()
+    :ok = Capture.sync(pid, ref)
+    open_stream(put_in(state.sense.sync_ref, ref))
   end
 
   defp maybe_start_streaming(%{fsm: :ready, start_requested: true} = state) do
@@ -3103,12 +3131,14 @@ defmodule UniversalProxy.Audio.Input.Source do
         )
 
         notify(state, {:error, {:capture_failed, reason}})
-        {:degraded, %{state | fsm: :degraded}}
+        {:degraded, degrade(state, :spawn_failed)}
 
-      {:error, _why, state} ->
-        {:degraded, %{state | fsm: :degraded}}
+      {:error, why, state} ->
+        {:degraded, degrade(state, why)}
     end
   end
+
+  defp degrade(state, why), do: %{state | fsm: :degraded, conn: %{state.conn | degraded_by: why}}
 
   # Defense in depth: capture opens the card's live audio, so it must never run
   # below trust `user`. Activation is already trust-gated (B1), so this should
@@ -3138,7 +3168,7 @@ defmodule UniversalProxy.Audio.Input.Source do
         # uses (`System.monotonic_time/1`), so frames feed `server_time/2`
         # directly — no realtime→monotonic conversion.
         state = cancel_capture_respawn(state)
-        sense = %{state.sense | peak: peak, frames: 0, stream_from_us: nil}
+        sense = %{state.sense | peak: peak, frames: 0, sync_ref: nil}
         {:ok, %{state | capture: pid, sense: sense}}
 
       {:error, {:binary_missing, path}} ->
@@ -3233,7 +3263,7 @@ defmodule UniversalProxy.Audio.Input.Source do
   # The current capture is gone (it exited, or crashed). A stream it fed ends;
   # with sensing on, a replacement is due after the backoff.
   defp capture_lost(state) do
-    %{state | capture: nil}
+    %{state | capture: nil, sense: %{state.sense | sync_ref: nil}}
     |> end_stream()
     |> arm_capture_respawn()
   end
@@ -3287,6 +3317,17 @@ defmodule UniversalProxy.Audio.Input.Source do
     do: end_sense_streak(state)
 
   defp apply_sense_toggle(state, _was, false), do: stop_sense_capture(state)
+
+  # Degraded by a spawn failure without sensing, the source rejoins the
+  # line-sense retry path: back to `:ready` (the state it degraded from) and
+  # a spawn attempt now. A missing binary stays degraded.
+  defp apply_sense_toggle(
+         %__MODULE__{fsm: :degraded, conn: %{degraded_by: :spawn_failed} = conn} = state,
+         _was,
+         true
+       ),
+       do: ensure_sense_capture(%{state | fsm: :ready, conn: %{conn | degraded_by: nil}})
+
   defp apply_sense_toggle(state, _was, true), do: ensure_sense_capture(state)
 
   defp new_sense(%{enabled: enabled, threshold_dbfs: threshold}, send_after)
@@ -3299,7 +3340,7 @@ defmodule UniversalProxy.Audio.Input.Source do
       respawn: nil,
       backoff_ms: @capture_respawn_ms,
       failing: false,
-      stream_from_us: nil,
+      sync_ref: nil,
       send_after: send_after
     }
   end
@@ -3320,7 +3361,8 @@ defmodule UniversalProxy.Audio.Input.Source do
       "Audio.Input.Source #{inspect(state.key)} source@v1 role removed mid-session; deactivating"
     )
 
-    stop_sense_capture(%{end_stream(state) | fsm: :awaiting_activate})
+    state = end_stream(state)
+    stop_sense_capture(%{state | fsm: :awaiting_activate, conn: %{state.conn | degraded_by: nil}})
   end
 
   # Clears any pending start authorization and closes an open stream if there
@@ -3340,7 +3382,7 @@ defmodule UniversalProxy.Audio.Input.Source do
       end
 
     notify(state, :stopped)
-    %{state | fsm: :ready}
+    %{state | fsm: :ready, sense: %{state.sense | sync_ref: nil}}
   end
 
   defp end_stream(state), do: release_capture(%{state | start_requested: false})

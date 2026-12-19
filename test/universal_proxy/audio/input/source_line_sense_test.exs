@@ -84,6 +84,89 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
     %{path: path, marker: marker, trigger: trigger}
   end
 
+  # A stand-in `arecord` the test drives: each line `N` written to its stdin
+  # (`write_frames!/2`) makes it write the next `N` frames, indexed as
+  # `write_fake_arecord!/1`'s. It exits when the capture closes the port.
+  defp write_driven_arecord! do
+    path =
+      Path.join(System.tmp_dir!(), "line_sense_driven_#{System.unique_integer([:positive])}.py")
+
+    File.write!(path, """
+    #!/usr/bin/env python3
+    import sys
+
+    FRAME = #{@frame_bytes}
+    PAD = bytes(j % 256 for j in range(FRAME - 4))
+
+    i = 0
+    for line in sys.stdin.buffer:
+        for _ in range(int(line)):
+            sys.stdout.buffer.write(i.to_bytes(4, "big") + PAD)
+            i += 1
+        sys.stdout.buffer.flush()
+    """)
+
+    File.chmod!(path, 0o755)
+    on_exit(fn -> File.rm(path) end)
+    path
+  end
+
+  # `port` is the capture's, read before it was suspended.
+  defp write_frames!(port, count), do: Port.command(port, "#{count}\n")
+
+  # Wait until `bytes` of port data have reached the traced `capture`'s
+  # mailbox, handled or not.
+  defp await_capture_bytes!(_capture, bytes) when bytes <= 0, do: :ok
+
+  defp await_capture_bytes!(capture, bytes) do
+    receive do
+      {:trace, ^capture, :receive, {port, {:data, data}}} when is_port(port) ->
+        await_capture_bytes!(capture, bytes - byte_size(data))
+    after
+      5_000 -> flunk("the frames never reached the capture")
+    end
+  end
+
+  # A paired, active, idle source on a driven capture whose first frame has
+  # been delivered (and dropped). Returns the capture and its port.
+  defp driven!(ctx) do
+    psk = pair!(ctx)
+    {source, port} = start_source!(ctx, capture_opts: [arecord_path: write_driven_arecord!()])
+    peer = connect_available!(port, psk)
+    %{capture: capture} = :sys.get_state(source)
+    assert is_pid(capture)
+    capture_port = :sys.get_state(capture).port
+    write_frames!(capture_port, 1)
+    await_source_frame!(source)
+    {source, peer, capture, capture_port}
+  end
+
+  # Send `start` while the capture is suspended with `queued` frames inside
+  # it, then wait for the source's sync request to reach the capture (still
+  # suspended). Returns the sync ref.
+  defp start_behind_queued!(peer, capture, capture_port, queued) do
+    1 = :erlang.trace(capture, true, [:receive])
+    :ok = :sys.suspend(capture)
+    write_frames!(capture_port, queued)
+    await_capture_bytes!(capture, queued * @frame_bytes)
+
+    peer = Peer.command!(peer, "start")
+    {_stream, peer} = Peer.await_json!(peer, "client-stream/start")
+    assert_receive {:source_event, @key, :streaming}, 2_000
+    ref = await_sync_request!(capture)
+    :erlang.trace(capture, false, [:receive])
+    flush_traces(capture)
+    {peer, ref}
+  end
+
+  defp await_sync_request!(capture) do
+    receive do
+      {:trace, ^capture, :receive, {:"$gen_cast", {:sync, ref}}} -> ref
+    after
+      5_000 -> flunk("the source never asked the capture to sync")
+    end
+  end
+
   defp frame_index(<<index::32, _rest::binary>>), do: index
 
   defp spawns(%{marker: marker}) do
@@ -287,8 +370,9 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
       peer = open_stream!(peer)
       assert {:capture_frame, _ts, _frame} = await_source_frame!(source)
       assert spawns(ctx.fake) == 1
-      # A capture spawned for the stream has no earlier frames to hold back.
-      assert :sys.get_state(source).sense.stream_from_us == nil
+      # A capture spawned for the stream has no earlier frames to hold back,
+      # so the stream waits for no sync.
+      assert :sys.get_state(source).sense.sync_ref == nil
       close_stream!(peer)
     end
 
@@ -326,6 +410,98 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
       {_stream, peer} = Peer.await_json!(peer, "client-stream/start")
       {_ts, payload, _peer} = Peer.await_audio!(peer)
       assert frame_index(payload) > Enum.max(queued)
+    end
+
+    test "a start sends no frame read before it, even one still queued in the capture", ctx do
+      {_source, peer, capture, capture_port} = driven!(ctx)
+
+      # Frames 1-3 are read before the start but handled by the capture only
+      # after it; frames 4-5 are read once the stream is open.
+      1 = :erlang.trace(capture, true, [:receive])
+      :ok = :sys.suspend(capture)
+      write_frames!(capture_port, 3)
+      await_capture_bytes!(capture, 3 * @frame_bytes)
+      :erlang.trace(capture, false, [:receive])
+      flush_traces(capture)
+
+      peer = Peer.command!(peer, "start")
+      {_stream, peer} = Peer.await_json!(peer, "client-stream/start")
+      assert_receive {:source_event, @key, :streaming}, 2_000
+      :ok = :sys.resume(capture)
+      write_frames!(capture_port, 2)
+
+      {_ts, payload, peer} = Peer.await_audio!(peer)
+      assert byte_size(payload) == @frame_bytes
+      assert frame_index(payload) == 4
+      {_ts, payload, _peer} = Peer.await_audio!(peer)
+      assert frame_index(payload) == 5
+    end
+
+    test "a sync reply from another capture or for another start is ignored", ctx do
+      {source, peer, capture, capture_port} = driven!(ctx)
+      {peer, ref} = start_behind_queued!(peer, capture, capture_port, 2)
+      assert :sys.get_state(source).sense.sync_ref == ref
+
+      # A second start while waiting changes nothing either.
+      send(source, {:capture_synced, self(), ref})
+      send(source, {:capture_synced, capture, make_ref()})
+      peer = peer |> Peer.command!("start") |> Peer.barrier!(source)
+      assert %{fsm: :streaming, sense: %{sync_ref: ^ref}} = :sys.get_state(source)
+
+      write_frames!(capture_port, 1)
+      :ok = :sys.resume(capture)
+      {_ts, payload, _peer} = Peer.await_audio!(peer)
+      assert frame_index(payload) == 3
+    end
+
+    test "a stop before the sync reply ends the wait; the next start syncs afresh", ctx do
+      {source, peer, capture, capture_port} = driven!(ctx)
+      {peer, ref} = start_behind_queued!(peer, capture, capture_port, 2)
+
+      peer = close_stream!(peer)
+      assert %{fsm: :ready, capture: ^capture, sense: %{sync_ref: nil}} = :sys.get_state(source)
+
+      # The capture sends its frames and the stale reply; none of it is audio.
+      :ok = :sys.resume(capture)
+      _ = :sys.get_state(capture)
+      peer = peer |> Peer.barrier!(source) |> Peer.assert_no_stray!()
+      assert peer.audio == []
+      assert :sys.get_state(source).sense.sync_ref == nil
+
+      {peer, ref2} = start_behind_queued!(peer, capture, capture_port, 1)
+      assert ref2 != ref
+      write_frames!(capture_port, 1)
+      :ok = :sys.resume(capture)
+      {_ts, payload, _peer} = Peer.await_audio!(peer)
+      assert frame_index(payload) == 4
+    end
+
+    test "a capture lost before the sync reply ends the wait", ctx do
+      {source, peer, capture, capture_port} = driven!(ctx)
+      {peer, _ref} = start_behind_queued!(peer, capture, capture_port, 2)
+
+      {fire, _log} =
+        with_log(fn ->
+          Process.exit(capture, :kill)
+          assert_receive {:source_event, @key, {:error, {:capture_crashed, :killed}}}, 5_000
+          assert_receive {:source_event, @key, :stopped}, 2_000
+          assert_receive {:respawn_armed, ^source, fire, 1_000}, 2_000
+          fire
+        end)
+
+      {_end, peer} = Peer.await_json!(peer, "client-stream/end")
+      assert %{capture: nil, sense: %{sync_ref: nil}} = :sys.get_state(source)
+
+      # The respawned capture streams from its own sync.
+      send(source, fire)
+      %{capture: capture2} = :sys.get_state(source)
+      assert is_pid(capture2) and capture2 != capture
+      port2 = :sys.get_state(capture2).port
+      {peer, _ref} = start_behind_queued!(%{peer | audio: []}, capture2, port2, 1)
+      write_frames!(port2, 1)
+      :ok = :sys.resume(capture2)
+      {_ts, payload, _peer} = Peer.await_audio!(peer)
+      assert frame_index(payload) == 1
     end
 
     test "nothing captures while listening, during pairing or idle-activated", ctx do
@@ -995,6 +1171,77 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
       assert is_pid(capture)
       assert spawns(fake) == 1
       _peer = close_stream!(peer)
+    end
+  end
+
+  describe "turning sensing on while degraded" do
+    test "after a spawn failure, retries the capture and recovers", ctx do
+      # Not executable yet, so every spawn fails until the test fixes it.
+      fake = write_fake_arecord!()
+      File.chmod!(fake.path, 0o644)
+      psk = pair!(ctx)
+
+      {source, port} =
+        start_source!(ctx, line_sense: @off, capture_opts: [arecord_path: fake.path])
+
+      peer = connect_available!(port, psk)
+
+      {{peer, fire}, log} =
+        with_log(fn ->
+          peer = Peer.command!(peer, "start")
+          {decline, peer} = Peer.await_json!(peer, "client-stream/end")
+          assert decline == %{}
+          assert_receive {:source_event, @key, {:error, {:capture_failed, _reason}}}, 2_000
+          assert Source.status(source) == :degraded
+
+          # The enable tries a spawn at once; it fails, starting a streak.
+          :ok = Source.set_line_sense(source, @on)
+          assert_receive {:respawn_armed, ^source, fire, 1_000}, 5_000
+          assert_received {:source_event, @key, {:error, {:capture_failed, _reason}}}
+          {peer, fire}
+        end)
+
+      assert log =~ "could not start the line-sense capture"
+
+      assert %{fsm: :ready, capture: nil, conn: %{degraded_by: nil}, sense: %{failing: true}} =
+               :sys.get_state(source)
+
+      File.chmod!(fake.path, 0o755)
+      send(source, fire)
+      assert {:capture_frame, _, _, _} = await_source_frame!(source)
+      _peer = open_stream!(peer)
+      assert spawns(fake) == 1
+    end
+
+    test "for a missing binary, changes nothing", ctx do
+      missing = Path.join(System.tmp_dir!(), "line_sense_missing_#{System.unique_integer()}")
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx, line_sense: @off, capture_opts: [arecord_path: missing])
+      peer = connect_available!(port, psk)
+
+      capture_log(fn ->
+        peer = Peer.command!(peer, "start")
+        {_decline, peer} = Peer.await_json!(peer, "client-stream/end")
+        assert_receive {:source_event, @key, {:capture_missing, ^missing}}, 2_000
+
+        :ok = Source.set_line_sense(source, @on)
+        peer = Peer.barrier!(peer, source)
+
+        assert %{
+                 fsm: :degraded,
+                 capture: nil,
+                 conn: %{degraded_by: :binary_missing},
+                 sense: %{enabled: true, respawn: nil}
+               } = :sys.get_state(source)
+
+        peer = Peer.command!(peer, "start")
+        {decline, _peer} = Peer.await_json!(peer, "client-stream/end")
+        assert decline == %{}
+      end)
+
+      refute_received {:respawn_armed, _, _, _}
+      refute_received {:source_event, @key, {:capture_missing, _}}
+      refute_received {:source_event, @key, {:error, _}}
     end
   end
 
