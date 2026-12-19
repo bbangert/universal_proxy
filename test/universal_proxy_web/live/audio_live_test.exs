@@ -1848,4 +1848,164 @@ defmodule UniversalProxyWeb.AudioLiveTest do
       assert checked?(view, @hp_key)
     end
   end
+
+  describe "line sense (signal detection)" do
+    defmodule LineSenseFacade do
+      @moduledoc false
+      # Stands in for `UniversalProxy.Audio.Input` (AudioLive's
+      # `:audio_input_facade` seam).
+      def set_line_sense(key, attrs) do
+        send(
+          Application.get_env(:universal_proxy, :line_sense_test_pid),
+          {:set_line_sense, key, attrs}
+        )
+
+        Application.get_env(:universal_proxy, :line_sense_result, :ok)
+      end
+    end
+
+    setup do
+      Application.put_env(:universal_proxy, :audio_input_facade, LineSenseFacade)
+      Application.put_env(:universal_proxy, :line_sense_test_pid, self())
+
+      on_exit(fn ->
+        Application.delete_env(:universal_proxy, :audio_input_facade)
+        Application.delete_env(:universal_proxy, :line_sense_test_pid)
+        Application.delete_env(:universal_proxy, :line_sense_result)
+      end)
+    end
+
+    defp mount_sensing(conn, patch \\ %{}) do
+      {:ok, view, _html} = live(conn, "/audio")
+
+      Phoenix.PubSub.broadcast(
+        @pubsub,
+        "sendspin:input_added",
+        {:sendspin_input_added, sample_input()}
+      )
+
+      id = encode(@input_key)
+      _ = render(view)
+      if patch != %{}, do: broadcast_sense(view, patch)
+      {view, id}
+    end
+
+    defp broadcast_sense(view, patch) do
+      state =
+        Map.merge(
+          %{
+            status: :streaming,
+            connection: :connected,
+            line_sense: %{enabled: true, threshold_dbfs: -60},
+            signal: :unknown
+          },
+          patch
+        )
+
+      Phoenix.PubSub.broadcast(@pubsub, "sendspin:input_state", {:input_state, @input_key, state})
+      _ = render(view)
+    end
+
+    defp signal_text(view, id) do
+      view
+      |> element("#input-signal-#{id}")
+      |> render()
+      |> Floki.parse_fragment!()
+      |> Floki.text()
+      |> String.trim()
+    end
+
+    test "badge shows Signal and No signal and follows broadcasts", %{conn: conn} do
+      {view, id} = mount_sensing(conn, %{signal: :present})
+      assert signal_text(view, id) == "Signal"
+
+      broadcast_sense(view, %{signal: :absent})
+      assert signal_text(view, id) == "No signal"
+
+      broadcast_sense(view, %{signal: :present})
+      assert signal_text(view, id) == "Signal"
+    end
+
+    test "badge is absent while unknown or while sensing is disabled", %{conn: conn} do
+      {view, id} = mount_sensing(conn, %{signal: :unknown})
+      refute has_element?(view, "#input-signal-#{id}")
+
+      broadcast_sense(view, %{signal: :present})
+      assert has_element?(view, "#input-signal-#{id}")
+
+      broadcast_sense(view, %{
+        signal: :present,
+        line_sense: %{enabled: false, threshold_dbfs: -60}
+      })
+
+      refute has_element?(view, "#input-signal-#{id}")
+    end
+
+    test "toggle reflects state and sends the opposite boolean", %{conn: conn} do
+      {view, id} = mount_sensing(conn)
+      sel = "#input-line-sense-toggle-#{id}"
+      assert has_element?(view, sel <> "[aria-checked=true]")
+
+      view |> element(sel) |> render_click()
+      assert_received {:set_line_sense, @input_key, %{enabled: false}}
+
+      broadcast_sense(view, %{line_sense: %{enabled: false, threshold_dbfs: -60}})
+      assert has_element?(view, sel <> "[aria-checked=false]")
+
+      view |> element(sel) |> render_click()
+      assert_received {:set_line_sense, @input_key, %{enabled: true}}
+    end
+
+    test "a valid threshold is saved", %{conn: conn} do
+      {view, id} = mount_sensing(conn)
+      form = "#input-line-sense-form-#{id}"
+      view |> element(form) |> render_change(%{"key" => id, "value" => "-45"})
+      assert_received {:set_line_sense, @input_key, %{threshold_dbfs: -45}}
+
+      view |> element(form) |> render_submit(%{"key" => id, "value" => " -90 "})
+      assert_received {:set_line_sense, @input_key, %{threshold_dbfs: -90}}
+
+      view |> element(form) |> render_submit(%{"key" => id, "value" => "-20"})
+      assert_received {:set_line_sense, @input_key, %{threshold_dbfs: -20}}
+    end
+
+    test "invalid thresholds show the error and make no API call", %{conn: conn} do
+      {view, id} = mount_sensing(conn)
+      form = "#input-line-sense-form-#{id}"
+
+      for bad <- ["-91", "-19", "abc", "", "−60.5", "-60.5", "0"] do
+        html = view |> element(form) |> render_change(%{"key" => id, "value" => bad})
+        assert html =~ "Threshold must be a whole number from −90 to −20 dBFS."
+        refute_received {:set_line_sense, _, _}
+      end
+    end
+
+    test "threshold field is disabled while sensing is off", %{conn: conn} do
+      {view, id} = mount_sensing(conn)
+      sel = "#input-line-sense-threshold-#{id}"
+      refute has_element?(view, sel <> "[disabled]")
+
+      broadcast_sense(view, %{line_sense: %{enabled: false, threshold_dbfs: -50}})
+      assert has_element?(view, sel <> "[disabled][value=\"-50\"]")
+    end
+
+    test ":unavailable flashes a save error, :invalid_line_sense the validation text", %{
+      conn: conn
+    } do
+      {view, id} = mount_sensing(conn)
+      Application.put_env(:universal_proxy, :line_sense_result, {:error, :unavailable})
+
+      html = view |> element("#input-line-sense-toggle-#{id}") |> render_click()
+      assert html =~ "Could not save the signal setting. Try again."
+
+      Application.put_env(:universal_proxy, :line_sense_result, {:error, :invalid_line_sense})
+
+      html =
+        view
+        |> element("#input-line-sense-form-#{id}")
+        |> render_change(%{"key" => id, "value" => "-30"})
+
+      assert html =~ "Threshold must be a whole number from −90 to −20 dBFS."
+    end
+  end
 end

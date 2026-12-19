@@ -142,6 +142,10 @@ defmodule UniversalProxyWeb.AudioLive do
   # home — see the plan's Open decision #1).
   @bt_reconnect_grace_ms 20_000
 
+  @line_sense_min -90
+  @line_sense_max -20
+  @line_sense_invalid "Threshold must be a whole number from −90 to −20 dBFS."
+
   # mDNS TXT record total size cap is 255 bytes; we use ~64 chars to
   # leave headroom for the `name=` prefix and any other TXT attrs the
   # binary advertises. Control chars (< 0x20, DEL 0x7F) would break the
@@ -560,6 +564,33 @@ defmodule UniversalProxyWeb.AudioLive do
     with {:ok, key} <- decode_key(id),
          {:error, :timeout} <- input_facade().cancel_pairing(key) do
       {:noreply, put_flash(socket, :error, "Could not cancel pairing. Try again.")}
+    else
+      _ -> {:noreply, socket}
+    end
+  end
+
+  # Line-sense (signal detection) controls. The card updates from the
+  # `input_state` broadcast the save triggers, so nothing is applied here.
+  def handle_event("toggle_line_sense", %{"id" => id}, socket) do
+    with {:ok, key} <- decode_key(id),
+         {:ok, input} <- Map.fetch(socket.assigns.inputs, id) do
+      enabled = not input.line_sense.enabled
+      {:noreply, save_line_sense(socket, key, %{enabled: enabled})}
+    else
+      _ -> {:noreply, socket}
+    end
+  end
+
+  def handle_event("set_line_sense_threshold", %{"key" => id, "value" => value}, socket) do
+    with {:ok, key} <- decode_key(id),
+         true <- Map.has_key?(socket.assigns.inputs, id) do
+      case parse_threshold(value) do
+        {:ok, dbfs} ->
+          {:noreply, save_line_sense(socket, key, %{threshold_dbfs: dbfs})}
+
+        :error ->
+          {:noreply, put_flash(socket, :error, @line_sense_invalid)}
+      end
     else
       _ -> {:noreply, socket}
     end
@@ -1002,6 +1033,65 @@ defmodule UniversalProxyWeb.AudioLive do
           </div>
         </div>
       </div>
+
+      <%!-- Signal detection: the badge follows the device's verdict and only
+           shows while detection is on and the verdict is decided. --%>
+      <div class="flex items-center gap-3 pt-3 pr-5 pb-3 pl-[22px] border-t border-border-2 bg-sunken">
+        <.toggle
+          checked={@input.line_sense.enabled}
+          phx-click="toggle_line_sense"
+          phx-value-id={@id}
+          id={"input-line-sense-toggle-#{@id}"}
+          aria-label="Detect signal on this input"
+        />
+        <div class="min-w-0">
+          <div class="text-sm text-fg-2">Detect signal</div>
+          <div class="text-[11px] text-fg-4">
+            Music Assistant can start or stop this input when the signal appears or stops.
+          </div>
+        </div>
+        <div class="flex-1"></div>
+        <span
+          :if={@input.line_sense.enabled and @input.signal in [:present, :absent]}
+          id={"input-signal-#{@id}"}
+          role="status"
+        >
+          <.badge variant={if @input.signal == :present, do: :success, else: :neutral} dot>
+            {if @input.signal == :present, do: "Signal", else: "No signal"}
+          </.badge>
+        </span>
+      </div>
+
+      <form
+        id={"input-line-sense-form-#{@id}"}
+        phx-change="set_line_sense_threshold"
+        phx-submit="set_line_sense_threshold"
+        class="flex items-center gap-3 pt-3 pr-5 pb-3 pl-[22px] border-t border-border-2 bg-sunken"
+      >
+        <input type="hidden" name="key" value={@id} />
+        <div class="min-w-0">
+          <label for={"input-line-sense-threshold-#{@id}"} class="text-sm text-fg-2">
+            Signal threshold
+          </label>
+          <div class="text-[11px] text-fg-4">Audio quieter than this counts as no signal.</div>
+        </div>
+        <div class="flex-1"></div>
+        <input
+          type="number"
+          id={"input-line-sense-threshold-#{@id}"}
+          name="value"
+          min="-90"
+          max="-20"
+          step="1"
+          value={@input.line_sense.threshold_dbfs}
+          disabled={not @input.line_sense.enabled}
+          phx-debounce="blur"
+          class="w-14 px-2 py-1 text-sm text-right font-mono tabular-nums text-fg-1 bg-surface
+                 border border-border-1 rounded-sm focus:border-accent focus:outline-none
+                 transition-colors"
+        />
+        <span class="text-sm text-fg-2">dBFS</span>
+      </form>
 
       <div class="flex items-center px-[22px] py-1.5 border-t border-border-2">
         <span class="text-xs text-fg-3">Pairing · {paired_label(@input)}</span>
@@ -1771,7 +1861,9 @@ defmodule UniversalProxyWeb.AudioLive do
       pairing_window: Map.get(input, :pairing_window),
       awaiting_pairing_offer: Map.get(input, :awaiting_pairing_offer, false),
       pairings: Map.get(input, :pairings, []),
-      last_error: Map.get(input, :last_error)
+      last_error: Map.get(input, :last_error),
+      line_sense: Map.get(input, :line_sense, %{enabled: true, threshold_dbfs: -60}),
+      signal: Map.get(input, :signal, :unknown)
     }
   end
 
@@ -1970,6 +2062,23 @@ defmodule UniversalProxyWeb.AudioLive do
           {n, ""} -> {:ok, n |> max(1) |> min(100)}
           _ -> :error
         end
+    end
+  end
+
+  defp save_line_sense(socket, key, attrs) do
+    case input_facade().set_line_sense(key, attrs) do
+      :ok -> socket
+      {:error, :invalid_line_sense} -> put_flash(socket, :error, @line_sense_invalid)
+      {:error, _} -> put_flash(socket, :error, "Could not save the signal setting. Try again.")
+    end
+  end
+
+  # Whole numbers only; the API range is checked here too so a bad value never
+  # reaches it.
+  defp parse_threshold(value) do
+    case value |> to_string() |> String.trim() |> Integer.parse() do
+      {n, ""} when n >= @line_sense_min and n <= @line_sense_max -> {:ok, n}
+      _ -> :error
     end
   end
 
