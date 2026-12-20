@@ -567,6 +567,55 @@ defmodule UniversalProxy.Audio.Input.SourceSignalTest do
       assert owner_signals() == []
     end
 
+    test "with sensing off, a re-key below trust user tells the owner unknown", ctx do
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx, line_sense: @off)
+      peer = port |> hello!(psk) |> Peer.activate!()
+      {_state, peer} = Peer.await_client_state!(peer)
+      peer = Peer.barrier!(peer, source)
+      assert owner_signals() == [:present]
+
+      peer = downgrade!(peer, source)
+      assert owner_signals() == [:unknown]
+      assert %{fsm: :ready, trust: :none, conn: %{rekeying: true}} = :sys.get_state(source)
+
+      end_downgraded_window!(peer, source)
+    end
+
+    test "sensing turned off after a re-key below trust user keeps the owner at unknown",
+         ctx do
+      {source, peer, _psk, _port} = settled!(ctx, :present)
+      assert owner_signals() == [:present]
+
+      peer = downgrade!(peer, source)
+      assert owner_signals() == [:unknown]
+
+      :ok = Source.set_line_sense(source, @off)
+      peer = peer |> Peer.barrier!(source, answer_time: false) |> Peer.assert_no_stray!()
+      assert owner_signals() == []
+
+      end_downgraded_window!(peer, source)
+    end
+
+    test "with sensing off, a re-key keeping trust user leaves the owner at present", ctx do
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx, line_sense: @off)
+      peer = port |> hello!(psk) |> Peer.activate!()
+      {_state, peer} = Peer.await_client_state!(peer)
+      peer = Peer.barrier!(peer, source)
+      assert owner_signals() == [:present]
+
+      peer = Peer.rehandshake!(peer, psk, tolerate_time: true)
+      peer = peer |> Peer.barrier!(source, answer_time: false) |> Peer.assert_no_stray!()
+      assert %{trust: :user, conn: %{rekeying: true}} = :sys.get_state(source)
+      assert owner_signals() == []
+
+      peer = peer |> Peer.activate!() |> Peer.barrier!(source)
+      assert {[], _peer} = take_signals(peer)
+      assert :sys.get_state(source).fsm == :ready
+      assert owner_signals() == []
+    end
+
     test "the initial state is held while syncing too", ctx do
       psk = pair!(ctx)
       {source, port} = start_source!(ctx)
@@ -743,6 +792,21 @@ defmodule UniversalProxy.Audio.Input.SourceSignalTest do
       assert owner_signals() == [:absent, :unknown, :absent]
     end
 
+    test "sensing turned on after a re-key below trust user keeps the owner at unknown",
+         ctx do
+      {source, peer} = degraded!(ctx)
+
+      peer = downgrade!(peer, source)
+      assert owner_signals() == [:unknown]
+
+      :ok = Source.set_line_sense(source, @on)
+      peer = peer |> Peer.barrier!(source, answer_time: false) |> Peer.assert_no_stray!()
+      assert %{fsm: :degraded, trust: :none} = :sys.get_state(source)
+      assert owner_signals() == []
+
+      end_downgraded_window!(peer, source)
+    end
+
     test "with sensing on, degrading keeps the absent already sent", ctx do
       missing = Path.join(System.tmp_dir!(), "signal_missing_#{System.unique_integer()}")
 
@@ -801,6 +865,23 @@ defmodule UniversalProxy.Audio.Input.SourceSignalTest do
     after
       5_000 -> flunk("the frames never reached the capture")
     end
+  end
+
+  # Re-key the session below trust `user` and wait until the source has
+  # handled it; nothing crosses the wire but the handshake.
+  defp downgrade!(peer, source) do
+    sentinel = Noise.sentinel_psk()
+    peer = Peer.rehandshake!(peer, sentinel, category: :sentinel, tolerate_time: true)
+    peer |> Peer.barrier!(source, answer_time: false) |> Peer.assert_no_stray!()
+  end
+
+  # The activation that ends a downgraded window leaves the role inactive,
+  # with nothing sent and the owner already at `:unknown`.
+  defp end_downgraded_window!(peer, source) do
+    peer = peer |> Peer.activate!(roles: [], activities: []) |> Peer.barrier!(source)
+    assert {[], _peer} = take_signals(peer)
+    assert :sys.get_state(source).fsm == :awaiting_activate
+    assert owner_signals() == []
   end
 
   # Have the capture deliver frames while re-keying, without pumping the peer
