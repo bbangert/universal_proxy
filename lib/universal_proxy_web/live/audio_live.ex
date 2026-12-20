@@ -144,7 +144,7 @@ defmodule UniversalProxyWeb.AudioLive do
 
   @line_sense_min -90
   @line_sense_max -20
-  @line_sense_invalid "Threshold must be a whole number from −90 to −20 dBFS."
+  @line_sense_invalid "Threshold must be a whole number from −#{abs(@line_sense_min)} to −#{abs(@line_sense_max)} dBFS."
 
   # mDNS TXT record total size cap is 255 bytes; we use ~64 chars to
   # leave headroom for the `name=` prefix and any other TXT attrs the
@@ -383,7 +383,8 @@ defmodule UniversalProxyWeb.AudioLive do
 
   # Empty input clears the ceiling; anything unparseable is ignored; numbers
   # clamp to 1..100.
-  def handle_event("set_cec_volume_max", %{"key" => id, "value" => value}, socket) do
+  def handle_event("set_cec_volume_max", %{"key" => id, "value" => value}, socket)
+      when is_binary(id) and is_binary(value) do
     with {:ok, key} <- decode_key(id),
          {:ok, ceiling} <- parse_ceiling(value) do
       case Audio.update_config(key, %{cec_volume_max: ceiling}) do
@@ -401,6 +402,8 @@ defmodule UniversalProxyWeb.AudioLive do
       _ -> {:noreply, socket}
     end
   end
+
+  def handle_event("set_cec_volume_max", _params, socket), do: {:noreply, socket}
 
   def handle_event("toggle_more", %{"id" => id}, socket) do
     {:noreply,
@@ -571,30 +574,46 @@ defmodule UniversalProxyWeb.AudioLive do
 
   # Line-sense (signal detection) controls. The card updates from the
   # `input_state` broadcast the save triggers, so nothing is applied here.
-  def handle_event("toggle_line_sense", %{"id" => id}, socket) do
+  def handle_event("toggle_line_sense", %{"id" => id}, socket) when is_binary(id) do
     with {:ok, key} <- decode_key(id),
          {:ok, input} <- Map.fetch(socket.assigns.inputs, id) do
       enabled = not input.line_sense.enabled
-      {:noreply, save_line_sense(socket, key, %{enabled: enabled})}
-    else
-      _ -> {:noreply, socket}
-    end
-  end
 
-  def handle_event("set_line_sense_threshold", %{"key" => id, "value" => value}, socket) do
-    with {:ok, key} <- decode_key(id),
-         true <- Map.has_key?(socket.assigns.inputs, id) do
-      case parse_threshold(value) do
-        {:ok, dbfs} ->
-          {:noreply, save_line_sense(socket, key, %{threshold_dbfs: dbfs})}
-
-        :error ->
-          {:noreply, put_flash(socket, :error, @line_sense_invalid)}
+      case line_sense_result(key, %{enabled: enabled}) do
+        :ok -> {:noreply, socket}
+        {:error, message} -> {:noreply, put_flash(socket, :error, message)}
       end
     else
       _ -> {:noreply, socket}
     end
   end
+
+  # Both `change` (blur-debounced) and `submit` land here, so Enter can save
+  # twice; the saves are idempotent, same as the CEC ceiling field.
+  def handle_event("set_line_sense_threshold", %{"key" => id, "value" => value}, socket)
+      when is_binary(id) and is_binary(value) do
+    with {:ok, key} <- decode_key(id),
+         true <- Map.has_key?(socket.assigns.inputs, id) do
+      result =
+        case parse_threshold(value) do
+          {:ok, dbfs} -> line_sense_result(key, %{threshold_dbfs: dbfs})
+          :error -> {:error, @line_sense_invalid}
+        end
+
+      case result do
+        :ok ->
+          {:noreply, socket}
+
+        {:error, message} ->
+          {:noreply, socket |> put_flash(:error, message) |> reset_threshold(id)}
+      end
+    else
+      _ -> {:noreply, socket}
+    end
+  end
+
+  def handle_event("toggle_line_sense", _params, socket), do: {:noreply, socket}
+  def handle_event("set_line_sense_threshold", _params, socket), do: {:noreply, socket}
 
   @impl true
   def handle_info({:sendspin_output_added, output}, socket) do
@@ -1051,14 +1070,15 @@ defmodule UniversalProxyWeb.AudioLive do
           </div>
         </div>
         <div class="flex-1"></div>
-        <span
-          :if={@input.line_sense.enabled and @input.signal in [:present, :absent]}
-          id={"input-signal-#{@id}"}
-          role="status"
-        >
-          <.badge variant={if @input.signal == :present, do: :success, else: :neutral} dot>
-            {if @input.signal == :present, do: "Signal", else: "No signal"}
-          </.badge>
+        <span id={"input-signal-status-#{@id}"} role="status">
+          <span
+            :if={@input.line_sense.enabled and @input.signal in [:present, :absent]}
+            id={"input-signal-#{@id}"}
+          >
+            <.badge variant={if @input.signal == :present, do: :success, else: :neutral} dot>
+              {if @input.signal == :present, do: "Signal", else: "No signal"}
+            </.badge>
+          </span>
         </span>
       </div>
 
@@ -1076,21 +1096,26 @@ defmodule UniversalProxyWeb.AudioLive do
           <div class="text-[11px] text-fg-4">Audio quieter than this counts as no signal.</div>
         </div>
         <div class="flex-1"></div>
-        <input
-          type="number"
-          id={"input-line-sense-threshold-#{@id}"}
-          name="value"
-          min="-90"
-          max="-20"
-          step="1"
-          value={@input.line_sense.threshold_dbfs}
-          disabled={not @input.line_sense.enabled}
-          phx-debounce="blur"
-          class="w-14 px-2 py-1 text-sm text-right font-mono tabular-nums text-fg-1 bg-surface
-                 border border-border-1 rounded-sm focus:border-accent focus:outline-none
-                 transition-colors"
-        />
-        <span class="text-sm text-fg-2">dBFS</span>
+        <div
+          id={"input-line-sense-field-#{@id}-#{@input.line_sense_nonce}"}
+          class="flex items-center gap-3"
+        >
+          <input
+            type="number"
+            id={"input-line-sense-threshold-#{@id}"}
+            name="value"
+            min={line_sense_min()}
+            max={line_sense_max()}
+            step="1"
+            value={@input.line_sense.threshold_dbfs}
+            disabled={not @input.line_sense.enabled}
+            phx-debounce="blur"
+            class="w-14 px-2 py-1 text-sm text-right font-mono tabular-nums text-fg-1 bg-surface
+                   border border-border-1 rounded-sm focus:border-accent focus:outline-none
+                   transition-colors"
+          />
+          <span class="text-sm text-fg-2">dBFS</span>
+        </div>
       </form>
 
       <div class="flex items-center px-[22px] py-1.5 border-t border-border-2">
@@ -1863,6 +1888,7 @@ defmodule UniversalProxyWeb.AudioLive do
       pairings: Map.get(input, :pairings, []),
       last_error: Map.get(input, :last_error),
       line_sense: Map.get(input, :line_sense, %{enabled: true, threshold_dbfs: -60}),
+      line_sense_nonce: 0,
       signal: Map.get(input, :signal, :unknown)
     }
   end
@@ -2065,22 +2091,33 @@ defmodule UniversalProxyWeb.AudioLive do
     end
   end
 
-  defp save_line_sense(socket, key, attrs) do
+  defp line_sense_result(key, attrs) do
     case input_facade().set_line_sense(key, attrs) do
-      :ok -> socket
-      {:error, :invalid_line_sense} -> put_flash(socket, :error, @line_sense_invalid)
-      {:error, _} -> put_flash(socket, :error, "Could not save the signal setting. Try again.")
+      :ok -> :ok
+      {:error, :invalid_line_sense} -> {:error, @line_sense_invalid}
+      {:error, _} -> {:error, "Could not save the signal setting. Try again."}
     end
   end
 
-  # Whole numbers only; the API range is checked here too so a bad value never
-  # reaches it.
+  # The threshold field is re-created (its wrapper id changes) so the browser
+  # drops a rejected entry and shows the saved value again.
+  defp reset_threshold(socket, id) do
+    update(socket, :inputs, fn inputs ->
+      Map.update!(inputs, id, &Map.update(&1, :line_sense_nonce, 1, fn n -> n + 1 end))
+    end)
+  end
+
+  # Whole numbers only (ASCII or U+2212 minus); the API range is checked here
+  # too so a bad value never reaches it.
   defp parse_threshold(value) do
-    case value |> to_string() |> String.trim() |> Integer.parse() do
+    case value |> String.replace("\u2212", "-") |> String.trim() |> Integer.parse() do
       {n, ""} when n >= @line_sense_min and n <= @line_sense_max -> {:ok, n}
       _ -> :error
     end
   end
+
+  defp line_sense_min, do: @line_sense_min
+  defp line_sense_max, do: @line_sense_max
 
   defp as_integer(v) when is_integer(v), do: v
   defp as_integer(_), do: nil
