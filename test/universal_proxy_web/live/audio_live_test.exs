@@ -1848,4 +1848,328 @@ defmodule UniversalProxyWeb.AudioLiveTest do
       assert checked?(view, @hp_key)
     end
   end
+
+  describe "line sense (signal detection)" do
+    defmodule LineSenseFacade do
+      @moduledoc false
+      # Stands in for `UniversalProxy.Audio.Input` (AudioLive's
+      # `:audio_input_facade` seam).
+      def set_line_sense(key, attrs) do
+        send(
+          Application.get_env(:universal_proxy, :line_sense_test_pid),
+          {:set_line_sense, key, attrs}
+        )
+
+        Application.get_env(:universal_proxy, :line_sense_result, :ok)
+      end
+    end
+
+    setup do
+      Application.put_env(:universal_proxy, :audio_input_facade, LineSenseFacade)
+      Application.put_env(:universal_proxy, :line_sense_test_pid, self())
+
+      on_exit(fn ->
+        Application.delete_env(:universal_proxy, :audio_input_facade)
+        Application.delete_env(:universal_proxy, :line_sense_test_pid)
+        Application.delete_env(:universal_proxy, :line_sense_result)
+      end)
+    end
+
+    defp mount_sensing(conn, patch \\ %{}) do
+      {:ok, view, _html} = live(conn, "/audio")
+
+      Phoenix.PubSub.broadcast(
+        @pubsub,
+        "sendspin:input_added",
+        {:sendspin_input_added, sample_input()}
+      )
+
+      id = encode(@input_key)
+      _ = render(view)
+      if patch != %{}, do: broadcast_sense(view, patch)
+      {view, id}
+    end
+
+    defp broadcast_sense(view, patch) do
+      state =
+        Map.merge(
+          %{
+            status: :streaming,
+            connection: :connected,
+            line_sense: %{enabled: true, threshold_dbfs: -60},
+            signal: :unknown
+          },
+          patch
+        )
+
+      Phoenix.PubSub.broadcast(@pubsub, "sendspin:input_state", {:input_state, @input_key, state})
+      _ = render(view)
+    end
+
+    defp signal_text(view, id) do
+      view
+      |> element("#input-signal-#{id}")
+      |> render()
+      |> Floki.parse_fragment!()
+      |> Floki.text()
+      |> String.trim()
+    end
+
+    test "badge shows Signal and No signal and follows broadcasts", %{conn: conn} do
+      {view, id} = mount_sensing(conn, %{signal: :present})
+      assert signal_text(view, id) == "Signal"
+
+      broadcast_sense(view, %{signal: :absent})
+      assert signal_text(view, id) == "No signal"
+
+      broadcast_sense(view, %{signal: :present})
+      assert signal_text(view, id) == "Signal"
+    end
+
+    test "the status live region is always rendered, with or without a badge", %{conn: conn} do
+      {view, id} = mount_sensing(conn, %{signal: :unknown})
+      assert has_element?(view, "#input-signal-status-#{id}[role=status]")
+      refute has_element?(view, "#input-signal-#{id}")
+
+      broadcast_sense(view, %{signal: :present})
+      assert has_element?(view, "#input-signal-status-#{id}[role=status] #input-signal-#{id}")
+    end
+
+    test "badge is absent while unknown or while sensing is disabled", %{conn: conn} do
+      {view, id} = mount_sensing(conn, %{signal: :unknown})
+      refute has_element?(view, "#input-signal-#{id}")
+
+      broadcast_sense(view, %{signal: :present})
+      assert has_element?(view, "#input-signal-#{id}")
+
+      broadcast_sense(view, %{
+        signal: :present,
+        line_sense: %{enabled: false, threshold_dbfs: -60}
+      })
+
+      refute has_element?(view, "#input-signal-#{id}")
+    end
+
+    @other_key {"1-1.4", 0x1D6B, 0x0105}
+    @threshold_error "Threshold must be a whole number from −90 to −20 dBFS."
+
+    defp add_other_input(view) do
+      Phoenix.PubSub.broadcast(
+        @pubsub,
+        "sendspin:input_added",
+        {:sendspin_input_added,
+         sample_input(%{key: @other_key, usb_port: "1-1.4", friendly_name: "Other (1-1.4)"})}
+      )
+
+      _ = render(view)
+      encode(@other_key)
+    end
+
+    defp threshold_form(id), do: "#input-line-sense-form-#{id}"
+
+    # The input's id carries a reset nonce, so select it by its stable attribute.
+    defp threshold_input(id), do: ~s([data-line-sense-threshold="#{id}"])
+
+    defp threshold_input_id(view, id) do
+      view
+      |> element(threshold_input(id))
+      |> render()
+      |> Floki.parse_fragment!()
+      |> Floki.attribute("id")
+      |> hd()
+    end
+
+    test "toggle reflects state and sends the opposite boolean", %{conn: conn} do
+      {view, id} = mount_sensing(conn)
+      sel = "#input-line-sense-toggle-#{id}"
+      assert has_element?(view, sel <> "[aria-checked=true]")
+
+      view |> element(sel) |> render_click()
+      assert_received {:set_line_sense, @input_key, %{enabled: false}}
+
+      broadcast_sense(view, %{line_sense: %{enabled: false, threshold_dbfs: -60}})
+      assert has_element?(view, sel <> "[aria-checked=false]")
+
+      view |> element(sel) |> render_click()
+      assert_received {:set_line_sense, @input_key, %{enabled: true}}
+    end
+
+    test "each card's controls reach the API with that card's key", %{conn: conn} do
+      {view, id} = mount_sensing(conn)
+      other = add_other_input(view)
+
+      view |> element("#input-line-sense-toggle-#{other}") |> render_click()
+      assert_received {:set_line_sense, @other_key, %{enabled: false}}
+      refute_received {:set_line_sense, _, _}
+
+      view |> element("#input-line-sense-toggle-#{id}") |> render_click()
+      assert_received {:set_line_sense, @input_key, %{enabled: false}}
+      refute_received {:set_line_sense, _, _}
+
+      view |> element(threshold_form(other)) |> render_change(%{"key" => other, "value" => "-40"})
+      assert_received {:set_line_sense, @other_key, %{threshold_dbfs: -40}}
+      refute_received {:set_line_sense, _, _}
+
+      view |> element(threshold_form(id)) |> render_submit(%{"key" => id, "value" => "-30"})
+      assert_received {:set_line_sense, @input_key, %{threshold_dbfs: -30}}
+      refute_received {:set_line_sense, _, _}
+    end
+
+    test "a valid threshold is saved without an error", %{conn: conn} do
+      {view, id} = mount_sensing(conn)
+      form = threshold_form(id)
+      view |> element(form) |> render_change(%{"key" => id, "value" => "-45"})
+      assert_received {:set_line_sense, @input_key, %{threshold_dbfs: -45}}
+      refute has_element?(view, "#flash-error")
+
+      view |> element(form) |> render_submit(%{"key" => id, "value" => " -90 "})
+      assert_received {:set_line_sense, @input_key, %{threshold_dbfs: -90}}
+
+      view |> element(form) |> render_submit(%{"key" => id, "value" => "-20"})
+      assert_received {:set_line_sense, @input_key, %{threshold_dbfs: -20}}
+      refute has_element?(view, "#flash-error")
+    end
+
+    test "a threshold typed with the Unicode minus is accepted", %{conn: conn} do
+      {view, id} = mount_sensing(conn)
+      view |> element(threshold_form(id)) |> render_change(%{"key" => id, "value" => "−60"})
+      assert_received {:set_line_sense, @input_key, %{threshold_dbfs: -60}}
+      refute has_element?(view, "#flash-error")
+    end
+
+    for bad <- ["-91", "-19", "abc", "", "-60.5", "-60.0", "-45abc", "+30"] do
+      for event <- [:render_change, :render_submit] do
+        test "invalid threshold #{inspect(bad)} via #{event} errors and makes no API call", %{
+          conn: conn
+        } do
+          {view, id} = mount_sensing(conn)
+          refute has_element?(view, "#flash-error")
+
+          apply(Phoenix.LiveViewTest, unquote(event), [
+            element(view, threshold_form(id)),
+            %{"key" => id, "value" => unquote(bad)}
+          ])
+
+          assert has_element?(view, "#flash-error", @threshold_error)
+          refute_received {:set_line_sense, _, _}
+        end
+      end
+    end
+
+    test "an invalid entry re-creates the field so it shows the saved value", %{conn: conn} do
+      {view, id} = mount_sensing(conn)
+      assert has_element?(view, "#input-line-sense-field-#{id}-0")
+      old_id = threshold_input_id(view, id)
+
+      view |> element(threshold_form(id)) |> render_change(%{"key" => id, "value" => "-100"})
+
+      refute has_element?(view, "#input-line-sense-field-#{id}-0")
+      assert has_element?(view, "#input-line-sense-field-#{id}-1")
+      new_id = threshold_input_id(view, id)
+      assert new_id != old_id
+      refute has_element?(view, "#" <> old_id)
+      assert has_element?(view, "#" <> new_id <> "[value=\"-60\"]")
+      assert has_element?(view, ~s(label[for="#{new_id}"]))
+    end
+
+    test "a valid save keeps the field's id so focus is not lost", %{conn: conn} do
+      {view, id} = mount_sensing(conn)
+      old_id = threshold_input_id(view, id)
+
+      view |> element(threshold_form(id)) |> render_change(%{"key" => id, "value" => "-45"})
+
+      assert threshold_input_id(view, id) == old_id
+    end
+
+    test "crafted or stale events are ignored without crashing", %{conn: conn} do
+      {view, id} = mount_sensing(conn)
+
+      for {event, params} <- [
+            {"toggle_line_sense", %{}},
+            {"toggle_line_sense", %{"id" => %{"a" => 1}}},
+            {"toggle_line_sense", %{"id" => "not-an-id!!"}},
+            {"toggle_line_sense", %{"id" => "AAAA"}},
+            {"toggle_line_sense", %{"id" => encode(@other_key)}},
+            {"set_line_sense_threshold", %{}},
+            {"set_line_sense_threshold", %{"value" => "-40"}},
+            {"set_line_sense_threshold", %{"key" => id}},
+            {"set_line_sense_threshold", %{"key" => id, "value" => ["-40"]}},
+            {"set_line_sense_threshold", %{"key" => id, "value" => %{"a" => "b"}}},
+            {"set_line_sense_threshold", %{"key" => %{"a" => 1}, "value" => "-40"}},
+            {"set_line_sense_threshold", %{"key" => "not-an-id!!", "value" => "-40"}},
+            {"set_line_sense_threshold", %{"key" => "AAAA", "value" => "-40"}},
+            {"set_line_sense_threshold", %{"key" => encode(@other_key), "value" => "-40"}}
+          ] do
+        render_hook(view, event, params)
+        assert render(view) =~ "Detect signal"
+        refute has_element?(view, "#flash-error")
+      end
+
+      refute_received {:set_line_sense, _, _}
+    end
+
+    test "events for an input that has disappeared are ignored", %{conn: conn} do
+      {view, id} = mount_sensing(conn)
+
+      Phoenix.PubSub.broadcast(
+        @pubsub,
+        "sendspin:input_removed",
+        {:sendspin_input_removed, %{key: @input_key}}
+      )
+
+      _ = render(view)
+      refute has_element?(view, "#input-line-sense-toggle-#{id}")
+
+      render_hook(view, "toggle_line_sense", %{"id" => id})
+      render_hook(view, "set_line_sense_threshold", %{"key" => id, "value" => "-40"})
+      assert render(view) =~ "Inputs"
+      refute_received {:set_line_sense, _, _}
+    end
+
+    test "a malformed CEC ceiling event is ignored without crashing", %{conn: conn} do
+      {view, _id} = mount_sensing(conn)
+      render_hook(view, "set_cec_volume_max", %{})
+      render_hook(view, "set_cec_volume_max", %{"key" => "x", "value" => ["1"]})
+      assert render(view) =~ "Detect signal"
+    end
+
+    test "threshold field is a plain text input without native range validation", %{conn: conn} do
+      {view, id} = mount_sensing(conn)
+      sel = threshold_input(id)
+      assert has_element?(view, sel <> "[type=\"text\"]")
+      refute has_element?(view, sel <> "[min]")
+      refute has_element?(view, sel <> "[max]")
+      refute has_element?(view, sel <> "[step]")
+    end
+
+    test "threshold field is disabled while sensing is off", %{conn: conn} do
+      {view, id} = mount_sensing(conn)
+      sel = threshold_input(id)
+      refute has_element?(view, sel <> "[disabled]")
+
+      broadcast_sense(view, %{line_sense: %{enabled: false, threshold_dbfs: -50}})
+      assert has_element?(view, sel <> "[disabled][value=\"-50\"]")
+      assert has_element?(view, "#input-line-sense-toggle-#{id}")
+      assert has_element?(view, threshold_form(id))
+    end
+
+    test ":unavailable flashes a save error, :invalid_line_sense the validation text", %{
+      conn: conn
+    } do
+      {view, id} = mount_sensing(conn)
+      unavailable = "Could not save the signal setting. Try again."
+      Application.put_env(:universal_proxy, :line_sense_result, {:error, :unavailable})
+
+      view |> element("#input-line-sense-toggle-#{id}") |> render_click()
+      assert has_element?(view, "#flash-error", unavailable)
+
+      Application.put_env(:universal_proxy, :line_sense_result, {:error, :invalid_line_sense})
+      render_click(view, "lv:clear-flash", %{"key" => "error"})
+      refute has_element?(view, "#flash-error")
+
+      view |> element(threshold_form(id)) |> render_change(%{"key" => id, "value" => "-30"})
+      assert has_element?(view, "#flash-error", @threshold_error)
+      refute has_element?(view, "#flash-error", unavailable)
+    end
+  end
 end
