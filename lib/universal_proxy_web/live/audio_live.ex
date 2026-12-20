@@ -1090,7 +1090,7 @@ defmodule UniversalProxyWeb.AudioLive do
       >
         <input type="hidden" name="key" value={@id} />
         <div class="min-w-0">
-          <label for={"input-line-sense-threshold-#{@id}"} class="text-sm text-fg-2">
+          <label for={"input-line-sense-threshold-#{@id}-#{@input.line_sense_nonce}"} class="text-sm text-fg-2">
             Signal threshold
           </label>
           <div class="text-[11px] text-fg-4">Audio quieter than this counts as no signal.</div>
@@ -1102,7 +1102,8 @@ defmodule UniversalProxyWeb.AudioLive do
         >
           <input
             type="text"
-            id={"input-line-sense-threshold-#{@id}"}
+            id={"input-line-sense-threshold-#{@id}-#{@input.line_sense_nonce}"}
+            data-line-sense-threshold={@id}
             name="value"
             autocomplete="off"
             value={@input.line_sense.threshold_dbfs}
@@ -2097,8 +2098,9 @@ defmodule UniversalProxyWeb.AudioLive do
     end
   end
 
-  # The threshold field is re-created (its wrapper id changes) so the browser
-  # drops a rejected entry and shows the saved value again.
+  # The threshold field is re-created (the input's own id and its wrapper's
+  # change; LiveView reuses any element whose id is unchanged, even focused)
+  # so the browser drops a rejected entry and shows the saved value again.
   defp reset_threshold(socket, id) do
     update(socket, :inputs, fn inputs ->
       Map.update!(inputs, id, &Map.update(&1, :line_sense_nonce, 1, fn n -> n + 1 end))

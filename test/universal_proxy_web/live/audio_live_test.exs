@@ -1967,6 +1967,18 @@ defmodule UniversalProxyWeb.AudioLiveTest do
 
     defp threshold_form(id), do: "#input-line-sense-form-#{id}"
 
+    # The input's id carries a reset nonce, so select it by its stable attribute.
+    defp threshold_input(id), do: ~s([data-line-sense-threshold="#{id}"])
+
+    defp threshold_input_id(view, id) do
+      view
+      |> element(threshold_input(id))
+      |> render()
+      |> Floki.parse_fragment!()
+      |> Floki.attribute("id")
+      |> hd()
+    end
+
     test "toggle reflects state and sends the opposite boolean", %{conn: conn} do
       {view, id} = mount_sensing(conn)
       sel = "#input-line-sense-toggle-#{id}"
@@ -2047,16 +2059,26 @@ defmodule UniversalProxyWeb.AudioLiveTest do
     test "an invalid entry re-creates the field so it shows the saved value", %{conn: conn} do
       {view, id} = mount_sensing(conn)
       assert has_element?(view, "#input-line-sense-field-#{id}-0")
+      old_id = threshold_input_id(view, id)
 
       view |> element(threshold_form(id)) |> render_change(%{"key" => id, "value" => "-100"})
 
       refute has_element?(view, "#input-line-sense-field-#{id}-0")
       assert has_element?(view, "#input-line-sense-field-#{id}-1")
+      new_id = threshold_input_id(view, id)
+      assert new_id != old_id
+      refute has_element?(view, "#" <> old_id)
+      assert has_element?(view, "#" <> new_id <> "[value=\"-60\"]")
+      assert has_element?(view, ~s(label[for="#{new_id}"]))
+    end
 
-      assert has_element?(
-               view,
-               "#input-line-sense-field-#{id}-1 #input-line-sense-threshold-#{id}[value=\"-60\"]"
-             )
+    test "a valid save keeps the field's id so focus is not lost", %{conn: conn} do
+      {view, id} = mount_sensing(conn)
+      old_id = threshold_input_id(view, id)
+
+      view |> element(threshold_form(id)) |> render_change(%{"key" => id, "value" => "-45"})
+
+      assert threshold_input_id(view, id) == old_id
     end
 
     test "crafted or stale events are ignored without crashing", %{conn: conn} do
@@ -2113,7 +2135,7 @@ defmodule UniversalProxyWeb.AudioLiveTest do
 
     test "threshold field is a plain text input without native range validation", %{conn: conn} do
       {view, id} = mount_sensing(conn)
-      sel = "#input-line-sense-threshold-#{id}"
+      sel = threshold_input(id)
       assert has_element?(view, sel <> "[type=\"text\"]")
       refute has_element?(view, sel <> "[min]")
       refute has_element?(view, sel <> "[max]")
@@ -2122,7 +2144,7 @@ defmodule UniversalProxyWeb.AudioLiveTest do
 
     test "threshold field is disabled while sensing is off", %{conn: conn} do
       {view, id} = mount_sensing(conn)
-      sel = "#input-line-sense-threshold-#{id}"
+      sel = threshold_input(id)
       refute has_element?(view, sel <> "[disabled]")
 
       broadcast_sense(view, %{line_sense: %{enabled: false, threshold_dbfs: -50}})
