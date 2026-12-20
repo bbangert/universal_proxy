@@ -2025,8 +2025,7 @@ defmodule UniversalProxyWeb.AudioLiveTest do
       refute has_element?(view, "#flash-error")
     end
 
-    for {bad, idx} <-
-          Enum.with_index(["-91", "-19", "abc", "", "-60.5", "-60.0", "-45abc", "+30"]) do
+    for bad <- ["-91", "-19", "abc", "", "-60.5", "-60.0", "-45abc", "+30"] do
       for event <- [:render_change, :render_submit] do
         test "invalid threshold #{inspect(bad)} via #{event} errors and makes no API call", %{
           conn: conn
