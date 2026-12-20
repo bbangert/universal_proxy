@@ -147,7 +147,7 @@ defmodule UniversalProxy.Audio.Input.Source do
   the capture is spawned and stopped with it (see "Line-sense capture"). Both
   directions are idempotent. Every `client/state` an active source sends
   carries the (full) `source` object, and the first one waits for a clock
-  measurement.
+  measurement (and, with line sensing, a settled signal; see "Signal").
 
   A `start` is acted on only while `playback` is among the connection's
   `server/activate` activities (MA declares it around each stream); an
@@ -223,6 +223,37 @@ defmodule UniversalProxy.Audio.Input.Source do
   capture like any line-sense spawn (a failure counts toward a streak and
   arms the respawn); `:degraded` for a missing binary stays as it is.
 
+  ## Signal
+
+  The `source` object's `signal` says whether the input has audio to offer.
+  Without line sensing it is always `present`. With it, every peak a
+  line-sense capture delivers while the role is active feeds an
+  `Audio.Input.LineSense` detector, whether or not the frame is sent (idle,
+  before a stream's sync reply, while re-keying), and `signal` is the
+  detector's verdict. Peaks never leave this process; only the verdict does.
+
+    * The initial `client/state` of an activation waits for the clock
+      measurement and a settled verdict, so the first value a server sees
+      (which Music Assistant records without acting on it) is a real one. A
+      capture known to be unavailable (a spawn failure, a missing binary, an
+      exit before the detector settled) makes the verdict `absent` at once,
+      and a capture that delivers nothing within 2 s of the activation makes
+      it `absent` then. So does turning sensing on while `:degraded` by a
+      missing binary or a trust below `user`, where no capture can start.
+    * After that, each change of the verdict goes out as a full
+      `client/state`, compared against the value last sent, so none is
+      repeated or skipped. Losing the capture resets the detector and makes
+      the verdict `absent`; a respawned capture's first decision corrects it.
+    * While re-keying nothing is sent; the activation that ends the window
+      sends the verdict if it then differs from the value last sent. A
+      re-key that drops below trust `user` resets the signal at once.
+    * Turning sensing off reports `present`; turning it on leaves the value
+      last sent on the wire until the new detector decides (the owner sees
+      `:unknown` meanwhile). A threshold change applies to the running
+      detector without resetting it.
+
+  Every activation starts afresh: nothing sent, the detector undecided.
+
   ## Owner notifications
 
   Every event is `{:source_event, key, event}` sent to the `:owner` pid:
@@ -255,6 +286,11 @@ defmodule UniversalProxy.Audio.Input.Source do
                                   are back connected-and-idle
       :streaming                  capture up, client-stream/start sent
       :stopped                    streaming ended (server stop or capture exit)
+      {:signal, signal}           the input's current verdict changed:
+                                  `:present` or `:absent` while the role is
+                                  active at trust `user` and decided,
+                                  `:unknown` otherwise;
+                                  ahead of the wire, which a re-key holds
       :disconnected               connection gone; the listener stays up
       {:capture_missing, path}    no arecord binary — FSM is :degraded
       {:error, reason}            protocol/crypto/capture failure
@@ -299,6 +335,7 @@ defmodule UniversalProxy.Audio.Input.Source do
 
   alias UniversalProxy.Audio.Input.Capture
   alias UniversalProxy.Audio.Input.DeviceInfo
+  alias UniversalProxy.Audio.Input.LineSense
   alias UniversalProxy.Audio.Input.Source.Listener
   alias UniversalProxy.Audio.Input.Store
   alias UniversalProxy.Sendspin.ClockFilter
@@ -467,6 +504,10 @@ defmodule UniversalProxy.Audio.Input.Source do
   @capture_respawn_max_ms 30_000
   @capture_healthy_frames 250
 
+  # How long an activation's initial `client/state` waits for the line-sense
+  # detector's first decision before it goes out as `absent`.
+  @signal_settle_ms 2_000
+
   # Ranch per-listener connection cap. One MA connection at a time plus a
   # little slack for a parked challenger and reconnect races.
   @max_connections 8
@@ -604,7 +645,14 @@ defmodule UniversalProxy.Audio.Input.Source do
     # failure streak has already been reported; `sync_ref`, the ref of the
     # `Capture.sync/2` a stream opened on an already-running capture is
     # waiting for (no frame is sent until its reply), or nil; `send_after`,
-    # the timer function (a test seam).
+    # the timer function (a test seam). The signal (see "Signal" in the
+    # moduledoc): `detector`, the `LineSense` fed from the current capture's
+    # peaks (`nil` while sensing is off), built with `detector_opts` (a test
+    # seam) and the threshold; `verdict`, the signal reported while sensing is
+    # on, `nil` until decided in this activation; `sent`, the signal of the
+    # last `client/state` sent in this activation, `nil` before the initial
+    # one; `settle`, the `{timer, gen}` bounding the initial state's wait for
+    # a decision; `notified`, the signal last reported to the owner.
     sense: nil
   ]
 
@@ -624,6 +672,7 @@ defmodule UniversalProxy.Audio.Input.Source do
           | :pairing_left
           | :streaming
           | :stopped
+          | {:signal, LineSense.signal()}
           | :disconnected
           | {:capture_missing, String.t()}
           | {:error, term()}
@@ -670,7 +719,10 @@ defmodule UniversalProxy.Audio.Input.Source do
     * `:line_sense` — the input's resolved `%{enabled, threshold_dbfs}`
       setting (default `Store.default_line_sense/0`).
     * `:send_after` — test seam: the `Process.send_after/3`-shaped function
-      that arms the line-sense capture respawn timer.
+      that arms the line-sense capture respawn timer and the initial signal
+      wait (`{:signal_settle_timeout, gen}`).
+    * `:line_sense_detector` — test seam: extra `LineSense.new/1` options
+      (`:present_frames`, `:absent_frames`) for the signal detector.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
@@ -767,7 +819,8 @@ defmodule UniversalProxy.Audio.Input.Source do
       sense:
         new_sense(
           Keyword.get(opts, :line_sense, Store.default_line_sense()),
-          Keyword.get(opts, :send_after, &Process.send_after/3)
+          Keyword.get(opts, :send_after, &Process.send_after/3),
+          Keyword.get(opts, :line_sense_detector, [])
         )
     }
 
@@ -819,11 +872,16 @@ defmodule UniversalProxy.Audio.Input.Source do
         {:set_line_sense, %{enabled: enabled, threshold_dbfs: threshold}},
         state
       )
-      when is_boolean(enabled) and is_integer(threshold) do
+      when is_boolean(enabled) and is_integer(threshold) and threshold <= 0 do
     was_enabled = state.sense.enabled
     state = %{state | sense: %{state.sense | enabled: enabled, threshold_dbfs: threshold}}
 
-    {:noreply, apply_sense_toggle(state, was_enabled, enabled)}
+    state =
+      state
+      |> apply_detector_toggle(was_enabled, enabled)
+      |> apply_sense_toggle(was_enabled, enabled)
+
+    {:noreply, settle_signal(state)}
   end
 
   def handle_cast({:set_line_sense, _malformed}, state) do
@@ -893,8 +951,10 @@ defmodule UniversalProxy.Audio.Input.Source do
     # challenger loses the liveness race and is dropped.
     state = incumbent_alive(%{state | received_us: received_us})
 
+    # Whatever the frame changed (an activation, a re-key ending, a start
+    # whose capture failed), the signal is brought up to date after it.
     case handle_frame(state, opcode, data) do
-      {:ok, state} -> {:noreply, state}
+      {:ok, state} -> {:noreply, settle_signal(state)}
       {:error, reason, state} -> {:noreply, fail(state, reason)}
     end
   end
@@ -1065,15 +1125,19 @@ defmodule UniversalProxy.Audio.Input.Source do
   # Stale (old-connection or superseded) or fired-after-resolve pairing timeout.
   def handle_info({:pairing_timeout, _gen}, state), do: {:noreply, state}
 
-  # A line-sense capture's frames carry their peak; nothing consumes it yet.
-  def handle_info({:capture_frame, ts_us, frame, _peak}, state),
-    do: {:noreply, capture_frame(count_frame(state), ts_us, frame)}
+  # A line-sense capture's frames carry their peak, which feeds the detector
+  # whether or not the frame itself is sent.
+  def handle_info({:capture_frame, ts_us, frame, peak}, state) do
+    state = state |> count_frame() |> sense_peak(peak) |> settle_signal()
+    {:noreply, capture_frame(state, ts_us, frame)}
+  end
 
   def handle_info({:capture_frame, ts_us, frame}, state),
     do: {:noreply, capture_frame(count_frame(state), ts_us, frame)}
 
   def handle_info({:capture_exit, pid, status}, %{capture: pid} = state) when is_pid(pid) do
-    {:noreply, lose_capture(state, "exited with status #{status}", {:capture_exit, status})}
+    state = lose_capture(state, "exited with status #{status}", {:capture_exit, status})
+    {:noreply, settle_signal(state)}
   end
 
   # From a capture that is no longer the current one — one we already asked to
@@ -1094,7 +1158,8 @@ defmodule UniversalProxy.Audio.Input.Source do
   # loss like any other. Only a bounded summary of the reason is reported.
   def handle_info({:EXIT, pid, reason}, %{capture: pid} = state) do
     kind = exit_kind(reason)
-    {:noreply, lose_capture(state, "crashed (#{inspect(kind)})", {:capture_crashed, kind})}
+    state = lose_capture(state, "crashed (#{inspect(kind)})", {:capture_crashed, kind})
+    {:noreply, settle_signal(state)}
   end
 
   # The capture we asked to stop (asynchronously, see `stop_capture/1`) has
@@ -1104,7 +1169,7 @@ defmodule UniversalProxy.Audio.Input.Source do
   # capture waiting on the device starts here too.
   def handle_info({:EXIT, pid, _reason}, %{stopping_capture: pid} = state) do
     case maybe_start_streaming(%{state | stopping_capture: nil}) do
-      {:ok, state} -> {:noreply, ensure_sense_capture(state)}
+      {:ok, state} -> {:noreply, state |> ensure_sense_capture() |> settle_signal()}
       {:error, reason, state} -> {:noreply, fail(state, reason)}
     end
   end
@@ -1112,7 +1177,8 @@ defmodule UniversalProxy.Audio.Input.Source do
   def handle_info({:EXIT, _pid, _reason}, state), do: {:noreply, state}
 
   def handle_info({:capture_respawn, gen}, %{sense: %{respawn: {_timer, gen}}} = state) do
-    {:noreply, ensure_sense_capture(put_in(state.sense.respawn, nil))}
+    state = ensure_sense_capture(put_in(state.sense.respawn, nil))
+    {:noreply, settle_signal(state)}
   end
 
   # From a respawn cancelled since: by a teardown, a stream start that spawned
@@ -1129,6 +1195,24 @@ defmodule UniversalProxy.Audio.Input.Source do
   # A reply for a wait already cleared (a stop, a lost capture or a later
   # start), or from a capture that is no longer the current one.
   def handle_info({:capture_synced, _pid, _ref}, state), do: {:noreply, state}
+
+  # The capture delivered no decision within the wait: the initial state goes
+  # out (once the clock is measured) as `absent`, corrected later by the
+  # detector's first decision if it ever comes.
+  def handle_info({:signal_settle_timeout, gen}, %{sense: %{settle: {_timer, gen}}} = state) do
+    state = put_in(state.sense.settle, nil)
+
+    state =
+      if is_nil(state.sense.verdict),
+        do: put_in(state.sense.verdict, :absent),
+        else: state
+
+    {:noreply, settle_signal(state)}
+  end
+
+  # From a wait that ended since: the initial state went out, the activation
+  # ended or sensing was turned off.
+  def handle_info({:signal_settle_timeout, _gen}, state), do: {:noreply, state}
 
   def handle_info(message, state) do
     Logger.debug("Audio.Input.Source #{inspect(state.key)} ignoring #{inspect(message)}")
@@ -1184,6 +1268,26 @@ defmodule UniversalProxy.Audio.Input.Source do
   end
 
   defp count_frame(state), do: state
+
+  # The current capture's peak feeds the detector (by the same reasoning as
+  # `count_frame/1`, a frame arriving while `capture` is set is from it). A
+  # decision of the detector becomes the verdict. Total on `peak`: the message
+  # also carries the frame, so nothing here may raise; a peak that is not a
+  # magnitude is dropped (and never logged).
+  defp sense_peak(%__MODULE__{capture: nil} = state, _peak), do: state
+  defp sense_peak(%__MODULE__{sense: %{detector: nil}} = state, _peak), do: state
+
+  defp sense_peak(state, peak) when not (is_integer(peak) and peak >= 0) do
+    Logger.debug("Audio.Input.Source #{inspect(state.key)} ignoring a malformed frame peak")
+    state
+  end
+
+  defp sense_peak(%__MODULE__{sense: sense} = state, peak) do
+    case LineSense.feed(sense.detector, peak) do
+      {detector, :unchanged} -> %{state | sense: %{sense | detector: detector}}
+      {detector, signal} -> %{state | sense: %{sense | detector: detector, verdict: signal}}
+    end
+  end
 
   # A stream opened on an already-running capture: every frame before the
   # capture's sync reply was read before the stream opened and is not sent.
@@ -2070,7 +2174,10 @@ defmodule UniversalProxy.Audio.Input.Source do
     # This is the one edge into the role's active states, reached only from a
     # long-term (trust `user`) activation, so it is where a line-sense capture
     # starts; every later re-start goes through `ensure_sense_capture/1` too.
-    %{state | fsm: :syncing}
+    # The signal starts afresh, and with sensing on its first decision is
+    # waited for at most `@signal_settle_ms`.
+    %{reset_signal(state) | fsm: :syncing}
+    |> arm_signal_settle()
     |> ensure_sense_capture()
     |> maybe_send_initial_state()
   end
@@ -2087,11 +2194,12 @@ defmodule UniversalProxy.Audio.Input.Source do
   end
 
   # Full state only: every `client/state` an active source sends carries the
-  # complete `source` object. `signal` is required and has no "unknown"
-  # value; without line sensing (a later change) the input always reports
-  # audio to offer. `available: false` means taken over by a non-Sendspin
-  # system, which never happens to a capture card, so it is always `true`.
-  defp client_state, do: Wire.encode_client_state(true, %{signal: :present})
+  # complete `source` object (`messaging.md` `client/state`), so a signal
+  # change re-sends all of it. `signal` is required and has no "unknown"
+  # value (see "Signal" in the moduledoc). `available: false` means taken
+  # over by a non-Sendspin system, which never happens to a capture card, so
+  # it is always `true`.
+  defp client_state(signal), do: Wire.encode_client_state(true, %{signal: signal})
 
   # Say why, then close (`messaging.md` `client/goodbye`).
   defp goodbye(state, reason) do
@@ -2753,7 +2861,9 @@ defmodule UniversalProxy.Audio.Input.Source do
         conn: %{state.conn | rekeying: true, record_id: record_id, pairing_discard: false}
     }
 
-    if downgrade?, do: state |> end_stream() |> stop_sense_capture(), else: state
+    if downgrade?,
+      do: state |> end_stream() |> stop_sense_capture() |> reset_signal(),
+      else: state
   end
 
   # -- Time sync --
@@ -2913,12 +3023,20 @@ defmodule UniversalProxy.Audio.Input.Source do
   end
 
   # `messaging.md` "Clock synchronization": an active source sends its initial
-  # `client/state` only once the time filter's `count` is at least 1.
-  defp maybe_send_initial_state(%{fsm: :syncing} = state) do
-    if ClockFilter.count(state.filter) >= 1 do
-      case send_json(state, client_state()) do
-        :ok -> {:ok, %{state | fsm: :ready}}
-        {:error, reason} -> {:error, reason, state}
+  # `client/state` only once the time filter's `count` is at least 1. It also
+  # waits for a decided signal (see "Signal" in the moduledoc), and, like
+  # everything else, for a re-key window to end.
+  defp maybe_send_initial_state(%{fsm: :syncing, conn: %{rekeying: false}} = state) do
+    signal = reported_signal(state)
+
+    if ClockFilter.count(state.filter) >= 1 and not is_nil(signal) do
+      case send_json(state, client_state(signal)) do
+        :ok ->
+          state = cancel_signal_settle(%{state | fsm: :ready})
+          {:ok, put_in(state.sense.sent, signal)}
+
+        {:error, reason} ->
+          {:error, reason, state}
       end
     else
       {:ok, state}
@@ -2926,6 +3044,122 @@ defmodule UniversalProxy.Audio.Input.Source do
   end
 
   defp maybe_send_initial_state(state), do: {:ok, state}
+
+  # -- Signal --
+
+  # What `client/state` reports: `present` without sensing, otherwise the
+  # verdict (`nil` while undecided).
+  defp reported_signal(%__MODULE__{sense: %{enabled: false}}), do: :present
+  defp reported_signal(%__MODULE__{sense: %{verdict: verdict}}), do: verdict
+
+  # Brings the owner and the server up to date with the reported signal. On
+  # the wire: before the initial state, that state if it is due; after it, a
+  # `client/state` when the signal differs from the one last sent, never while
+  # re-keying (the activation that ends the window gets here again).
+  defp settle_signal(state) do
+    case state |> notify_signal() |> sync_signal() do
+      {:ok, state} -> state
+      {:error, reason, state} -> fail(state, reason)
+    end
+  end
+
+  defp sync_signal(%__MODULE__{fsm: :syncing} = state), do: maybe_send_initial_state(state)
+
+  defp sync_signal(%__MODULE__{fsm: fsm, conn: %{rekeying: false}, sense: %{sent: sent}} = state)
+       when fsm in [:ready, :streaming, :degraded] and not is_nil(sent) do
+    signal = reported_signal(state)
+
+    if is_nil(signal) or signal == sent do
+      {:ok, state}
+    else
+      case send_json(state, client_state(signal)) do
+        :ok -> {:ok, put_in(state.sense.sent, signal)}
+        {:error, reason} -> {:error, reason, state}
+      end
+    end
+  end
+
+  defp sync_signal(state), do: {:ok, state}
+
+  # The owner sees the reported signal while the role is active at trust
+  # `user`, `:unknown` otherwise, and hears only of changes. A re-key below
+  # trust `user` leaves the FSM active until the activation that ends the
+  # window, so the FSM alone does not say the role is live.
+  defp notify_signal(state) do
+    signal = owner_signal(state)
+
+    if signal == state.sense.notified do
+      state
+    else
+      notify(state, {:signal, signal})
+      put_in(state.sense.notified, signal)
+    end
+  end
+
+  defp owner_signal(%__MODULE__{fsm: fsm, trust: :user} = state) when fsm in @active_states,
+    do: reported_signal(state) || :unknown
+
+  defp owner_signal(_state), do: :unknown
+
+  # Nothing sent, nothing decided: the start of an activation, or the end of
+  # one.
+  defp reset_signal(state) do
+    state = cancel_signal_settle(state)
+    sense = state.sense
+    detector = sense.detector && LineSense.reset(sense.detector)
+    %{state | sense: %{sense | detector: detector, verdict: nil, sent: nil}}
+  end
+
+  # The capture is gone or could not start: the detector starts over and,
+  # until a capture decides again, the input has nothing to offer.
+  defp sense_lost(%__MODULE__{sense: %{detector: nil}} = state), do: state
+
+  defp sense_lost(%__MODULE__{sense: sense} = state) do
+    %{state | sense: %{sense | detector: LineSense.reset(sense.detector), verdict: :absent}}
+  end
+
+  defp arm_signal_settle(
+         %__MODULE__{fsm: :syncing, sense: %{detector: detector, settle: nil}} = state
+       )
+       when not is_nil(detector) do
+    {gen, state} = next_timer_gen(state)
+    timer = state.sense.send_after.(self(), {:signal_settle_timeout, gen}, @signal_settle_ms)
+    put_in(state.sense.settle, {timer, gen})
+  end
+
+  defp arm_signal_settle(state), do: state
+
+  defp cancel_signal_settle(%__MODULE__{sense: %{settle: nil}} = state), do: state
+
+  defp cancel_signal_settle(%__MODULE__{sense: %{settle: {timer, _gen}}} = state) do
+    _ = Process.cancel_timer(timer)
+    put_in(state.sense.settle, nil)
+  end
+
+  # The detector follows the setting: built undecided when sensing is turned
+  # on (the verdict is undecided too, so the wire keeps the value last sent
+  # until it decides while the owner sees `:unknown`), dropped when it is
+  # turned off, and re-thresholded in place otherwise.
+  defp apply_detector_toggle(state, true, true) do
+    detector = LineSense.set_threshold_dbfs(state.sense.detector, state.sense.threshold_dbfs)
+    put_in(state.sense.detector, detector)
+  end
+
+  defp apply_detector_toggle(state, false, true) do
+    sense = state.sense
+    sense = %{sense | detector: new_detector(sense), verdict: nil}
+    arm_signal_settle(%{state | sense: sense})
+  end
+
+  defp apply_detector_toggle(state, true, false) do
+    state = cancel_signal_settle(state)
+    %{state | sense: %{state.sense | detector: nil, verdict: nil}}
+  end
+
+  defp apply_detector_toggle(state, false, false), do: state
+
+  defp new_detector(%{threshold_dbfs: threshold, detector_opts: opts}),
+    do: LineSense.new(Keyword.put(opts, :threshold_dbfs, threshold))
 
   # Start the clock-sync loop if it is not already running.
   defp ensure_time_loop(%__MODULE__{time_sync: %{timer: nil}} = state),
@@ -3123,7 +3357,8 @@ defmodule UniversalProxy.Audio.Input.Source do
             {:capture_failed, reason}
           )
 
-        {:retrying, if(state.sense.respawn, do: state, else: arm_capture_respawn(state))}
+        state = if state.sense.respawn, do: state, else: arm_capture_respawn(state)
+        {:retrying, sense_lost(state)}
 
       {:error, {:spawn_failed, reason}, state} ->
         Logger.error(
@@ -3134,7 +3369,7 @@ defmodule UniversalProxy.Audio.Input.Source do
         {:degraded, degrade(state, :spawn_failed)}
 
       {:error, why, state} ->
-        {:degraded, degrade(state, why)}
+        {:degraded, state |> degrade(why) |> sense_lost()}
     end
   end
 
@@ -3208,9 +3443,10 @@ defmodule UniversalProxy.Audio.Input.Source do
           {:capture_failed, reason}
         )
         |> arm_capture_respawn()
+        |> sense_lost()
 
       {:error, _why, state} ->
-        state
+        sense_lost(state)
     end
   end
 
@@ -3261,11 +3497,13 @@ defmodule UniversalProxy.Audio.Input.Source do
   defp exit_kind(_reason), do: :abnormal
 
   # The current capture is gone (it exited, or crashed). A stream it fed ends;
-  # with sensing on, a replacement is due after the backoff.
+  # with sensing on, a replacement is due after the backoff, and until it
+  # decides the signal is `absent`.
   defp capture_lost(state) do
     %{state | capture: nil, sense: %{state.sense | sync_ref: nil}}
     |> end_stream()
     |> arm_capture_respawn()
+    |> sense_lost()
   end
 
   defp arm_capture_respawn(%__MODULE__{sense: %{enabled: true} = sense, fsm: fsm} = state)
@@ -3328,11 +3566,17 @@ defmodule UniversalProxy.Audio.Input.Source do
        ),
        do: ensure_sense_capture(%{state | fsm: :ready, conn: %{conn | degraded_by: nil}})
 
+  # Degraded otherwise (a missing binary, or below trust `user`), no capture
+  # can start until the next activation: the input has nothing to offer.
+  defp apply_sense_toggle(%__MODULE__{fsm: :degraded} = state, _was, true),
+    do: sense_lost(state)
+
   defp apply_sense_toggle(state, _was, true), do: ensure_sense_capture(state)
 
-  defp new_sense(%{enabled: enabled, threshold_dbfs: threshold}, send_after)
-       when is_boolean(enabled) and is_integer(threshold) and is_function(send_after, 3) do
-    %{
+  defp new_sense(%{enabled: enabled, threshold_dbfs: threshold}, send_after, detector_opts)
+       when is_boolean(enabled) and is_integer(threshold) and threshold <= 0 and
+              is_function(send_after, 3) and is_list(detector_opts) do
+    sense = %{
       enabled: enabled,
       threshold_dbfs: threshold,
       peak: false,
@@ -3341,8 +3585,16 @@ defmodule UniversalProxy.Audio.Input.Source do
       backoff_ms: @capture_respawn_ms,
       failing: false,
       sync_ref: nil,
-      send_after: send_after
+      send_after: send_after,
+      detector_opts: detector_opts,
+      detector: nil,
+      verdict: nil,
+      sent: nil,
+      settle: nil,
+      notified: :unknown
     }
+
+    if enabled, do: %{sense | detector: new_detector(sense)}, else: sense
   end
 
   # `source@v1` was removed from `active_roles` mid-session. End any open stream
@@ -3361,7 +3613,7 @@ defmodule UniversalProxy.Audio.Input.Source do
       "Audio.Input.Source #{inspect(state.key)} source@v1 role removed mid-session; deactivating"
     )
 
-    state = end_stream(state)
+    state = state |> end_stream() |> reset_signal()
     stop_sense_capture(%{state | fsm: :awaiting_activate, conn: %{state.conn | degraded_by: nil}})
   end
 
@@ -3465,6 +3717,7 @@ defmodule UniversalProxy.Audio.Input.Source do
     state =
       state
       |> stop_sense_capture()
+      |> reset_signal()
       |> cancel_time_timer()
       |> discard_pairing()
       |> cancel_consent_wait_timer()
@@ -3504,6 +3757,7 @@ defmodule UniversalProxy.Audio.Input.Source do
         received_us: nil,
         start_requested: false
     }
+    |> notify_signal()
   end
 
   defp close_noise(nil), do: :ok

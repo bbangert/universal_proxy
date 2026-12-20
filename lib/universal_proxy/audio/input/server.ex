@@ -54,7 +54,8 @@ defmodule UniversalProxy.Audio.Input.Server do
         connection: :disconnected | :connected,
         pin: nil | String.t(),
         port: nil | :inet.port_number(),
-        last_error: nil | String.t()
+        last_error: nil | String.t(),
+        signal: :present | :absent | :unknown
       }
 
   `:status` is what a badge renders:
@@ -68,6 +69,12 @@ defmodule UniversalProxy.Audio.Input.Server do
     * `:paired` — `source@v1` active, not streaming
     * `:streaming` — capture running, audio frames going out
     * `:degraded` — active but capture cannot start (no `arecord`)
+
+  `:signal` is the input's current verdict (`:present` or `:absent`, see
+  "Signal" in `Audio.Input.Source`); `:unknown` while the role is inactive or
+  the verdict is undecided. It can run ahead of what the paired server was
+  sent (a re-key holds the wire update), and changes only on the source's
+  transitions, never per frame.
 
   The same map is merged into `list_inputs/1` rows so a LiveView that mounts
   after the events have gone by still renders the truth.
@@ -146,7 +153,8 @@ defmodule UniversalProxy.Audio.Input.Server do
           port: :inet.port_number() | nil,
           last_error: String.t() | nil,
           pairing_window: integer() | nil,
-          awaiting_pairing_offer: boolean()
+          awaiting_pairing_offer: boolean(),
+          signal: :present | :absent | :unknown
         }
 
   @default_input_state %{
@@ -159,7 +167,8 @@ defmodule UniversalProxy.Audio.Input.Server do
     pairing_window: nil,
     # A pairing attempt failed and the server has not offered a new one yet:
     # "Allow pairing" can only open the window for that next offer.
-    awaiting_pairing_offer: false
+    awaiting_pairing_offer: false,
+    signal: :unknown
   }
 
   # -- Client API --
@@ -1054,8 +1063,16 @@ defmodule UniversalProxy.Audio.Input.Server do
       status: :waiting,
       connection: :disconnected,
       pin: nil,
-      awaiting_pairing_offer: false
+      awaiting_pairing_offer: false,
+      signal: :unknown
     })
+  end
+
+  defp handle_source_event(state, key, {:signal, signal})
+       when signal in [:present, :absent, :unknown] do
+    if current_input_state(state, key).signal == signal,
+      do: state,
+      else: update_input_state(state, key, %{signal: signal})
   end
 
   defp handle_source_event(state, key, {:capture_missing, path}) do

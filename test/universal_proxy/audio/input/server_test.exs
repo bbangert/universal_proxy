@@ -745,6 +745,8 @@ defmodule UniversalProxy.Audio.Input.ServerTest do
       _input = add_usb_card!(server)
       assert_receive {:input_state, @usb_key, %{status: :waiting}}
       old_pid = source_pid(sup)
+      :ok = SourceStub.emit(old_pid, {:signal, :absent})
+      assert_receive {:input_state, @usb_key, %{signal: :absent}}
 
       # Same {slot_sub, vid, pid} key, but the card re-enumerated at a new ALSA
       # index — a remove/re-add collapsed by the hotplug debounce. It is
@@ -772,7 +774,9 @@ defmodule UniversalProxy.Audio.Input.ServerTest do
       # churn to the UI).
       assert_receive {:sendspin_input_added, %{key: @usb_key, alsa_device: "plughw:2,0"}}
       refute_received {:sendspin_input_removed, _}
-      assert [%{alsa_device: "plughw:2,0", card_index: 2}] = Server.list_inputs(server)
+      # The stopped source's verdict went with it.
+      assert [%{alsa_device: "plughw:2,0", card_index: 2, signal: :unknown}] =
+               Server.list_inputs(server)
     end
 
     test "an unchanged re-enumeration does not restart the source", %{
@@ -904,6 +908,41 @@ defmodule UniversalProxy.Audio.Input.ServerTest do
 
       :ok = SourceStub.emit(source, :stopped)
       assert_receive {:input_state, @usb_key, %{status: :paired}}
+    end
+
+    test "the source's signal rides input_state, once per change", %{
+      server: server,
+      source: source
+    } do
+      assert [%{signal: :unknown}] = Server.list_inputs(server)
+
+      :ok = SourceStub.emit(source, {:signal, :present})
+      assert_receive {:input_state, @usb_key, %{signal: :present}}
+
+      # A repeat is no change: nothing is broadcast for it. The next change is
+      # the barrier proving the repeat was handled first.
+      :ok = SourceStub.emit(source, {:signal, :present})
+      :ok = SourceStub.emit(source, {:signal, :absent})
+      assert_receive {:input_state, @usb_key, state}
+      assert state.signal == :absent
+      assert [%{signal: :absent}] = Server.list_inputs(server)
+
+      :ok = SourceStub.emit(source, {:signal, :unknown})
+      assert_receive {:input_state, @usb_key, %{signal: :unknown}}
+      refute_received {:input_state, @usb_key, _}
+    end
+
+    test "a disconnect resets the signal even without the source's own event", %{
+      server: server,
+      source: source
+    } do
+      :ok = SourceStub.emit(source, {:signal, :present})
+      assert_receive {:input_state, @usb_key, %{signal: :present}}
+
+      :ok = SourceStub.emit(source, :disconnected)
+      assert_receive {:input_state, @usb_key, %{connection: :disconnected} = state}
+      assert state.signal == :unknown
+      assert [%{signal: :unknown}] = Server.list_inputs(server)
     end
 
     test "a failed pairing clears the stale PIN but stays in :pairing", %{source: source} do
@@ -1162,6 +1201,8 @@ defmodule UniversalProxy.Audio.Input.ServerTest do
     } do
       _input = add_usb_card!(server)
       old_pid = source_pid(sup)
+      :ok = SourceStub.emit(old_pid, {:signal, :present})
+      assert_receive {:input_state, @usb_key, %{signal: :present}}
 
       ref = Process.monitor(old_pid)
       :ok = GenServer.stop(old_pid, :killed_for_test, 1_000)
@@ -1169,12 +1210,14 @@ defmodule UniversalProxy.Audio.Input.ServerTest do
 
       # `:sys.get_state/1` queues behind the Server's own :DOWN handling.
       assert :sys.get_state(server).sources == %{}
+      # A dead source's verdict does not outlive it.
+      assert [%{signal: :unknown}] = Server.list_inputs(server)
 
       # The listener behind the advertisement is gone; a live record pointing
       # at a dead port burns MA's one-shot discovery connect.
       id = {:sendspin_source, "1-1.3", 0x1D6B, 0x0105}
       assert {:remove, id} in MdnsStub.calls()
-      assert_receive {:input_state, @usb_key, %{status: :detected, port: nil}}
+      assert_receive {:input_state, @usb_key, %{status: :detected, port: nil, signal: :unknown}}
 
       # The :DOWN handler must arm the debounced re-enumeration itself: on a
       # Nerves target enumeration is uevent-driven and a source crash emits

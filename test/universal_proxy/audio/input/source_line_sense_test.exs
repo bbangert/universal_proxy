@@ -128,11 +128,18 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
   end
 
   # A paired, active, idle source on a driven capture whose first frame has
-  # been delivered (and dropped). Returns the capture and its port.
+  # been delivered (and dropped), and decided the signal on its own (K = 1),
+  # so the initial state has gone out. Returns the capture and its port.
   defp driven!(ctx) do
     psk = pair!(ctx)
-    {source, port} = start_source!(ctx, capture_opts: [arecord_path: write_driven_arecord!()])
-    peer = connect_available!(port, psk)
+
+    {source, port} =
+      start_source!(ctx,
+        capture_opts: [arecord_path: write_driven_arecord!()],
+        line_sense_detector: [present_frames: 1]
+      )
+
+    peer = activate_unsettled!(port, psk, source)
     %{capture: capture} = :sys.get_state(source)
     assert is_pid(capture)
     capture_port = :sys.get_state(capture).port
@@ -142,7 +149,18 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
     1 = :erlang.trace(source, true, [:receive])
     write_frames!(capture_port, 1)
     await_source_frame!(source)
+    {state, peer} = Peer.await_client_state!(peer)
+    assert state == %{"available" => true, "source" => %{"signal" => "present"}}
     {source, peer, capture, capture_port}
+  end
+
+  # Connect and activate, and return once the source has handled the
+  # activation (its capture spawned), without waiting for the initial state.
+  defp activate_unsettled!(port, psk, source) do
+    peer = Peer.connect!(port, clock_offset_us: @clock_offset_us, psk: psk)
+    peer = peer |> Peer.handshake!() |> Peer.hello!()
+    {_hello, peer} = Peer.await_json!(peer, "client/hello")
+    peer |> Peer.activate!() |> Peer.barrier!(source)
   end
 
   # Send `start` while the capture is suspended with `queued` frames inside
@@ -181,7 +199,8 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
   end
 
   # The test is the respawn timer: each arm is reported, and the test fires it
-  # by sending the message itself.
+  # by sending the message itself. The initial signal wait shares the seam; it
+  # is reported as `{:settle_armed, ...}` instead.
   defp start_source!(ctx, opts \\ []) do
     test = self()
 
@@ -196,15 +215,22 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
       |> Keyword.put_new(:time_burst_ms, 20)
       |> Keyword.put_new(:line_sense, @on)
       |> Keyword.put_new(:capture_opts, arecord_path: ctx.fake.path)
-      |> Keyword.put_new(:send_after, fn dest, message, ms ->
-        send(test, {:respawn_armed, dest, message, ms})
-        make_ref()
-      end)
+      |> Keyword.put_new(:send_after, &report_timer(test, &1, &2, &3))
 
     pid = start_supervised!({Source, opts})
     port = Source.port(pid)
     assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
     {pid, port}
+  end
+
+  defp report_timer(test, dest, {:signal_settle_timeout, _gen} = message, ms) do
+    send(test, {:settle_armed, dest, message, ms})
+    make_ref()
+  end
+
+  defp report_timer(test, dest, message, ms) do
+    send(test, {:respawn_armed, dest, message, ms})
+    make_ref()
   end
 
   defp pair!(ctx) do
@@ -213,13 +239,15 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
     psk
   end
 
-  defp connect_available!(port, psk) do
+  # `signal` is the initial state's: `present` for the loud fakes, `absent`
+  # where the capture cannot deliver.
+  defp connect_available!(port, psk, signal \\ "present") do
     peer = Peer.connect!(port, clock_offset_us: @clock_offset_us, psk: psk)
     peer = peer |> Peer.handshake!() |> Peer.hello!()
     {_hello, peer} = Peer.await_json!(peer, "client/hello")
     peer = Peer.activate!(peer)
     {state, peer} = Peer.await_client_state!(peer)
-    assert state == %{"available" => true, "source" => %{"signal" => "present"}}
+    assert state == %{"available" => true, "source" => %{"signal" => signal}}
     peer
   end
 
@@ -684,9 +712,10 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
       assert %{fsm: :awaiting_activate, capture: nil} = :sys.get_state(source)
 
       # Started at this activation, or at the old capture's `{:EXIT, _}` if
-      # that arrives later; delivering either way.
-      _peer = Peer.activate!(peer)
-      await_source_frame!(source)
+      # that arrives later; delivering either way. The new activation's initial
+      # state waits for the new capture to decide the signal.
+      {state, _peer} = peer |> Peer.activate!() |> Peer.await_client_state!()
+      assert state == %{"available" => true, "source" => %{"signal" => "present"}}
       assert %{fsm: :ready, capture: capture2} = :sys.get_state(source)
       assert is_pid(capture2) and capture2 != capture
       assert spawns(ctx.fake) == 2
@@ -767,7 +796,7 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
 
       log =
         with_log_level(:debug, fn ->
-          _peer = connect_available!(port, psk)
+          _peer = connect_available!(port, psk, "absent")
 
           delays =
             for _n <- 1..7 do
@@ -835,7 +864,7 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
 
       log =
         capture_log(fn ->
-          _peer = connect_available!(port, psk)
+          _peer = connect_available!(port, psk, "absent")
           assert_receive {:respawn_armed, ^source, fire, 1_000}, 5_000
           send(source, fire)
           assert_receive {:respawn_armed, ^source, _fire, 2_000}, 5_000
@@ -853,7 +882,7 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
       {source, port} = start_source!(ctx, capture_opts: [arecord_path: missing])
 
       capture_log(fn ->
-        _peer = port |> connect_available!(psk) |> Peer.barrier!(source)
+        _peer = port |> connect_available!(psk, "absent") |> Peer.barrier!(source)
       end)
 
       assert_received {:source_event, @key, {:capture_missing, ^missing}}
@@ -868,7 +897,7 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
       {source, port} = start_source!(ctx, capture_opts: [arecord_path: fake.path])
 
       capture_log(fn ->
-        peer = connect_available!(port, psk)
+        peer = connect_available!(port, psk, "absent")
         assert_receive {:respawn_armed, ^source, fire, 1_000}, 5_000
         send(source, fire)
         assert_receive {:respawn_armed, ^source, _fire, 2_000}, 5_000
@@ -884,7 +913,7 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
         assert_receive {:source_event, @key, :disconnected}, 2_000
         assert %{sense: %{backoff_ms: 1_000, failing: false}} = :sys.get_state(source)
 
-        _peer = connect_available!(port, psk)
+        _peer = connect_available!(port, psk, "absent")
         assert_receive {:respawn_armed, ^source, _fire, 1_000}, 5_000
         assert_received {:source_event, @key, {:error, {:capture_exit, 3}}}
       end)
@@ -1004,6 +1033,11 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
 
       assert log =~ ~r/\} capture exited with status 3/
       {_end, peer} = Peer.await_json!(peer, "client-stream/end")
+      # The lost capture took the signal with it; the respawned one restores it.
+      {lost, peer} = Peer.await_client_state!(peer)
+      assert lost["source"] == %{"signal" => "absent"}
+      {back, peer} = Peer.await_client_state!(peer)
+      assert back["source"] == %{"signal" => "present"}
       peer = %{peer | audio: []}
       assert %{fsm: :ready, capture: capture2} = :sys.get_state(source)
       assert is_pid(capture2)
@@ -1122,7 +1156,7 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
 
       {{peer, fire}, log} =
         with_log(fn ->
-          peer = connect_available!(port, psk)
+          peer = connect_available!(port, psk, "absent")
           assert_receive {:respawn_armed, ^source, {:capture_respawn, gen} = fire, 1_000}, 5_000
           assert_received {:source_event, @key, {:error, {:capture_failed, _reason}}}
 
@@ -1166,7 +1200,7 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
 
       {peer, _log} =
         with_log(fn ->
-          peer = connect_available!(port, psk)
+          peer = connect_available!(port, psk, "absent")
           assert_receive {:respawn_armed, ^source, _fire, 1_000}, 5_000
           peer
         end)
@@ -1379,6 +1413,10 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
           assert_receive {:respawn_armed, ^source, fire, _}, 5_000
           fire
         end)
+
+      # The loss was reported before the re-key began.
+      {lost, peer} = Peer.await_client_state!(peer)
+      assert lost["source"] == %{"signal" => "absent"}
 
       peer = Peer.rehandshake!(peer, psk, tolerate_time: true)
       send(source, fire)
