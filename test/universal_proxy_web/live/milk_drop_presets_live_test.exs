@@ -24,6 +24,10 @@ defmodule UniversalProxyWeb.MilkDropPresetsLiveTest do
   @uploads :milkdrop_presets_live_test_uploads
   @mib 1024 * 1024
   @hostile "<img src=x onerror=alert(1)>.milk"
+  # render_async/2 returns once the command finishes; a lock saved with
+  # no session is a synced DETS write, which a loaded runner can hold for
+  # well past the 100 ms default.
+  @async_timeout 5_000
 
   @moduletag :tmp_dir
 
@@ -36,6 +40,10 @@ defmodule UniversalProxyWeb.MilkDropPresetsLiveTest do
 
     def set_reply(server, reply), do: GenServer.call(server, {:set_reply, reply})
 
+    # Releases the play currently held by a `{:gate, reply}` reply. Send it
+    # only once that play is known to be blocked.
+    def release(server), do: send(server, :release)
+
     @impl true
     def init(opts), do: {:ok, %{test: Keyword.fetch!(opts, :test), reply: :ok}}
 
@@ -46,9 +54,12 @@ defmodule UniversalProxyWeb.MilkDropPresetsLiveTest do
       send(state.test, {:play, id, lock?})
 
       case state.reply do
-        {:delay, ms, reply} ->
-          Process.sleep(ms)
-          {:reply, reply, state}
+        {:gate, reply} ->
+          receive do
+            :release -> {:reply, reply, state}
+          after
+            30_000 -> {:reply, {:error, :gate_never_released}, state}
+          end
 
         reply ->
           {:reply, reply, state}
@@ -486,50 +497,56 @@ defmodule UniversalProxyWeb.MilkDropPresetsLiveTest do
 
   describe "play and lock" do
     test "play calls the display and flashes the result", %{conn: conn, display: display} do
-      FakeDisplay.set_reply(display, {:delay, 300, :ok})
+      FakeDisplay.set_reply(display, {:gate, :ok})
       {:ok, view, _html} = live(conn, "/audio/milkdrop")
       view |> element("#play-#{key("Preset 001.milk")}") |> render_click()
+      assert_receive {:play, "Preset 001.milk", false}, @async_timeout
       assert has_element?(view, "#now-playing-pending", "Starting Preset 001…")
-      assert_receive {:play, "Preset 001.milk", false}
-      render_async(view, 2_000)
+      FakeDisplay.release(display)
+      render_async(view, @async_timeout)
       assert render(view) =~ "Showing Preset 001 on the TV."
       refute has_element?(view, "#now-playing-pending")
     end
 
     test "plays reach the display in click order, the latest waiting one winning",
          %{conn: conn, display: display} do
-      FakeDisplay.set_reply(display, {:delay, 300, :ok})
+      FakeDisplay.set_reply(display, {:gate, :ok})
       {:ok, view, _html} = live(conn, "/audio/milkdrop")
 
-      for n <- ~w(001 002 003),
+      view |> element("#play-#{key("Preset 001.milk")}") |> render_click()
+      assert_receive {:play, "Preset 001.milk", false}, @async_timeout
+
+      for n <- ~w(002 003),
           do: view |> element("#play-#{key("Preset #{n}.milk")}") |> render_click()
 
-      assert_receive {:play, "Preset 001.milk", false}, 1_000
-      assert_receive {:play, "Preset 003.milk", false}, 2_000
+      FakeDisplay.release(display)
+      assert_receive {:play, "Preset 003.milk", false}, @async_timeout
+      FakeDisplay.release(display)
       refute_received {:play, "Preset 002.milk", _}
-      render_async(view, 2_000)
+      render_async(view, @async_timeout)
       assert render(view) =~ "Showing Preset 003 on the TV."
     end
 
     test "an unlock clicked while a lock runs goes out after it", %{conn: conn, display: display} do
-      FakeDisplay.set_reply(display, {:delay, 300, :ok})
+      FakeDisplay.set_reply(display, {:gate, :ok})
       id = "Preset 004.milk"
       {:ok, _} = Store.update(%{locked: "Preset 009.milk"})
       {:ok, view, _html} = live(conn, "/audio/milkdrop")
 
       view |> element("#lock-#{key(id)}") |> render_click()
       view |> element("#unlock") |> render_click()
-      assert_receive {:play, ^id, true}, 1_000
+      assert_receive {:play, ^id, true}, @async_timeout
       refute_received :unlock
-      assert_receive :unlock, 2_000
-      render_async(view, 2_000)
+      FakeDisplay.release(display)
+      assert_receive :unlock, @async_timeout
+      render_async(view, @async_timeout)
     end
 
     test "a refusal is explained", %{conn: conn, display: display} do
       FakeDisplay.set_reply(display, {:error, {:refused, :skipped}})
       {:ok, view, _html} = live(conn, "/audio/milkdrop")
       view |> element("#play-#{key("Preset 001.milk")}") |> render_click()
-      render_async(view)
+      render_async(view, @async_timeout)
       assert render(view) =~ "Preset 001 is skipped on this device."
     end
 
@@ -539,7 +556,7 @@ defmodule UniversalProxyWeb.MilkDropPresetsLiveTest do
       {:ok, view, _html} = live(conn, "/audio/milkdrop")
 
       view |> element("#lock-#{key(id)}") |> render_click()
-      render_async(view)
+      render_async(view, @async_timeout)
       assert render(view) =~ "MilkDrop isn&#39;t on screen; it will start on Preset 004."
       assert Store.settings().locked == id
       wait_until(fn -> row_html(view, id) =~ "Locked" end)
@@ -568,21 +585,21 @@ defmodule UniversalProxyWeb.MilkDropPresetsLiveTest do
 
       wait_until(fn -> has_element?(view, "#now-playing-name") end)
       view |> element("#unlock") |> render_click()
-      assert_receive :unlock
-      render_async(view)
+      assert_receive :unlock, @async_timeout
+      render_async(view, @async_timeout)
       # The session's owner persists it (from the renderer's answer).
       assert Store.settings().locked == id
 
       # Idempotent: again is harmless.
       assert MilkDrop.unlock(display: @display) == :ok
-      assert_receive :unlock
+      assert_receive :unlock, @async_timeout
     end
 
     test "play without a visualizer session says so", %{conn: conn} do
       Application.put_env(:universal_proxy, :milkdrop_display, :milkdrop_presets_live_no_display)
       {:ok, view, _html} = live(conn, "/audio/milkdrop")
       view |> element("#play-#{key("Preset 001.milk")}") |> render_click()
-      render_async(view)
+      render_async(view, @async_timeout)
       assert render(view) =~ "MilkDrop isn&#39;t on screen. Pick it as the TV display mode"
       assert Store.settings().locked == nil
     end
@@ -595,7 +612,7 @@ defmodule UniversalProxyWeb.MilkDropPresetsLiveTest do
 
       {:ok, _} = Store.update(%{include_high_frequency: true})
       view |> element("#play-#{key("high_frequency/Flash.milk")}") |> render_click()
-      assert_receive {:play, "high_frequency/Flash.milk", false}
+      assert_receive {:play, "high_frequency/Flash.milk", false}, @async_timeout
     end
 
     test "now playing marks the header and the row", %{conn: conn} do
@@ -787,7 +804,7 @@ defmodule UniversalProxyWeb.MilkDropPresetsLiveTest do
     wait_until(fn -> has_element?(view, "#now-playing-locked") end)
     assert view |> element("#now-playing-locked") |> render() =~ "Preset 004"
     view |> element("#play-#{key("high_frequency/Flash.milk")}") |> render_click()
-    assert_receive {:play, "high_frequency/Flash.milk", false}
+    assert_receive {:play, "high_frequency/Flash.milk", false}, @async_timeout
   end
 
   describe "uploads" do

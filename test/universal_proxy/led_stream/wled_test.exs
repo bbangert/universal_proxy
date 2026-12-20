@@ -16,6 +16,25 @@ defmodule UniversalProxy.LedStream.WledTest do
 
   @map %{mode: :map, pixels: [{:group, 1}, {:group, 2}, {:node, "AA"}]}
 
+  # For the tests that aren't about the deadline: the Store read is a
+  # real DETS lookup, which a loaded host can hold past the 500 ms
+  # default. A healthy read still answers at once.
+  @generous_ms 5_000
+
+  # A receiver that never answers, and tells the test each time it is asked.
+  defp stalled_receiver do
+    test = self()
+    start_supervised!({Task, fn -> stalled(test) end}, id: :e131)
+  end
+
+  defp stalled(test) do
+    receive do
+      message ->
+        send(test, {:stalled_receiver_asked, message})
+        stalled(test)
+    end
+  end
+
   test "info identifies a DDP-capable WLED with the mapped pixel count" do
     info = Wled.info(device(%{pixel_map: @map}))
 
@@ -139,6 +158,7 @@ defmodule UniversalProxy.LedStream.WledTest do
       opts = [
         store: store,
         receivers: receivers,
+        deadline_ms: @generous_ms,
         config_fun: fn -> %{name: "node-a", mac: "b8:27:eb:07:50:7f"} end
       ]
 
@@ -188,15 +208,11 @@ defmodule UniversalProxy.LedStream.WledTest do
     # Only the DDP receiver is asked: a stalled E1.31 one beside it
     # (Receiver.status/1 waits 1 s) mustn't push past the deadline.
     test "a stalled E1.31 receiver beside a healthy DDP one: still up", ctx do
-      e131 = start_supervised!({Agent, fn -> nil end}, id: :e131)
-      :ok = :sys.suspend(e131)
-
       receivers =
-        start_supervised!({ReceiversStub, others: %{e131: e131}}, id: :with_e131)
+        start_supervised!({ReceiversStub, others: %{e131: stalled_receiver()}}, id: :with_e131)
 
-      result = Wled.device(Keyword.put(ctx.opts, :receivers, receivers))
-      :ok = :sys.resume(e131)
-      assert {:ok, %{name: "node-a"}} = result
+      assert {:ok, %{name: "node-a"}} = Wled.device(Keyword.put(ctx.opts, :receivers, receivers))
+      refute_received {:stalled_receiver_asked, _}
     end
 
     test "one deadline covers the identity too: a wedged config read is down", ctx do
@@ -233,7 +249,7 @@ defmodule UniversalProxy.LedStream.WledTest do
     end
 
     test "says why it is down", ctx do
-      opts = [store: ctx.store, receivers: ctx.receivers]
+      opts = [store: ctx.store, receivers: ctx.receivers, timeout: @generous_ms]
       assert Wled.check(opts) == {:down, :off}
       :ok = Store.put_settings(%{enabled?: true}, ctx.store)
       assert {:ok, %{enabled?: true}} = Wled.check(opts)
@@ -243,19 +259,17 @@ defmodule UniversalProxy.LedStream.WledTest do
     end
 
     # The advertiser's check: a stalled E1.31 receiver neither downs the
-    # face nor holds the check past its timeout.
+    # face nor holds the check up, because it is never asked.
     test "a stalled E1.31 receiver doesn't hold the check up", ctx do
       :ok = Store.put_settings(%{enabled?: true}, ctx.store)
-      e131 = start_supervised!({Agent, fn -> nil end}, id: :e131)
-      :ok = :sys.suspend(e131)
-      receivers = start_supervised!({ReceiversStub, others: %{e131: e131}}, id: :with_e131)
 
-      {us, result} =
-        :timer.tc(fn -> Wled.check(store: ctx.store, receivers: receivers, timeout: 200) end)
+      receivers =
+        start_supervised!({ReceiversStub, others: %{e131: stalled_receiver()}}, id: :with_e131)
 
-      :ok = :sys.resume(e131)
-      assert {:ok, %{enabled?: true}} = result
-      assert us < 600_000
+      assert {:ok, %{enabled?: true}} =
+               Wled.check(store: ctx.store, receivers: receivers, timeout: @generous_ms)
+
+      refute_received {:stalled_receiver_asked, _}
     end
   end
 end
