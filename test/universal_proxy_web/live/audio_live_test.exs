@@ -2112,6 +2112,15 @@ defmodule UniversalProxyWeb.AudioLiveTest do
       assert render(view) =~ "Detect signal"
     end
 
+    test "threshold field is a plain text input without native range validation", %{conn: conn} do
+      {view, id} = mount_sensing(conn)
+      sel = "#input-line-sense-threshold-#{id}"
+      assert has_element?(view, sel <> "[type=\"text\"]")
+      refute has_element?(view, sel <> "[min]")
+      refute has_element?(view, sel <> "[max]")
+      refute has_element?(view, sel <> "[step]")
+    end
+
     test "threshold field is disabled while sensing is off", %{conn: conn} do
       {view, id} = mount_sensing(conn)
       sel = "#input-line-sense-threshold-#{id}"

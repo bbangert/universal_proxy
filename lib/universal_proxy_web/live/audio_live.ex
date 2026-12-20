@@ -1101,12 +1101,10 @@ defmodule UniversalProxyWeb.AudioLive do
           class="flex items-center gap-3"
         >
           <input
-            type="number"
+            type="text"
             id={"input-line-sense-threshold-#{@id}"}
             name="value"
-            min={line_sense_min()}
-            max={line_sense_max()}
-            step="1"
+            autocomplete="off"
             value={@input.line_sense.threshold_dbfs}
             disabled={not @input.line_sense.enabled}
             phx-debounce="blur"
@@ -2115,9 +2113,6 @@ defmodule UniversalProxyWeb.AudioLive do
       _ -> :error
     end
   end
-
-  defp line_sense_min, do: @line_sense_min
-  defp line_sense_max, do: @line_sense_max
 
   defp as_integer(v) when is_integer(v), do: v
   defp as_integer(_), do: nil
