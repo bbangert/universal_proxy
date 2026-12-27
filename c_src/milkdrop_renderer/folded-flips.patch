@@ -194,7 +194,7 @@
 +        {
 +            try
 +            {
-+                m_shader.CompileProgram(vertex, native);
++                m_shader.CompileProgram(vertex, native, true);
 +                m_samplesNative = true;
 +                return;
 +            }
@@ -364,3 +364,87 @@
      bool cacheFlip{false};
      bool omitUnusedVectors{false};
      bool retainGeometry{false};
+--- a/src/libprojectM/Renderer/Shader.hpp
++++ b/src/libprojectM/Renderer/Shader.hpp
+@@ -93,9 +93,10 @@
+      * @throws ShaderException Thrown if compilation of a shader or program linking failed.
+      * @param vertexShaderSource The vertex shader source.
+      * @param fragmentShaderSource The fragment shader source.
++     * @param speculative Log failures at debug level when a fallback will be tried.
+      */
+     void CompileProgram(const std::string& vertexShaderSource,
+-                        const std::string& fragmentShaderSource);
++                        const std::string& fragmentShaderSource, bool speculative = false);
+ 
+     /**
+      * @brief Validates that the program can run in the current state.
+@@ -212,7 +213,7 @@
+      * @param type The shader type, e.g. GL_VERTEX_SHADER.
+      * @return The shader ID.
+      */
+-    auto CompileShader(const std::string& source, GLenum type) -> GLuint;
++    auto CompileShader(const std::string& source, GLenum type, bool speculative) -> GLuint;
+ 
+     GLuint m_shaderProgram{}; //!< The program ID.
+ };
+--- a/src/libprojectM/Renderer/Shader.cpp
++++ b/src/libprojectM/Renderer/Shader.cpp
+@@ -92,13 +92,13 @@
+ }
+ 
+ void Shader::CompileProgram(const std::string& vertexShaderSource,
+-                            const std::string& fragmentShaderSource)
+-{
+-    auto vertexShader = CompileShader(vertexShaderSource, GL_VERTEX_SHADER);
++                            const std::string& fragmentShaderSource, bool speculative)
++{
++    auto vertexShader = CompileShader(vertexShaderSource, GL_VERTEX_SHADER, speculative);
+     GLuint fragmentShader{};
+     try
+     {
+-        fragmentShader = CompileShader(fragmentShaderSource, GL_FRAGMENT_SHADER);
++        fragmentShader = CompileShader(fragmentShaderSource, GL_FRAGMENT_SHADER, speculative);
+     }
+     catch (const ShaderException&)
+     {
+@@ -137,7 +137,14 @@
+     glGetProgramInfoLog(m_shaderProgram, infoLogLength, nullptr, message.data());
+ 
+     std::string linkError = "[Shader] Error linking compiled shader program: " + std::string(message.data());
+-    LOG_ERROR(linkError);
++    if (speculative)
++    {
++        LOG_DEBUG(linkError);
++    }
++    else
++    {
++        LOG_ERROR(linkError);
++    }
+     LOG_DEBUG("[Shader] Vertex shader source: " + vertexShaderSource);
+     LOG_DEBUG("[Shader] Fragment shader source: " + fragmentShaderSource);
+     throw ShaderException(linkError, ShaderException::Kind::Link);
+@@ -282,7 +289,7 @@
+     glUniformMatrix4fv(location, 1, GL_FALSE, glm::value_ptr(values));
+ }
+ 
+-GLuint Shader::CompileShader(const std::string& source, GLenum type)
++GLuint Shader::CompileShader(const std::string& source, GLenum type, bool speculative)
+ {
+     GLint shaderCompiled{};
+ 
+@@ -305,7 +312,14 @@
+     glDeleteShader(shader);
+ 
+     std::string compileError = "[Shader] Error compiling " + std::string(type == GL_VERTEX_SHADER ? "vertex" : "fragment") + " shader: " + std::string(message.data());
+-    LOG_ERROR(compileError);
++    if (speculative)
++    {
++        LOG_DEBUG(compileError);
++    }
++    else
++    {
++        LOG_ERROR(compileError);
++    }
+     LOG_DEBUG("[Shader] Failed source: " + source);
+     throw ShaderException(compileError, ShaderException::Kind::Compile);
+ }

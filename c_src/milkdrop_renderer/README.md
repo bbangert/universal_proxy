@@ -823,7 +823,9 @@ only when reading the native feedback image. Classic echo and gamma
 draws reflect the geometry and texture coordinates together so the
 final image needs no correction pass. Unsupported sampler uses,
 including point reads, retain the original copy for that stage.
-A shader compiler rejecting the variant retries the original GLSL.
+If the variant fails to compile or link, projectM logs debug diagnostics
+and retries the original GLSL. Failure of the original still counts as a
+shader error during warm-up.
 
 ### Skip tile loads before full overwrites
 
@@ -842,7 +844,9 @@ invalidates the default framebuffer before drawing the scanout crop.
 Only use this option when pixels outside that crop are disposable.
 Caller-owned direct FBOs and GLES2 direct output skip invalidation.
 Shaders containing GLSL `discard`, including translated HLSL `clip`,
-retain their destination. Compare mask 31 with 15, or `:tile_discard`
+retain their destination. These composites always render offscreen so
+discarded pixels retain the internal framebuffer contents even when
+direct output is requested. Compare mask 31 with 15, or `:tile_discard`
 with `:folded_flips` in the application benchmark setting. Firmware includes tile discard.
 
 ### Per-vertex arithmetic trial

@@ -6,10 +6,28 @@
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
+#include <string_view>
 
 #define REQUIRE(condition) do { if (!(condition)) { \
     std::fprintf(stderr, "line %d failed: %s\n", __LINE__, #condition); std::exit(1); \
 } } while (false)
+
+#ifdef PROJECTM_HAS_FOLDED_FLIPS
+// Inject a compiler rejection through the pinned projectM GL loader. Only
+// the speculative fragment source contains the generated helper.
+extern "C" decltype(&glShaderSource) glad_glShaderSource;
+static decltype(&glShaderSource) original_source;
+static unsigned rejected;
+static void reject_folded(GLuint shader, GLsizei count, const GLchar* const* source, const GLint* lengths) {
+    if (count == 1 && std::string_view(source[0]).find("pmNativeMain") != std::string_view::npos) {
+        ++rejected;
+        const GLchar* invalid = "#error rejected folded shader";
+        original_source(shader, 1, &invalid, nullptr);
+        return;
+    }
+    original_source(shader, count, source, lengths);
+}
+#endif
 
 int main() {
     EGLDisplay display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
@@ -36,26 +54,39 @@ int main() {
         REQUIRE(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
     };
     attach(tex);
-    auto run = [&](bool borrow, unsigned options = 0, const char* preset = TEST_PRESET, bool direct = false) {
+    auto run = [&](bool borrow, unsigned options = 0, const char* preset = TEST_PRESET, bool direct = false,
+                   bool reject_variant = false) {
         md::Visualizer vis;
         std::string err;
         REQUIRE(vis.create(err, options));
         vis.configure({w, h}, 48, 36, 60, 0.5);
+#ifdef PROJECTM_HAS_FOLDED_FLIPS
+        if (reject_variant) {
+            original_source = glad_glShaderSource;
+            rejected = 0;
+            glad_glShaderSource = reject_folded;
+        }
+#endif
+        const auto errors = vis.error_logs();
         REQUIRE(vis.preload(preset).reason.empty());
         REQUIRE(vis.activate(false, err));
         std::vector<unsigned char> pixels(w*h*4*5);
         for (int i = 0; i < 4; ++i) {
             md::Visualizer::Trial trial{17, fbo};
             auto output = vis.render(fbo, 1.0 + i / 60.0, borrow, direct ? &trial : nullptr);
-            REQUIRE(trial.direct == direct);
+            REQUIRE(trial.direct == (direct && !borrow));
             REQUIRE((output != 0) == borrow);
             attach(borrow ? output : tex);
-            glReadPixels(0, direct ? 17 : 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data() + i*w*h*4);
+            glReadPixels(0, trial.direct ? 17 : 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data() + i*w*h*4);
             REQUIRE(glGetError() == GL_NO_ERROR);
             attach(tex);
         }
 #ifdef PROJECTM_HAS_FOLDED_FLIPS
-        if ((options & 8) && std::string(preset) != POINT_PRESET) REQUIRE(vis.flip_draws() == 0);
+        if (reject_variant) {
+            glad_glShaderSource = original_source;
+            REQUIRE(rejected > 0);
+            REQUIRE(vis.error_logs() == errors);
+        } else if ((options & 8) && std::string(preset) != POINT_PRESET) REQUIRE(vis.flip_draws() == 0);
         else REQUIRE(vis.flip_draws() >= 4);
 #endif
         REQUIRE(vis.preload(preset).reason.empty());
@@ -102,6 +133,7 @@ int main() {
                     }
     }
     REQUIRE(run(true, 15, FEEDBACK_PRESET) == feedback);
+    REQUIRE(run(true, 15, FEEDBACK_PRESET, false, true) == feedback);
     REQUIRE(run(true, 15, VECTOR_PRESET) == vectors);
     REQUIRE(run(false, 15, FEEDBACK_PRESET, true) == feedback);
     REQUIRE(run(false, 15, VECTOR_PRESET, true) == vectors);
@@ -115,7 +147,12 @@ int main() {
     }
 #endif
 #ifdef PROJECTM_HAS_TILE_DISCARD
-    REQUIRE(run(true, 31, CLIP_PRESET) == run(true, 15, CLIP_PRESET));
+    // Direct requested, borrowed texture expected. A recycled scanout
+    // buffer has no defined history for pixels killed by clip().
+    const auto clipped = run(true, 15, CLIP_PRESET);
+    REQUIRE(run(false, 0, CLIP_PRESET) == clipped);
+    REQUIRE(run(true, 31, CLIP_PRESET) == clipped);
+    REQUIRE(run(true, 31, CLIP_PRESET, true) == clipped);
     for (const char* fixture : {FEEDBACK_PRESET, VECTOR_PRESET, DEFAULT_WARP_PRESET, POINT_PRESET}) {
         const auto reference = run(true, 15, fixture);
         REQUIRE(run(true, 31, fixture) == reference);
