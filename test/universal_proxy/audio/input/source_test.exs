@@ -2307,6 +2307,15 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
   end
 
   describe "activities" do
+    test "a mixed activation containing an unadvertised role is unauthorized", ctx do
+      psk = pair!(ctx)
+      {_source, port} = start_source!(ctx)
+      peer = port |> Peer.connect!(psk: psk) |> Peer.handshake!() |> Peer.hello!()
+      {_hello, peer} = Peer.await_json!(peer, "client/hello")
+      peer = Peer.activate!(peer, roles: ["source@v1", "player@v1"])
+      assert {%{"reason" => "unauthorized"}, _} = Peer.await_json!(peer, "client/goodbye")
+    end
+
     test "an unknown activity value is not an allowed set: goodbye unauthorized", ctx do
       psk = pair!(ctx)
       {_source, port} = start_source!(ctx)

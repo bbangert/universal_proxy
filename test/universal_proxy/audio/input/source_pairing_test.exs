@@ -2470,6 +2470,16 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
       refute_paired!(ctx.store)
     end
 
+    test "pairing PSK does not offer any emission format", ctx do
+      {_source, port} = start_source!(ctx)
+      {_hello, peer} = connect_hello!(port, psk: pairing_psk!(ctx), psk_category: :pairing)
+      params = Map.put(@psk_pairing_params, "format", "qr_code")
+      peer = Peer.activate!(peer, roles: [], activities: ["pairing"], pairing: params)
+
+      assert {%{"reason" => "method_not_supported", "pairing_index" => 1}, _} =
+               Peer.await_json!(peer, "pair/abort")
+    end
+
     test "a code method on a pairing-PSK session is method_not_supported", ctx do
       {_source, port} = start_source!(ctx)
       {_hello, peer} = connect_hello!(port, psk: pairing_psk!(ctx), psk_category: :pairing)
