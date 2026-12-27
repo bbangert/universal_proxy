@@ -1,0 +1,65 @@
+run,group,preset,variant,window,settled,rung,interval,mesh,mesh_changes,flip_draws,blur_draws,feedback_options,fps,late,frames,flip_p50_ms,flip_p95_ms,flip_p99_ms,frame_ms,gpu_ms,mesh_ms,direct_frames,borrowed_frames,scaled_flips,compact_flips,rendered_frames,pcm_ok,pcm_silent,temp_c,arm_mhz
+1,blur2,007.milk,original,1,0,960x540,2,48x36,0,0,304,15,36.0,72,72,25.0,33.331,57.436,22.9,26.5,0.372,73,1,72,0,74,74,0,69.6,1300
+1,blur2,007.milk,original,2,1,960x540,2,48x36,0,0,324,15,40.0,81,81,25.0,25.005,25.126,21.5,25.0,0.355,81,0,81,0,81,81,0,70.6,1400
+1,blur2,007.milk,original,3,1,960x540,2,48x36,0,0,324,15,40.1,78,81,24.999,25.05,33.34,21.2,24.9,0.338,81,0,81,0,81,81,0,69.1,1500
+1,blur2,007.milk,original,4,1,960x540,2,48x36,0,0,320,15,40.0,80,80,25.0,25.006,25.05,21.9,25.0,0.339,80,0,80,0,80,80,0,69.6,1500
+2,blur2,007.milk,blur,1,0,960x540,2,48x36,0,0,308,31,36.2,73,73,25.0,33.255,57.024,22.6,26.5,0.335,74,1,73,0,75,75,0,69.1,1400
+2,blur2,007.milk,blur,2,1,960x540,2,48x36,0,0,320,31,40.0,80,80,25.0,25.007,25.045,22.0,25.0,0.334,80,0,80,0,80,80,0,69.1,1500
+2,blur2,007.milk,blur,3,1,960x540,2,48x36,0,0,320,31,39.9,80,80,25.0,25.01,25.164,21.3,24.9,0.326,80,0,80,0,80,80,0,70.1,1500
+2,blur2,007.milk,blur,4,1,960x540,2,48x36,0,0,320,31,40.0,78,80,25.0,25.035,33.338,21.7,25.0,0.348,80,0,80,0,80,80,0,69.6,1400
+3,blur3,Stahlregen & geiss + rovastar + flexi - Altar to a Shadow Eminence (Coffee and distortions).milk,blur,1,0,960x540,2,48x36,0,0,684,31,54.9,2,110,16.666,16.717,33.34,6.5,15.0,0.065,111,1,110,0,112,112,0,70.1,600
+3,blur3,Stahlregen & geiss + rovastar + flexi - Altar to a Shadow Eminence (Coffee and distortions).milk,blur,2,1,960x540,2,48x36,0,0,726,31,60.3,0,121,16.667,16.709,16.794,5.0,14.0,0.052,121,0,121,0,121,121,0,68.7,600
+3,blur3,Stahlregen & geiss + rovastar + flexi - Altar to a Shadow Eminence (Coffee and distortions).milk,blur,3,1,960x540,2,48x36,0,0,720,31,60.0,0,120,16.666,16.685,16.816,4.9,14.0,0.059,120,0,120,0,120,120,0,69.6,600
+3,blur3,Stahlregen & geiss + rovastar + flexi - Altar to a Shadow Eminence (Coffee and distortions).milk,blur,4,1,960x540,2,48x36,0,0,720,31,60.0,0,120,16.666,16.697,16.756,5.0,14.0,0.052,120,0,120,0,120,120,0,69.6,1500
+4,blur3,Stahlregen & geiss + rovastar + flexi - Altar to a Shadow Eminence (Coffee and distortions).milk,original,1,0,960x540,2,48x36,0,0,684,15,54.7,2,110,16.666,16.726,33.34,6.8,15.1,0.053,111,1,110,0,112,112,0,68.2,1500
+4,blur3,Stahlregen & geiss + rovastar + flexi - Altar to a Shadow Eminence (Coffee and distortions).milk,original,2,1,960x540,2,48x36,0,0,726,15,60.3,0,121,16.666,16.68,16.711,5.1,14.0,0.054,121,0,121,0,121,121,0,67.7,1500
+4,blur3,Stahlregen & geiss + rovastar + flexi - Altar to a Shadow Eminence (Coffee and distortions).milk,original,3,1,960x540,2,48x36,0,0,720,15,59.7,0,120,16.667,16.684,16.78,5.0,14.0,0.058,120,0,120,0,120,120,0,69.1,1500
+4,blur3,Stahlregen & geiss + rovastar + flexi - Altar to a Shadow Eminence (Coffee and distortions).milk,original,4,1,960x540,2,48x36,0,0,726,15,60.3,0,121,16.667,16.677,16.748,5.1,14.0,0.055,121,0,121,0,121,121,0,68.7,800
+5,blur2,"suksma - g-martin m-m w-!mu$ wp-m c-m - getting beat isn't embarrassing, it's no one cares.milk",original,1,0,960x540,2,48x36,0,0,396,15,47.4,32,95,16.674,25.004,49.173,11.1,20.1,1.101,96,1,95,0,97,97,0,69.1,700
+5,blur2,"suksma - g-martin m-m w-!mu$ wp-m c-m - getting beat isn't embarrassing, it's no one cares.milk",original,2,1,960x540,2,48x36,0,0,412,15,51.2,34,103,16.669,25.006,25.007,10.0,19.4,1.094,103,0,103,0,103,103,0,69.1,1500
+5,blur2,"suksma - g-martin m-m w-!mu$ wp-m c-m - getting beat isn't embarrassing, it's no one cares.milk",original,3,1,960x540,2,48x36,0,0,384,15,47.8,48,96,16.685,25.014,25.099,11.7,20.7,0.921,96,0,96,0,96,96,0,68.7,1500
+5,blur2,"suksma - g-martin m-m w-!mu$ wp-m c-m - getting beat isn't embarrassing, it's no one cares.milk",original,4,1,960x540,2,48x36,0,0,404,15,50.4,40,101,16.672,25.01,25.063,9.8,19.8,1.043,101,0,101,0,101,101,0,68.2,800
+6,blur2,"suksma - g-martin m-m w-!mu$ wp-m c-m - getting beat isn't embarrassing, it's no one cares.milk",blur,1,0,960x540,2,48x36,0,0,400,31,47.8,30,96,16.67,25.049,65.906,10.9,20.0,0.894,97,1,96,0,98,98,0,69.6,1500
+6,blur2,"suksma - g-martin m-m w-!mu$ wp-m c-m - getting beat isn't embarrassing, it's no one cares.milk",blur,2,1,960x540,2,48x36,0,0,416,31,51.7,32,104,16.67,25.005,25.013,9.5,19.0,0.945,104,0,104,0,104,104,0,70.6,700
+6,blur2,"suksma - g-martin m-m w-!mu$ wp-m c-m - getting beat isn't embarrassing, it's no one cares.milk",blur,3,1,960x540,2,48x36,0,0,376,31,46.8,52,94,24.972,25.017,33.332,13.4,21.3,0.799,94,0,94,0,94,94,0,68.2,700
+6,blur2,"suksma - g-martin m-m w-!mu$ wp-m c-m - getting beat isn't embarrassing, it's no one cares.milk",blur,4,1,960x540,2,48x36,0,0,408,31,50.6,39,102,16.671,25.007,25.015,9.8,19.7,0.944,102,0,102,0,102,102,0,68.2,700
+7,blur2,LuxXx - Absinthe with MC Escher.milk,blur,1,0,960x540,2,48x36,0,0,452,31,54.4,5,109,16.667,16.833,33.333,7.4,17.3,0.053,110,1,109,0,111,111,0,69.6,700
+7,blur2,LuxXx - Absinthe with MC Escher.milk,blur,2,1,960x540,2,48x36,0,0,480,31,59.9,0,120,16.666,16.688,16.735,6.3,16.5,0.051,120,0,120,0,120,120,0,70.1,600
+7,blur2,LuxXx - Absinthe with MC Escher.milk,blur,3,1,960x540,2,48x36,0,0,480,31,59.8,0,120,16.667,16.705,16.753,5.8,16.4,0.049,120,0,120,0,120,120,0,68.2,1500
+7,blur2,LuxXx - Absinthe with MC Escher.milk,blur,4,1,960x540,2,48x36,0,0,480,31,60.0,0,120,16.667,16.684,16.721,5.4,16.4,0.051,120,0,120,0,120,120,0,68.2,600
+8,blur2,LuxXx - Absinthe with MC Escher.milk,original,1,0,960x540,2,48x36,0,0,452,15,54.4,5,109,16.666,16.883,25.007,7.9,17.4,0.054,110,1,109,0,111,111,0,68.2,1500
+8,blur2,LuxXx - Absinthe with MC Escher.milk,original,2,1,960x540,2,48x36,0,0,480,15,59.7,0,120,16.666,16.683,16.771,6.0,16.4,0.051,120,0,120,0,120,120,0,69.6,1500
+8,blur2,LuxXx - Absinthe with MC Escher.milk,original,3,1,960x540,2,48x36,0,0,484,15,60.3,0,121,16.666,16.686,16.745,5.3,16.4,0.055,121,0,121,0,121,121,0,69.1,600
+8,blur2,LuxXx - Absinthe with MC Escher.milk,original,4,1,960x540,2,48x36,0,0,480,15,59.7,0,120,16.666,16.683,16.749,5.7,16.4,0.055,120,0,120,0,120,120,0,69.1,1500
+9,blur1,flexi - fractal descent.milk,original,1,0,960x540,2,48x36,0,0,192,15,45.9,37,92,16.675,25.012,49.579,8.2,20.6,0.066,93,1,92,0,94,94,0,68.2,600
+9,blur1,flexi - fractal descent.milk,original,2,1,960x540,2,48x36,0,0,202,15,50.4,40,101,16.674,25.006,25.112,7.0,19.8,0.053,101,0,101,0,101,101,0,70.1,1500
+9,blur1,flexi - fractal descent.milk,original,3,1,960x540,2,48x36,0,0,202,15,50.4,37,101,16.672,25.005,25.01,7.0,19.6,0.05,101,0,101,0,101,101,0,68.7,1500
+9,blur1,flexi - fractal descent.milk,original,4,1,960x540,2,48x36,0,0,202,15,50.4,40,101,16.673,25.006,25.053,7.3,19.9,0.056,101,0,101,0,101,101,0,69.6,600
+10,blur1,flexi - fractal descent.milk,blur,1,0,960x540,2,48x36,0,0,194,31,46.4,37,93,16.676,25.009,49.077,8.2,20.6,0.057,94,1,93,0,95,95,0,70.1,1500
+10,blur1,flexi - fractal descent.milk,blur,2,1,960x540,2,48x36,0,0,200,31,50.0,40,100,16.673,25.004,25.006,7.1,19.9,0.054,100,0,100,0,100,100,0,69.1,1500
+10,blur1,flexi - fractal descent.milk,blur,3,1,960x540,2,48x36,0,0,200,31,49.9,39,100,16.673,25.007,25.011,6.9,19.8,0.054,100,0,100,0,100,100,0,68.2,1500
+10,blur1,flexi - fractal descent.milk,blur,4,1,960x540,2,48x36,0,0,202,31,50.3,39,101,16.673,25.001,25.005,6.9,19.8,0.055,101,0,101,0,101,101,0,69.1,600
+11,blur3,"Fumbling_Foo, Martin, Orb, Flexi - Star Forge v7 (HAKAN mash-up) 2-55 [mixwithv6v1bass] remade7d [[pixel theme]] 0-4 v1 {storm of pixels}.milk",blur,1,0,960x540,2,48x36,0,95,570,31,45.4,39,91,16.669,25.009,58.13,16.1,21.1,1.821,92,1,91,0,93,93,0,69.1,1100
+11,blur3,"Fumbling_Foo, Martin, Orb, Flexi - Star Forge v7 (HAKAN mash-up) 2-55 [mixwithv6v1bass] remade7d [[pixel theme]] 0-4 v1 {storm of pixels}.milk",blur,2,1,960x540,2,48x36,0,98,588,31,48.7,46,98,16.671,25.016,25.07,14.3,20.5,1.852,98,0,98,0,98,98,0,69.6,1200
+11,blur3,"Fumbling_Foo, Martin, Orb, Flexi - Star Forge v7 (HAKAN mash-up) 2-55 [mixwithv6v1bass] remade7d [[pixel theme]] 0-4 v1 {storm of pixels}.milk",blur,3,1,960x540,2,48x36,0,100,600,31,49.8,41,100,16.668,25.01,25.045,13.9,19.9,1.805,100,0,100,0,100,100,0,69.6,1200
+11,blur3,"Fumbling_Foo, Martin, Orb, Flexi - Star Forge v7 (HAKAN mash-up) 2-55 [mixwithv6v1bass] remade7d [[pixel theme]] 0-4 v1 {storm of pixels}.milk",blur,4,1,960x540,2,48x36,0,100,600,31,49.8,41,100,16.669,25.006,25.01,13.9,20.0,1.82,100,0,100,0,100,100,0,69.1,1000
+12,blur3,"Fumbling_Foo, Martin, Orb, Flexi - Star Forge v7 (HAKAN mash-up) 2-55 [mixwithv6v1bass] remade7d [[pixel theme]] 0-4 v1 {storm of pixels}.milk",original,1,0,960x540,2,48x36,0,93,558,15,44.4,40,89,16.67,25.012,65.964,16.3,21.5,1.775,90,1,89,0,91,91,0,70.1,1000
+12,blur3,"Fumbling_Foo, Martin, Orb, Flexi - Star Forge v7 (HAKAN mash-up) 2-55 [mixwithv6v1bass] remade7d [[pixel theme]] 0-4 v1 {storm of pixels}.milk",original,2,1,960x540,2,48x36,0,99,594,15,49.1,45,99,16.671,25.007,25.056,14.1,20.4,1.741,99,0,99,0,99,99,0,70.1,1000
+12,blur3,"Fumbling_Foo, Martin, Orb, Flexi - Star Forge v7 (HAKAN mash-up) 2-55 [mixwithv6v1bass] remade7d [[pixel theme]] 0-4 v1 {storm of pixels}.milk",original,3,1,960x540,2,48x36,0,98,588,15,49.0,44,98,16.669,25.028,25.071,14.0,20.3,1.709,98,0,98,0,98,98,0,68.2,1200
+12,blur3,"Fumbling_Foo, Martin, Orb, Flexi - Star Forge v7 (HAKAN mash-up) 2-55 [mixwithv6v1bass] remade7d [[pixel theme]] 0-4 v1 {storm of pixels}.milk",original,4,1,960x540,2,48x36,0,101,606,15,50.1,40,101,16.67,25.007,25.011,13.4,19.8,1.634,101,0,101,0,101,101,0,69.6,1200
+13,blur2,anglican't americouldn't - zhuGan.milk,original,1,0,960x540,2,48x36,0,0,404,15,48.3,26,97,16.669,25.002,49.994,17.3,19.5,0.046,98,1,97,0,99,99,0,70.1,1500
+13,blur2,anglican't americouldn't - zhuGan.milk,original,2,1,960x540,2,48x36,0,0,428,15,53.3,27,107,16.669,25.001,25.013,16.6,18.6,0.039,107,0,107,0,107,107,0,69.6,1500
+13,blur2,anglican't americouldn't - zhuGan.milk,original,3,1,960x540,2,48x36,0,0,428,15,53.4,27,107,16.669,25.003,25.009,16.7,18.6,0.037,107,0,107,0,107,107,0,69.6,1500
+13,blur2,anglican't americouldn't - zhuGan.milk,original,4,1,960x540,2,48x36,0,0,424,15,52.8,28,106,16.668,25.001,25.004,16.8,18.7,0.037,106,0,106,0,106,106,0,70.1,1500
+14,blur2,anglican't americouldn't - zhuGan.milk,blur,1,0,960x540,2,48x36,0,0,404,31,48.2,27,97,16.669,25.003,49.205,17.5,19.5,0.043,98,1,97,0,99,99,0,70.6,1500
+14,blur2,anglican't americouldn't - zhuGan.milk,blur,2,1,960x540,2,48x36,0,0,428,31,53.3,27,107,16.668,25.002,25.006,16.6,18.6,0.037,107,0,107,0,107,107,0,71.1,1500
+14,blur2,anglican't americouldn't - zhuGan.milk,blur,3,1,960x540,2,48x36,0,0,428,31,53.3,27,107,16.669,25.002,25.053,16.6,18.6,0.044,107,0,107,0,107,107,0,70.1,1500
+14,blur2,anglican't americouldn't - zhuGan.milk,blur,4,1,960x540,2,48x36,0,0,420,31,52.4,30,105,16.669,25.001,25.005,17.1,19.0,0.038,105,0,105,0,105,105,0,70.1,1500
+15,blur3,suksma - ed geining hateops - squeakers.milk,blur,1,0,960x540,2,48x36,0,0,450,31,35.1,69,71,25.0,33.34,65.687,20.4,27.5,6.517,72,1,71,0,73,73,0,69.6,900
+15,blur3,suksma - ed geining hateops - squeakers.milk,blur,2,1,960x540,2,48x36,0,0,462,31,38.3,69,77,25.001,33.343,33.406,17.2,26.2,6.535,77,0,77,0,77,77,0,71.1,1500
+15,blur3,suksma - ed geining hateops - squeakers.milk,blur,3,1,960x540,2,48x36,0,0,462,31,38.2,70,77,25.0,33.337,33.342,17.4,26.0,6.729,77,0,77,0,77,77,0,70.6,900
+15,blur3,suksma - ed geining hateops - squeakers.milk,blur,4,1,960x540,2,48x36,0,0,462,31,38.3,69,77,25.0,33.339,33.343,17.1,26.1,6.565,77,0,77,0,77,77,0,69.6,1500
+16,blur3,suksma - ed geining hateops - squeakers.milk,original,1,0,960x540,2,48x36,0,0,432,15,34.0,61,68,25.001,33.367,58.335,20.7,28.1,6.515,69,1,68,0,70,70,0,70.1,1500
+16,blur3,suksma - ed geining hateops - squeakers.milk,original,2,1,960x540,2,48x36,0,0,462,15,38.3,68,77,25.0,33.34,33.479,17.0,26.1,6.433,77,0,77,0,77,77,0,70.6,900
+16,blur3,suksma - ed geining hateops - squeakers.milk,original,3,1,960x540,2,48x36,0,0,468,15,38.7,71,78,25.0,33.338,33.36,16.7,25.7,6.432,78,0,78,0,78,78,0,69.1,900
+16,blur3,suksma - ed geining hateops - squeakers.milk,original,4,1,960x540,2,48x36,0,0,462,15,38.5,70,77,25.0,33.339,33.341,16.7,26.0,6.481,77,0,77,0,77,77,0,69.1,1500

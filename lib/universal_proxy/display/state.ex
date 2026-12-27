@@ -82,7 +82,7 @@ defmodule UniversalProxy.Display.State do
 
   From `:preparing` through `:presenting`, a settings change on
   `UniversalProxy.MilkDrop.settings_topic/0` reaches the renderer at once
-  as `set_rotate`, `set_high_frequency` and `set_min_fps` casts (with
+  as `set_profile`, `set_rotate`, `set_high_frequency` and `set_min_fps` casts (with
   high-frequency presets turned off it cuts away from one on screen), each
   only when its value differs from the last one sent; a renderer started
   later reads them from `UniversalProxy.MilkDrop.Store` itself. Likewise
@@ -1230,6 +1230,12 @@ defmodule UniversalProxy.Display.State do
        when phase in [:preparing, :taking, :presenting] and is_pid(pid) do
     sent =
       sent
+      |> send_setting(
+        :profile,
+        settings,
+        &(&1 in ["performance", "quality"]),
+        &Display.MilkDrop.set_profile(pid, &1)
+      )
       |> send_setting(
         :rotate_s,
         settings,

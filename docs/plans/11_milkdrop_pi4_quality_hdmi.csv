@@ -1,0 +1,134 @@
+run,group,preset,variant,window,settled,rung,interval,mesh,mesh_changes,flip_draws,feedback_options,fps,late,frames,flip_p50_ms,flip_p95_ms,flip_p99_ms,frame_ms,gpu_ms,mesh_ms,direct_frames,borrowed_frames,scaled_flips,compact_flips,rendered_frames,pcm_ok,pcm_silent,temp_c,arm_mhz
+59,reference,flexi - gone wrong [visitation 39].milk,quality,1,0,960x540,2,48x36,0,0,63,47.9,29,96,16.667,25.007,49.983,11.8,18.8,3.293,97,1,96,0,98,98,0,68.2,1000
+59,reference,flexi - gone wrong [visitation 39].milk,quality,2,1,960x540,2,48x36,0,0,63,60.0,0,120,16.666,16.674,16.678,7.0,14.5,2.888,120,0,120,0,120,120,0,68.2,1500
+59,reference,flexi - gone wrong [visitation 39].milk,quality,3,1,960x540,2,48x36,0,0,63,59.7,0,120,16.666,16.673,16.681,7.0,14.5,2.937,120,0,120,0,120,120,0,68.7,800
+59,reference,flexi - gone wrong [visitation 39].milk,quality,4,1,960x540,2,48x36,0,0,63,60.3,0,121,16.667,16.674,16.69,6.9,14.6,2.998,121,0,121,0,121,121,0,68.2,800
+60,composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,quality,1,0,1280x720,2,48x36,0,0,63,55.5,2,111,16.666,16.682,33.337,5.4,14.8,2.878,112,1,111,0,113,113,0,67.7,600
+60,composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,quality,2,1,1280x720,2,48x36,0,0,63,60.0,0,120,16.666,16.675,16.68,5.1,14.6,3.113,120,0,120,0,120,120,0,67.7,600
+60,composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,quality,3,1,1280x720,2,48x36,0,0,63,59.7,0,120,16.666,16.677,16.749,5.2,14.7,3.233,120,0,120,0,120,120,0,68.2,600
+60,composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,quality,4,1,1280x720,2,48x36,0,0,63,60.0,0,120,16.666,16.682,16.685,5.1,14.7,3.143,120,0,120,0,120,120,0,66.7,600
+61,blur,Stahlregen & geiss + rovastar + flexi - Altar to a Shadow Eminence (Coffee and distortions).milk,quality,1,0,960x540,2,48x36,0,0,63,49.4,22,99,16.668,25.001,57.467,8.6,17.2,0.045,100,1,99,0,101,101,0,67.7,800
+61,blur,Stahlregen & geiss + rovastar + flexi - Altar to a Shadow Eminence (Coffee and distortions).milk,quality,2,1,960x540,2,48x36,0,0,63,59.7,0,120,16.666,16.679,16.688,4.8,12.8,0.052,120,0,120,0,120,120,0,67.7,1500
+61,blur,Stahlregen & geiss + rovastar + flexi - Altar to a Shadow Eminence (Coffee and distortions).milk,quality,3,1,960x540,2,48x36,0,0,63,60.0,0,120,16.667,16.68,16.69,4.6,12.8,0.051,120,0,120,0,120,120,0,66.7,600
+61,blur,Stahlregen & geiss + rovastar + flexi - Altar to a Shadow Eminence (Coffee and distortions).milk,quality,4,1,960x540,2,48x36,0,0,63,60.3,0,121,16.666,16.677,16.681,4.9,12.8,0.049,121,0,121,0,121,121,0,67.7,600
+62,warp only,Cope-WIP - Strange Attractor 2 hack spoz.milk,quality,1,0,960x540,2,48x36,0,0,63,35.4,60,71,25.009,33.343,41.666,14.3,26.6,0.053,0,73,71,0,73,73,0,67.2,600
+62,warp only,Cope-WIP - Strange Attractor 2 hack spoz.milk,quality,2,0,768x432,2,48x36,0,0,63,57.3,12,115,16.667,25.0,25.016,5.7,15.7,0.053,0,115,115,0,115,115,0,67.7,1500
+62,warp only,Cope-WIP - Strange Attractor 2 hack spoz.milk,quality,3,1,768x432,2,48x36,0,0,63,59.7,0,120,16.666,16.675,16.678,4.7,14.7,0.05,0,120,120,0,120,120,0,67.7,1500
+62,warp only,Cope-WIP - Strange Attractor 2 hack spoz.milk,quality,4,1,768x432,2,48x36,0,0,63,60.3,0,121,16.667,16.675,16.685,4.6,14.4,0.052,0,121,121,0,121,121,0,68.2,600
+62,warp only,Cope-WIP - Strange Attractor 2 hack spoz.milk,quality,5,1,768x432,2,48x36,0,0,63,60.0,0,120,16.666,16.68,16.689,4.6,14.7,0.051,0,120,120,0,120,120,0,67.7,1500
+63,composite,Geiss - Rose 4 Shifted Tiles.milk,quality,1,0,1280x720,2,48x36,0,0,63,55.5,2,111,16.667,16.673,33.326,2.8,12.3,0.052,112,1,111,0,113,113,0,67.2,1500
+63,composite,Geiss - Rose 4 Shifted Tiles.milk,quality,2,1,1280x720,2,48x36,0,0,63,59.7,0,120,16.666,16.675,16.68,2.1,11.7,0.052,120,0,120,0,120,120,0,66.7,1500
+63,composite,Geiss - Rose 4 Shifted Tiles.milk,quality,3,1,1280x720,2,48x36,0,0,63,60.3,0,121,16.666,16.684,16.691,2.0,11.7,0.051,121,0,121,0,121,121,0,67.2,1500
+63,composite,Geiss - Rose 4 Shifted Tiles.milk,quality,4,1,1280x720,2,48x36,0,0,63,59.7,0,120,16.666,16.673,16.677,2.1,11.7,0.054,120,0,120,0,120,120,0,67.2,1500
+64,equations,"Fumbling_Foo, Martin, Orb, Flexi - Star Forge v7 (HAKAN mash-up) 2-55 [mixwithv6v1bass] remade7d [[pixel theme]] 0-4 v1 {storm of pixels}.milk",quality,1,0,960x540,2,48x36,0,81,63,38.3,55,77,24.997,33.342,66.386,19.1,24.8,1.883,78,1,77,0,79,79,0,67.2,1500
+64,equations,"Fumbling_Foo, Martin, Orb, Flexi - Star Forge v7 (HAKAN mash-up) 2-55 [mixwithv6v1bass] remade7d [[pixel theme]] 0-4 v1 {storm of pixels}.milk",quality,2,0,768x432,2,48x36,0,117,63,58.3,6,117,16.667,24.997,24.999,9.6,14.8,1.579,117,0,117,0,117,117,0,68.2,1200
+64,equations,"Fumbling_Foo, Martin, Orb, Flexi - Star Forge v7 (HAKAN mash-up) 2-55 [mixwithv6v1bass] remade7d [[pixel theme]] 0-4 v1 {storm of pixels}.milk",quality,3,1,768x432,2,48x36,0,121,63,60.2,0,121,16.667,16.672,16.674,8.8,14.1,1.655,121,0,121,0,121,121,0,67.7,1500
+64,equations,"Fumbling_Foo, Martin, Orb, Flexi - Star Forge v7 (HAKAN mash-up) 2-55 [mixwithv6v1bass] remade7d [[pixel theme]] 0-4 v1 {storm of pixels}.milk",quality,4,1,768x432,2,48x36,0,120,63,60.0,0,120,16.667,16.673,16.677,8.7,13.7,1.556,120,0,120,0,120,120,0,67.2,1200
+64,equations,"Fumbling_Foo, Martin, Orb, Flexi - Star Forge v7 (HAKAN mash-up) 2-55 [mixwithv6v1bass] remade7d [[pixel theme]] 0-4 v1 {storm of pixels}.milk",quality,5,1,768x432,2,48x36,0,120,63,60.0,0,120,16.666,16.673,16.675,8.8,13.8,1.558,120,0,120,0,120,120,0,68.2,1500
+65,warp only,Eo.S. - pulsecube f demon - mash0000 - yakuza gut cake.milk,quality,1,0,960x540,2,48x36,0,0,63,46.0,36,92,16.671,25.009,57.23,11.9,20.3,0.053,0,94,92,0,94,94,0,67.2,1500
+65,warp only,Eo.S. - pulsecube f demon - mash0000 - yakuza gut cake.milk,quality,2,1,960x540,2,48x36,0,0,63,59.2,2,119,16.666,16.674,24.994,7.7,16.3,0.045,0,119,119,0,119,119,0,67.7,700
+65,warp only,Eo.S. - pulsecube f demon - mash0000 - yakuza gut cake.milk,quality,3,1,960x540,2,48x36,0,0,63,59.5,2,119,16.667,16.678,24.992,7.6,16.4,0.044,0,119,119,0,119,119,0,67.2,1500
+65,warp only,Eo.S. - pulsecube f demon - mash0000 - yakuza gut cake.milk,quality,4,1,960x540,2,48x36,0,0,63,60.0,1,120,16.666,16.679,16.69,7.5,16.3,0.047,0,120,120,0,120,120,0,68.2,800
+66,dynamic vectors,"suksma - g-martin m-m w-!mu$ wp-m c-m - getting beat isn't embarrassing, it's no one cares.milk",quality,1,0,960x540,2,48x36,0,0,63,41.5,47,83,24.993,33.334,66.167,13.5,22.8,0.502,84,1,83,0,85,85,0,67.2,600
+66,dynamic vectors,"suksma - g-martin m-m w-!mu$ wp-m c-m - getting beat isn't embarrassing, it's no one cares.milk",quality,2,0,960x540,2,48x36,0,0,63,56.3,14,113,16.668,24.997,33.329,8.2,17.6,0.514,113,0,113,0,113,113,0,67.7,1500
+66,dynamic vectors,"suksma - g-martin m-m w-!mu$ wp-m c-m - getting beat isn't embarrassing, it's no one cares.milk",quality,3,0,768x432,2,48x36,0,0,63,57.9,9,116,16.667,25.0,25.006,7.3,16.2,0.497,116,0,116,0,116,116,0,68.2,1500
+66,dynamic vectors,"suksma - g-martin m-m w-!mu$ wp-m c-m - getting beat isn't embarrassing, it's no one cares.milk",quality,4,1,768x432,2,48x36,0,0,63,59.7,0,120,16.666,16.674,16.685,5.1,11.5,0.522,120,0,120,0,120,120,0,67.7,1500
+66,dynamic vectors,"suksma - g-martin m-m w-!mu$ wp-m c-m - getting beat isn't embarrassing, it's no one cares.milk",quality,5,1,768x432,2,48x36,0,0,63,60.3,0,121,16.667,16.675,16.678,5.3,11.5,0.488,121,0,121,0,121,121,0,67.2,600
+66,dynamic vectors,"suksma - g-martin m-m w-!mu$ wp-m c-m - getting beat isn't embarrassing, it's no one cares.milk",quality,6,1,768x432,2,48x36,0,0,63,60.0,0,120,16.667,16.675,16.681,4.8,11.2,0.521,120,0,120,0,120,120,0,67.7,1500
+67,blur,flexi - fractal descent.milk,quality,1,0,960x540,2,48x36,0,0,63,35.3,52,71,25.002,33.344,65.859,12.7,26.8,0.051,72,1,71,0,73,73,0,67.7,600
+67,blur,flexi - fractal descent.milk,quality,2,0,768x432,2,48x36,0,0,63,58.8,6,118,16.667,24.992,25.002,3.5,13.7,0.053,118,0,118,0,118,118,0,67.7,600
+67,blur,flexi - fractal descent.milk,quality,3,1,768x432,2,48x36,0,0,63,59.7,0,120,16.666,16.673,16.675,2.7,12.5,0.056,120,0,120,0,120,120,0,66.2,1500
+67,blur,flexi - fractal descent.milk,quality,4,1,768x432,2,48x36,0,0,63,60.3,0,121,16.666,16.674,16.675,2.7,12.5,0.055,121,0,121,0,121,121,0,67.7,1500
+67,blur,flexi - fractal descent.milk,quality,5,1,768x432,2,48x36,0,0,63,59.7,0,120,16.666,16.673,16.674,2.7,12.4,0.054,120,0,120,0,120,120,0,67.2,600
+68,equations,suksma - fickle will - dive - fed shd.milk,quality,1,0,960x540,2,48x36,0,0,63,35.5,57,71,25.002,41.661,57.23,18.8,26.9,4.162,72,1,71,0,73,73,0,67.7,900
+68,equations,suksma - fickle will - dive - fed shd.milk,quality,2,0,768x432,2,48x36,0,0,63,57.1,11,115,16.667,25.0,25.012,8.7,15.9,3.836,115,0,115,0,115,115,0,69.1,1500
+68,equations,suksma - fickle will - dive - fed shd.milk,quality,3,1,768x432,2,48x36,0,0,63,59.4,1,119,16.666,16.675,16.682,7.6,14.9,3.84,119,0,119,0,119,119,0,68.2,1000
+68,equations,suksma - fickle will - dive - fed shd.milk,quality,4,1,768x432,2,48x36,0,0,63,60.2,0,121,16.666,16.674,16.682,7.6,15.0,3.886,121,0,121,0,121,121,0,68.2,900
+68,equations,suksma - fickle will - dive - fed shd.milk,quality,5,1,768x432,2,48x36,0,0,63,59.3,2,119,16.667,16.683,24.994,7.7,15.1,3.797,119,0,119,0,119,119,0,68.2,1500
+69,visible vectors,suksma - barium titanate.milk,quality,1,0,960x540,2,48x36,0,98,63,22.4,45,45,41.663,41.681,82.501,28.1,42.5,0.049,46,1,45,0,47,47,0,68.2,1500
+69,visible vectors,suksma - barium titanate.milk,quality,2,0,768x432,2,48x36,0,192,63,47.8,46,96,16.674,25.008,41.674,10.9,20.7,0.066,96,0,96,0,96,96,0,68.2,1500
+69,visible vectors,suksma - barium titanate.milk,quality,3,1,768x432,2,48x36,0,238,63,59.5,2,119,16.666,16.676,24.996,7.5,16.7,0.074,119,0,119,0,119,119,0,66.2,700
+69,visible vectors,suksma - barium titanate.milk,quality,4,1,768x432,2,48x36,0,240,63,60.0,0,120,16.666,16.673,16.677,6.8,16.5,0.07,120,0,120,0,120,120,0,68.2,600
+69,visible vectors,suksma - barium titanate.milk,quality,5,1,768x432,2,48x36,0,242,63,60.3,0,121,16.667,16.674,16.678,6.7,16.4,0.07,121,0,121,0,121,121,0,68.2,800
+70,visible vectors,martin - violet flash.milk,quality,1,0,960x540,2,48x36,0,0,63,38.4,56,77,24.999,33.336,49.279,13.8,24.9,0.064,78,1,77,0,79,79,0,67.7,1500
+70,visible vectors,martin - violet flash.milk,quality,2,0,768x432,2,48x36,0,0,63,58.2,6,117,16.667,24.978,25.0,5.8,13.8,0.069,117,0,117,0,117,117,0,67.2,1500
+70,visible vectors,martin - violet flash.milk,quality,3,1,768x432,2,48x36,0,0,63,60.3,0,121,16.667,16.688,16.698,5.3,12.9,0.072,121,0,121,0,121,121,0,67.2,1500
+70,visible vectors,martin - violet flash.milk,quality,4,1,768x432,2,48x36,0,0,63,59.7,0,120,16.666,16.675,16.688,5.3,12.8,0.072,120,0,120,0,120,120,0,68.2,700
+70,visible vectors,martin - violet flash.milk,quality,5,1,768x432,2,48x36,0,0,63,60.0,0,120,16.666,16.674,16.678,5.2,12.8,0.073,120,0,120,0,120,120,0,66.7,600
+71,equations,"Hexcollie, Bdrv, Geiss, Flexi n Aderrasi - Slime Slide - mash0000 - holster your salad shot.milk",quality,1,0,1280x720,2,48x36,0,0,63,55.3,2,111,16.666,16.674,41.22,8.3,15.3,5.14,112,1,111,0,113,113,0,67.7,1500
+71,equations,"Hexcollie, Bdrv, Geiss, Flexi n Aderrasi - Slime Slide - mash0000 - holster your salad shot.milk",quality,2,1,1280x720,2,48x36,0,0,63,59.7,0,120,16.667,16.672,16.676,7.0,14.3,4.908,120,0,120,0,120,120,0,68.2,800
+71,equations,"Hexcollie, Bdrv, Geiss, Flexi n Aderrasi - Slime Slide - mash0000 - holster your salad shot.milk",quality,3,1,1280x720,2,48x36,0,0,63,60.3,0,121,16.666,16.673,16.679,7.1,14.4,4.988,121,0,121,0,121,121,0,66.2,1500
+71,equations,"Hexcollie, Bdrv, Geiss, Flexi n Aderrasi - Slime Slide - mash0000 - holster your salad shot.milk",quality,4,1,1280x720,2,48x36,0,0,63,60.0,0,120,16.666,16.672,16.683,7.2,14.4,4.987,120,0,120,0,120,120,0,67.7,1000
+72,dynamic vectors,_Mig_Oscilloscope022 b.milk,quality,1,0,960x540,2,48x36,0,0,63,49.7,20,100,16.668,25.003,41.656,6.7,16.9,0.326,0,102,100,0,102,102,0,67.7,1500
+72,dynamic vectors,_Mig_Oscilloscope022 b.milk,quality,2,1,960x540,2,48x36,0,0,63,60.3,0,121,16.666,16.683,16.693,3.1,12.8,0.297,0,121,121,0,121,121,0,68.2,600
+72,dynamic vectors,_Mig_Oscilloscope022 b.milk,quality,3,1,960x540,2,48x36,0,0,63,59.7,0,120,16.666,16.673,16.674,3.0,12.8,0.317,0,120,120,0,120,120,0,66.2,600
+72,dynamic vectors,_Mig_Oscilloscope022 b.milk,quality,4,1,960x540,2,48x36,0,0,63,60.3,0,121,16.666,16.674,16.675,2.9,12.8,0.308,0,121,121,0,121,121,0,68.7,1500
+73,warp only,Geiss - Swirlie 2.milk,quality,1,0,1280x720,2,48x36,0,0,63,55.5,2,111,16.666,16.674,24.994,3.0,10.7,0.051,0,113,111,0,113,113,0,67.7,1500
+73,warp only,Geiss - Swirlie 2.milk,quality,2,1,1280x720,2,48x36,0,0,63,60.3,0,121,16.667,16.674,16.675,2.2,10.3,0.052,0,121,121,0,121,121,0,68.2,600
+73,warp only,Geiss - Swirlie 2.milk,quality,3,1,1280x720,2,48x36,0,0,63,59.7,0,120,16.666,16.674,16.676,2.2,10.3,0.052,0,120,120,0,120,120,0,66.7,1500
+73,warp only,Geiss - Swirlie 2.milk,quality,4,1,1280x720,2,48x36,0,0,63,60.3,0,121,16.666,16.673,16.683,2.2,10.3,0.049,0,121,121,0,121,121,0,66.7,1500
+74,dynamic vectors,start from a cat head.milk,quality,1,0,960x540,2,48x36,0,66,63,30.8,55,62,33.327,41.667,48.928,20.2,30.9,0.057,63,1,62,0,64,64,0,67.7,1100
+74,dynamic vectors,start from a cat head.milk,quality,2,0,768x432,2,48x36,0,112,63,55.8,17,112,16.667,25.003,25.009,10.3,16.3,0.04,112,0,112,0,112,112,0,68.2,1200
+74,dynamic vectors,start from a cat head.milk,quality,3,1,768x432,2,48x36,0,120,63,59.9,0,120,16.667,16.67,16.672,8.9,15.5,0.04,120,0,120,0,120,120,0,68.2,1000
+74,dynamic vectors,start from a cat head.milk,quality,4,1,768x432,2,48x36,0,120,63,59.8,1,120,16.667,16.671,16.678,9.2,16.2,0.039,120,0,120,0,120,120,0,67.7,1200
+74,dynamic vectors,start from a cat head.milk,quality,5,1,768x432,2,48x36,0,120,63,59.8,1,120,16.666,16.672,16.68,9.2,16.1,0.039,120,0,120,0,120,120,0,68.7,1100
+75,visible vectors,suksma - ed geining hateops - squeakers.milk,quality,1,0,1280x720,2,32x24,1,0,63,26.0,52,52,33.335,41.673,74.076,23.3,36.5,6.701,53,1,52,0,54,54,0,69.6,1500
+75,visible vectors,suksma - ed geining hateops - squeakers.milk,quality,2,0,768x432,2,32x24,0,0,63,36.0,64,72,25.006,41.659,41.665,16.2,27.8,4.185,72,0,72,0,72,72,0,68.2,1500
+75,visible vectors,suksma - ed geining hateops - squeakers.milk,quality,3,0,704x396,2,32x24,0,0,63,54.4,23,109,16.667,25.003,25.01,10.1,18.1,3.813,109,0,109,0,109,109,0,66.7,1500
+75,visible vectors,suksma - ed geining hateops - squeakers.milk,quality,4,1,704x396,2,32x24,0,0,63,59.9,0,120,16.666,16.675,16.677,7.6,16.3,3.875,120,0,120,0,120,120,0,66.7,900
+75,visible vectors,suksma - ed geining hateops - squeakers.milk,quality,5,1,704x396,2,32x24,0,0,63,59.8,0,120,16.667,16.673,16.677,7.6,16.3,3.845,120,0,120,0,120,120,0,68.7,1500
+75,visible vectors,suksma - ed geining hateops - squeakers.milk,quality,6,1,704x396,2,32x24,0,0,63,60.3,0,121,16.667,16.675,16.679,7.2,16.1,3.703,121,0,121,0,121,121,0,68.2,1500
+76,blur,Milkdrop Mashup Masters ADAMFX 2 raron + flexi + ORB 2 - inf fin bnd.milk,quality,1,0,960x540,2,48x36,0,0,63,36.9,54,74,25.0,33.343,58.329,16.4,25.7,1.296,75,1,74,0,76,76,0,67.7,700
+76,blur,Milkdrop Mashup Masters ADAMFX 2 raron + flexi + ORB 2 - inf fin bnd.milk,quality,2,0,768x432,2,48x36,0,0,63,55.9,17,112,16.667,25.004,25.009,9.0,16.6,1.231,112,0,112,0,112,112,0,67.7,1000
+76,blur,Milkdrop Mashup Masters ADAMFX 2 raron + flexi + ORB 2 - inf fin bnd.milk,quality,3,1,768x432,2,48x36,0,0,63,60.0,0,120,16.666,16.672,16.697,6.6,13.3,1.296,120,0,120,0,120,120,0,68.2,1500
+76,blur,Milkdrop Mashup Masters ADAMFX 2 raron + flexi + ORB 2 - inf fin bnd.milk,quality,4,1,768x432,2,48x36,0,0,63,59.7,0,120,16.666,16.672,16.673,6.3,13.2,1.086,120,0,120,0,120,120,0,67.2,1500
+76,blur,Milkdrop Mashup Masters ADAMFX 2 raron + flexi + ORB 2 - inf fin bnd.milk,quality,5,1,768x432,2,48x36,0,0,63,60.3,0,121,16.667,16.672,16.677,6.3,12.8,1.187,121,0,121,0,121,121,0,67.7,1500
+77,blur,anglican't americouldn't - zhuGan.milk,quality,1,0,960x540,2,48x36,0,0,63,47.6,29,96,16.668,25.004,57.203,17.2,19.7,0.04,97,1,96,0,98,98,0,67.2,1500
+77,blur,anglican't americouldn't - zhuGan.milk,quality,2,0,768x432,2,48x36,0,0,63,58.4,7,117,16.667,24.998,25.001,14.1,16.3,0.036,117,0,117,0,117,117,0,69.1,1500
+77,blur,anglican't americouldn't - zhuGan.milk,quality,3,1,768x432,2,48x36,0,0,63,59.9,0,120,16.666,16.668,16.669,12.7,15.1,0.037,120,0,120,0,120,120,0,68.7,1500
+77,blur,anglican't americouldn't - zhuGan.milk,quality,4,1,768x432,2,48x36,0,0,63,60.0,0,120,16.666,16.67,16.672,12.7,15.3,0.037,120,0,120,0,120,120,0,67.7,1500
+77,blur,anglican't americouldn't - zhuGan.milk,quality,5,1,768x432,2,48x36,0,0,63,60.1,0,121,16.667,16.671,16.673,13.0,15.6,0.036,121,0,121,0,121,121,0,68.2,1500
+78,equations,"Fumbling_Foo, Martin, Orb, Flexi - Star Forge v7 (HAKAN mash-up) 2-55 [mixwithv6v1bass] remade7d 1.milk",quality,1,0,960x540,2,48x36,0,0,63,47.4,31,95,16.668,25.008,50.005,13.9,19.5,1.851,96,1,95,0,97,97,0,69.1,1200
+78,equations,"Fumbling_Foo, Martin, Orb, Flexi - Star Forge v7 (HAKAN mash-up) 2-55 [mixwithv6v1bass] remade7d 1.milk",quality,2,0,768x432,2,48x36,0,0,63,58.3,7,117,16.666,24.998,25.008,9.8,14.5,1.708,117,0,117,0,117,117,0,68.2,1300
+78,equations,"Fumbling_Foo, Martin, Orb, Flexi - Star Forge v7 (HAKAN mash-up) 2-55 [mixwithv6v1bass] remade7d 1.milk",quality,3,1,768x432,2,48x36,0,0,63,59.7,0,120,16.667,16.672,16.674,8.4,12.3,1.668,120,0,120,0,120,120,0,69.1,1500
+78,equations,"Fumbling_Foo, Martin, Orb, Flexi - Star Forge v7 (HAKAN mash-up) 2-55 [mixwithv6v1bass] remade7d 1.milk",quality,4,1,768x432,2,48x36,0,0,63,60.2,0,121,16.666,16.674,16.689,8.4,12.7,1.693,121,0,121,0,121,121,0,67.7,1200
+78,equations,"Fumbling_Foo, Martin, Orb, Flexi - Star Forge v7 (HAKAN mash-up) 2-55 [mixwithv6v1bass] remade7d 1.milk",quality,5,1,768x432,2,48x36,0,0,63,59.8,0,120,16.667,16.682,16.698,8.4,12.7,1.709,120,0,120,0,120,120,0,68.2,1100
+79,warp only,_Mig_304 - geiss remix 2.milk,quality,1,0,1280x720,2,48x36,0,0,63,55.5,2,111,16.667,16.674,33.334,3.6,14.9,0.054,0,113,111,0,113,113,0,67.2,1500
+79,warp only,_Mig_304 - geiss remix 2.milk,quality,2,1,1280x720,2,48x36,0,0,63,59.7,0,120,16.666,16.673,16.676,2.5,14.3,0.05,0,120,120,0,120,120,0,68.2,600
+79,warp only,_Mig_304 - geiss remix 2.milk,quality,3,1,1280x720,2,48x36,0,0,63,60.3,0,121,16.666,16.677,16.702,2.5,14.3,0.051,0,121,121,0,121,121,0,68.2,600
+79,warp only,_Mig_304 - geiss remix 2.milk,quality,4,1,1280x720,2,48x36,0,0,63,59.7,0,120,16.666,16.674,16.676,2.5,14.3,0.052,0,120,120,0,120,120,0,67.2,600
+80,visible vectors,suksma - grainery clock mortis.milk,quality,1,0,960x540,2,48x36,0,0,63,30.4,55,61,33.328,33.344,66.149,19.8,31.3,0.05,62,1,61,0,63,63,0,67.7,1500
+80,visible vectors,suksma - grainery clock mortis.milk,quality,2,0,768x432,2,48x36,0,0,63,54.8,21,110,16.668,25.0,25.008,7.6,17.0,0.067,110,0,110,0,110,110,0,68.2,600
+80,visible vectors,suksma - grainery clock mortis.milk,quality,3,1,768x432,2,48x36,0,0,63,59.7,1,120,16.666,16.673,16.681,5.8,15.1,0.072,120,0,120,0,120,120,0,69.1,1500
+80,visible vectors,suksma - grainery clock mortis.milk,quality,4,1,768x432,2,48x36,0,0,63,60.3,0,121,16.667,16.677,16.694,5.7,15.0,0.072,121,0,121,0,121,121,0,67.2,1500
+80,visible vectors,suksma - grainery clock mortis.milk,quality,5,1,768x432,2,48x36,0,0,63,60.0,0,120,16.667,16.674,16.68,5.6,14.9,0.064,120,0,120,0,120,120,0,67.7,1500
+81,dynamic vectors,$$$ Royal - Mashup (127).milk,quality,1,0,960x540,2,48x36,0,0,63,47.5,31,95,16.671,25.005,57.235,9.1,18.6,0.255,0,97,95,0,97,97,0,67.7,600
+81,dynamic vectors,$$$ Royal - Mashup (127).milk,quality,2,1,960x540,2,48x36,0,0,63,59.7,0,120,16.666,16.673,16.677,3.8,14.0,0.288,0,120,120,0,120,120,0,67.2,600
+81,dynamic vectors,$$$ Royal - Mashup (127).milk,quality,3,1,960x540,2,48x36,0,0,63,60.3,0,121,16.667,16.673,16.682,3.8,14.1,0.275,0,121,121,0,121,121,0,67.2,600
+81,dynamic vectors,$$$ Royal - Mashup (127).milk,quality,4,1,960x540,2,48x36,0,0,63,59.7,0,120,16.666,16.673,16.674,3.7,14.1,0.253,0,120,120,0,120,120,0,67.2,600
+82,composite,EVET - 3D Paint Splashes.milk,quality,1,0,1280x720,2,48x36,0,0,63,55.5,2,111,16.667,16.681,25.004,2.9,9.7,0.296,112,1,111,0,113,113,0,67.2,600
+82,composite,EVET - 3D Paint Splashes.milk,quality,2,1,1280x720,2,48x36,0,0,63,60.3,0,121,16.667,16.673,16.677,2.4,9.2,0.297,121,0,121,0,121,121,0,67.2,600
+82,composite,EVET - 3D Paint Splashes.milk,quality,3,1,1280x720,2,48x36,0,0,63,59.7,0,120,16.666,16.675,16.677,2.4,9.4,0.333,120,0,120,0,120,120,0,67.7,600
+82,composite,EVET - 3D Paint Splashes.milk,quality,4,1,1280x720,2,48x36,0,0,63,60.3,0,121,16.666,16.673,16.684,2.3,9.2,0.296,121,0,121,0,121,121,0,67.2,1500
+83,composite,_Vovan + Geiss - Bass With Flover (Feedback Mix ORIG).milk,quality,1,0,1280x720,2,48x36,0,0,63,55.4,2,111,16.667,16.673,32.767,4.2,8.1,1.604,112,1,111,0,113,113,0,66.7,600
+83,composite,_Vovan + Geiss - Bass With Flover (Feedback Mix ORIG).milk,quality,2,1,1280x720,2,48x36,0,0,63,60.3,0,121,16.667,16.673,16.676,3.6,7.5,1.569,121,0,121,0,121,121,0,66.7,1500
+83,composite,_Vovan + Geiss - Bass With Flover (Feedback Mix ORIG).milk,quality,3,1,1280x720,2,48x36,0,0,63,59.7,0,120,16.666,16.674,16.711,3.6,7.5,1.542,120,0,120,0,120,120,0,67.2,600
+83,composite,_Vovan + Geiss - Bass With Flover (Feedback Mix ORIG).milk,quality,4,1,1280x720,2,48x36,0,0,63,60.0,0,120,16.666,16.672,16.679,3.6,7.4,1.542,120,0,120,0,120,120,0,66.7,600
+84,additional,007.milk,quality,1,0,960x540,2,48x36,0,0,63,33.0,57,66,25.0,41.662,74.278,23.4,28.8,0.179,67,1,66,0,68,68,0,68.2,1500
+84,additional,007.milk,quality,2,0,704x396,2,48x36,0,0,63,47.8,50,96,24.992,25.001,25.005,17.9,20.9,0.148,96,0,96,0,96,96,0,68.2,1500
+84,additional,007.milk,quality,3,0,480x270,2,48x36,0,0,63,55.2,19,111,16.667,25.0,25.001,15.1,17.8,0.14,111,0,111,0,111,111,0,67.2,1500
+84,additional,007.milk,quality,4,1,480x270,2,48x36,0,0,63,60.0,0,120,16.666,16.669,16.671,13.1,16.2,0.137,120,0,120,0,120,120,0,68.2,1500
+84,additional,007.milk,quality,5,1,480x270,2,48x36,0,0,63,59.9,0,120,16.666,16.669,16.67,13.1,16.2,0.137,120,0,120,0,120,120,0,67.7,1500
+84,additional,007.milk,quality,6,1,480x270,2,48x36,0,0,63,60.0,0,120,16.666,16.669,16.67,13.2,16.3,0.139,120,0,120,0,120,120,0,68.2,1500
+85,additional,LuxXx - Absinthe with MC Escher.milk,quality,1,0,960x540,2,48x36,0,0,63,45.4,38,91,16.675,25.014,57.518,9.8,20.0,0.053,92,1,91,0,93,93,0,67.2,600
+85,additional,LuxXx - Absinthe with MC Escher.milk,quality,2,1,960x540,2,48x36,0,0,63,60.0,0,120,16.667,16.673,16.675,4.3,14.8,0.051,120,0,120,0,120,120,0,68.2,600
+85,additional,LuxXx - Absinthe with MC Escher.milk,quality,3,1,960x540,2,48x36,0,0,63,60.3,0,121,16.666,16.676,16.682,4.5,14.9,0.053,121,0,121,0,121,121,0,67.2,600
+85,additional,LuxXx - Absinthe with MC Escher.milk,quality,4,1,960x540,2,48x36,0,0,63,59.7,0,120,16.667,16.673,16.689,4.3,14.8,0.053,120,0,120,0,120,120,0,68.2,600
+86,additional,_Mig_304 - geiss remix.milk,quality,1,0,960x540,2,48x36,0,0,63,51.5,17,103,16.668,25.004,33.331,7.4,16.8,0.071,0,105,103,0,105,105,0,67.7,600
+86,additional,_Mig_304 - geiss remix.milk,quality,2,1,960x540,2,48x36,0,0,63,59.4,1,119,16.666,16.678,16.721,5.0,13.5,0.072,0,119,119,0,119,119,0,68.2,1500
+86,additional,_Mig_304 - geiss remix.milk,quality,3,1,960x540,2,48x36,0,0,63,60.3,0,121,16.667,16.673,16.682,4.6,13.2,0.061,0,121,121,0,121,121,0,68.2,600
+86,additional,_Mig_304 - geiss remix.milk,quality,4,1,960x540,2,48x36,0,0,63,59.7,0,120,16.666,16.677,16.687,4.7,13.3,0.068,0,120,120,0,120,120,0,68.7,600
+87,additional,shifter + Geiss - molten glass wrap.milk,quality,1,0,1280x720,2,48x36,0,0,63,55.3,2,111,16.667,16.676,33.332,5.0,12.6,1.218,112,1,111,0,113,113,0,68.2,1500
+87,additional,shifter + Geiss - molten glass wrap.milk,quality,2,1,1280x720,2,48x36,0,0,63,60.0,0,120,16.666,16.675,16.696,3.9,11.9,1.191,120,0,120,0,120,120,0,66.7,600
+87,additional,shifter + Geiss - molten glass wrap.milk,quality,3,1,1280x720,2,48x36,0,0,63,60.3,0,121,16.666,16.675,16.727,4.1,12.1,1.379,121,0,121,0,121,121,0,66.7,600
+87,additional,shifter + Geiss - molten glass wrap.milk,quality,4,1,1280x720,2,48x36,0,0,63,59.7,0,120,16.666,16.673,16.68,4.0,12.0,1.273,120,0,120,0,120,120,0,67.7,1500

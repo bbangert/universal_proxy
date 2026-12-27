@@ -1,0 +1,27 @@
+run,visit,preset,window,elapsed_s,cache_hit,changes,last_change_s,rung,interval,mesh,mesh_changes,fps,late,frames,flip_p95_ms,scaled_flips,direct_frames,pcm_ok,pcm_silent,temp_c
+1,cold_a,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,1,1.889,False,1,1.185,768x432,1,32x24,1,95.3,32,191,16.673,191,192,193,0,62.3
+1,cold_a,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,2,3.891,False,1,1.185,768x432,1,32x24,0,119.9,0,240,8.338,240,240,240,0,61.8
+1,cold_a,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,3,5.89,False,1,1.185,768x432,1,32x24,0,120.0,0,240,8.338,240,240,240,0,60.9
+1,cold_a,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,4,7.898,False,1,1.185,768x432,1,32x24,0,120.1,0,241,8.339,241,241,241,0,60.9
+1,cold_b,suksma - fickle will - dive - fed shd.milk,1,1.784,False,0,0,960x540,1,24x18,2,41.0,79,82,50.01,82,72,82,0,60.4
+1,cold_b,suksma - fickle will - dive - fed shd.milk,2,3.792,False,2,3.628,960x540,2,32x24,1,62.8,105,126,16.674,126,126,126,0,61.8
+1,cold_b,suksma - fickle will - dive - fed shd.milk,3,5.792,False,3,4.58,768x432,2,32x24,0,55.4,18,111,25.0,111,111,111,0,61.8
+1,cold_b,suksma - fickle will - dive - fed shd.milk,4,7.796,False,3,4.58,768x432,2,32x24,0,59.7,0,120,16.677,120,120,120,0,62.3
+1,cold_b,suksma - fickle will - dive - fed shd.milk,5,9.808,False,3,4.58,768x432,2,32x24,0,60.3,0,121,16.674,121,121,121,0,62.3
+1,cold_b,suksma - fickle will - dive - fed shd.milk,6,11.813,False,3,4.58,768x432,2,32x24,0,59.7,0,120,16.676,120,120,120,0,61.8
+1,warm_a,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,1,1.891,True,0,0,768x432,1,32x24,0,94.2,20,189,25.001,189,170,189,0,62.3
+1,warm_a,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,2,3.892,True,0,0,768x432,1,32x24,0,119.9,0,240,8.337,240,240,240,0,60.4
+1,warm_a,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,3,5.9,True,0,0,768x432,1,32x24,0,120.1,0,241,8.34,241,241,241,0,61.3
+1,warm_a,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,4,7.9,True,0,0,768x432,1,32x24,0,119.9,0,240,8.34,240,240,240,0,62.3
+1,warm_b,suksma - fickle will - dive - fed shd.milk,1,1.858,True,0,0,768x432,2,32x24,0,52.0,17,104,25.004,104,83,104,0,62.3
+1,warm_b,suksma - fickle will - dive - fed shd.milk,2,3.858,True,0,0,768x432,2,32x24,0,60.0,0,120,16.674,120,120,120,0,63.3
+1,warm_b,suksma - fickle will - dive - fed shd.milk,3,5.86,True,0,0,768x432,2,32x24,0,59.7,0,120,16.673,120,120,120,0,62.3
+1,warm_b,suksma - fickle will - dive - fed shd.milk,4,7.874,True,0,0,768x432,2,32x24,0,60.3,0,121,16.675,121,121,121,0,62.8
+1,floor,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,1,1.861,False,1,1.729,768x432,1,32x24,1,70.3,58,141,33.33,141,124,141,0,62.3
+1,floor,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,2,3.866,False,1,1.729,768x432,1,32x24,0,119.9,0,240,8.338,240,240,240,0,61.8
+1,floor,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,3,5.869,False,1,1.729,768x432,1,32x24,0,120.1,0,241,8.337,241,241,241,0,61.8
+1,floor,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,4,7.869,False,1,1.729,768x432,1,32x24,0,119.9,0,240,8.337,240,240,240,0,62.3
+2,restart,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,1,1.891,False,1,1.21,768x432,1,32x24,1,94.0,35,188,16.672,188,189,190,0,61.8
+2,restart,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,2,3.901,False,1,1.21,768x432,1,32x24,0,120.1,0,241,8.339,241,241,241,0,62.3
+2,restart,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,3,5.898,False,1,1.21,768x432,1,32x24,0,119.9,0,240,8.339,240,240,240,0,62.3
+2,restart,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,4,7.907,False,1,1.21,768x432,1,32x24,0,120.1,0,241,8.339,241,241,241,0,62.8

@@ -13,6 +13,7 @@
 #include <gbm.h>
 
 #include <string>
+#include <vector>
 
 namespace md {
 
@@ -41,7 +42,11 @@ public:
     bool sentinel_untouched();
 
     // Draws the internal target onto the scanout surface and swaps.
-    bool present_internal();
+    bool select_scanout(bool compact);
+    gbm_surface* active_surface() const { return active_; }
+    int crop_y() const { return active_ == full_ ? height_ - internal_.height : 0; }
+    bool swap_direct() { return eglSwapBuffers(display_, surface_) == EGL_TRUE; }
+    bool present_internal(GLuint borrowed, bool scaled);
 
     // GPU time of recent frames (ms, mean since the last call), or < 0
     // without the extension.
@@ -56,6 +61,17 @@ public:
 private:
     EGLDisplay display_ = EGL_NO_DISPLAY;
     EGLContext context_ = EGL_NO_CONTEXT;
+    struct Window {
+        Resolution size;
+        gbm_surface* native;
+        EGLSurface egl;
+    };
+    std::vector<Window> windows_;
+    gbm_surface* full_ = nullptr;
+    gbm_surface* active_ = nullptr;
+    gbm_device* device_ = nullptr;
+    EGLConfig config_ = nullptr;
+    EGLSurface full_surface_ = EGL_NO_SURFACE;
     EGLSurface surface_ = EGL_NO_SURFACE;
     int width_ = 0, height_ = 0;
     Resolution internal_;

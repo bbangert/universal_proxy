@@ -1,0 +1,18 @@
+MILKDROP_PRESET_VERSION=201
+PSVERSION=2
+PSVERSION_WARP=2
+PSVERSION_COMP=2
+[preset00]
+fDecay=1
+zoom=1.05
+warp=0
+fWaveAlpha=0
+mv_a=0
+warp_1=`shader_body
+warp_2=`{
+warp_3=`ret = tex2D(sampler_main, uv).xyz * 0.5 + float3(uv.x, uv.y, 0.25) * 0.4;
+warp_4=`}
+comp_1=`shader_body
+comp_2=`{
+comp_3=`clip(uv.x - 0.25); ret = tex2D(sampler_main, uv).xyz;
+comp_4=`}

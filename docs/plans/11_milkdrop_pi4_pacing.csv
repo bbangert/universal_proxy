@@ -1,0 +1,93 @@
+run,group,preset,variant,window,settled,rung,interval,mesh,mesh_changes,fps,late,frames,flip_p50_ms,flip_p95_ms,flip_p99_ms,frame_ms,gpu_ms,mesh_ms,direct_frames,borrowed_frames,scaled_flips,compact_flips,rendered_frames,pcm_ok,pcm_silent,temp_c,arm_mhz
+1,warp only,Cope-WIP - Strange Attractor 2 hack spoz.milk,adaptive,1,0,768x432,1,48x36,0,47.3,91,95,16.672,25.007,49.108,16.0,20.3,0.054,0,97,95,0,97,97,0,55.5,700
+1,warp only,Cope-WIP - Strange Attractor 2 hack spoz.milk,adaptive,2,0,960x540,2,48x36,0,52.8,82,106,16.668,25.013,33.334,12.3,18.7,0.054,0,106,106,0,106,106,0,57.0,1500
+1,warp only,Cope-WIP - Strange Attractor 2 hack spoz.milk,adaptive,3,1,960x540,2,48x36,0,43.7,64,88,24.995,25.023,33.352,12.2,23.0,0.062,0,88,88,0,88,88,0,56.0,1500
+1,warp only,Cope-WIP - Strange Attractor 2 hack spoz.milk,adaptive,4,1,960x540,2,48x36,0,44.8,61,90,24.993,25.01,25.044,11.7,22.2,0.063,0,90,90,0,90,90,0,56.5,600
+1,warp only,Cope-WIP - Strange Attractor 2 hack spoz.milk,adaptive,5,1,960x540,2,48x36,0,43.4,64,87,24.994,25.018,33.329,12.1,23.0,0.061,0,87,87,0,87,87,0,56.0,600
+2,warp only,Cope-WIP - Strange Attractor 2 hack spoz.milk,paced,1,0,768x432,1,48x36,0,46.0,88,92,16.679,25.007,50.018,16.9,20.8,0.054,0,94,92,0,94,94,0,57.0,1500
+2,warp only,Cope-WIP - Strange Attractor 2 hack spoz.milk,paced,2,0,960x540,2,48x36,0,54.4,80,109,16.668,25.01,25.024,12.0,18.2,0.053,0,109,109,0,109,109,0,57.5,600
+2,warp only,Cope-WIP - Strange Attractor 2 hack spoz.milk,paced,3,0,960x540,2,48x36,0,43.2,63,87,24.995,33.326,33.343,12.3,23.2,0.061,0,87,87,0,87,87,0,56.0,600
+2,warp only,Cope-WIP - Strange Attractor 2 hack spoz.milk,paced,4,0,768x432,2,48x36,0,49.4,42,99,16.674,25.004,25.108,10.1,20.0,0.054,0,99,99,0,99,99,0,57.0,1500
+2,warp only,Cope-WIP - Strange Attractor 2 hack spoz.milk,paced,5,0,768x432,2,48x36,0,57.8,8,116,16.666,24.994,25.003,7.8,17.0,0.05,0,116,116,0,116,116,0,56.5,1500
+2,warp only,Cope-WIP - Strange Attractor 2 hack spoz.milk,paced,6,0,640x360,2,48x36,0,59.3,4,119,16.667,16.685,24.999,7.2,16.2,0.055,0,119,119,0,119,119,0,56.5,1500
+2,warp only,Cope-WIP - Strange Attractor 2 hack spoz.milk,paced,7,1,640x360,2,48x36,0,60.0,0,120,16.666,16.673,16.683,5.3,13.8,0.05,0,120,120,0,120,120,0,56.0,700
+2,warp only,Cope-WIP - Strange Attractor 2 hack spoz.milk,paced,8,1,640x360,2,48x36,0,59.7,0,120,16.666,16.678,16.69,5.4,13.9,0.056,0,120,120,0,120,120,0,57.0,1500
+2,warp only,Cope-WIP - Strange Attractor 2 hack spoz.milk,paced,9,1,640x360,2,48x36,0,60.0,0,120,16.666,16.677,16.691,5.4,13.8,0.056,0,120,120,0,120,120,0,57.0,600
+3,composite,_Vovan + Geiss - Bass With Flover (Feedback Mix ORIG).milk,paced,1,0,960x540,1,48x36,0,110.5,2,221,8.333,8.342,8.358,3.6,7.1,1.247,222,1,221,0,223,223,0,56.0,1500
+3,composite,_Vovan + Geiss - Bass With Flover (Feedback Mix ORIG).milk,paced,2,1,960x540,1,48x36,0,120.0,0,240,8.333,8.339,8.351,3.4,6.9,1.273,240,0,240,0,240,240,0,55.0,800
+3,composite,_Vovan + Geiss - Bass With Flover (Feedback Mix ORIG).milk,paced,3,1,960x540,1,48x36,0,120.1,0,241,8.333,8.339,8.346,3.3,6.9,1.282,241,0,241,0,241,241,0,56.5,1500
+3,composite,_Vovan + Geiss - Bass With Flover (Feedback Mix ORIG).milk,paced,4,1,960x540,1,48x36,0,120.0,0,240,8.333,8.338,8.34,3.3,6.8,1.28,240,0,240,0,240,240,0,55.5,900
+4,composite,_Vovan + Geiss - Bass With Flover (Feedback Mix ORIG).milk,adaptive,1,0,960x540,1,48x36,0,110.4,2,221,8.333,8.339,8.349,3.6,7.2,1.254,222,1,221,0,223,223,0,57.0,900
+4,composite,_Vovan + Geiss - Bass With Flover (Feedback Mix ORIG).milk,adaptive,2,1,960x540,1,48x36,0,120.0,0,240,8.333,8.338,8.341,3.3,6.9,1.252,240,0,240,0,240,240,0,56.0,1000
+4,composite,_Vovan + Geiss - Bass With Flover (Feedback Mix ORIG).milk,adaptive,3,1,960x540,1,48x36,0,119.9,0,240,8.333,8.338,8.342,3.2,6.8,1.174,240,0,240,0,240,240,0,56.0,900
+4,composite,_Vovan + Geiss - Bass With Flover (Feedback Mix ORIG).milk,adaptive,4,1,960x540,1,48x36,0,120.1,0,241,8.333,8.339,8.345,3.3,6.9,1.322,241,0,241,0,241,241,0,56.0,900
+5,equations,suksma - fickle will - dive - fed shd.milk,adaptive,1,0,960x540,1,24x18,2,45.5,91,91,16.671,33.334,49.127,19.0,21.3,4.104,92,1,91,0,93,93,0,56.0,700
+5,equations,suksma - fickle will - dive - fed shd.milk,adaptive,2,0,960x540,2,24x18,0,64.2,95,129,16.665,25.005,25.018,12.3,15.4,2.022,129,0,129,0,129,129,0,57.9,1500
+5,equations,suksma - fickle will - dive - fed shd.milk,adaptive,3,1,960x540,2,24x18,0,45.4,47,91,24.986,33.345,41.68,11.8,22.0,2.309,91,0,91,0,91,91,0,56.5,1500
+5,equations,suksma - fickle will - dive - fed shd.milk,adaptive,4,1,960x540,2,24x18,0,46.9,43,94,16.672,33.329,33.346,10.8,21.1,2.304,94,0,94,0,94,94,0,57.0,700
+5,equations,suksma - fickle will - dive - fed shd.milk,adaptive,5,1,960x540,2,24x18,0,49.4,40,99,16.67,25.01,33.332,10.0,20.2,2.22,99,0,99,0,99,99,0,57.0,600
+6,equations,suksma - fickle will - dive - fed shd.milk,paced,1,0,960x540,1,24x18,2,46.3,92,93,16.669,25.006,50.003,18.7,20.9,4.018,94,1,93,0,95,95,0,57.9,1500
+6,equations,suksma - fickle will - dive - fed shd.milk,paced,2,0,960x540,2,24x18,0,67.4,90,135,16.664,16.687,25.004,11.5,14.7,1.963,135,0,135,0,135,135,0,57.0,700
+6,equations,suksma - fickle will - dive - fed shd.milk,paced,3,0,960x540,2,24x18,0,49.7,41,100,16.671,25.008,33.3,10.6,20.1,2.296,100,0,100,0,100,100,0,57.9,1500
+6,equations,suksma - fickle will - dive - fed shd.milk,paced,4,0,960x540,2,24x18,0,50.0,39,100,16.671,25.01,25.082,10.2,19.8,2.198,100,0,100,0,100,100,0,56.5,1500
+6,equations,suksma - fickle will - dive - fed shd.milk,paced,5,0,768x432,2,24x18,0,58.2,6,117,16.667,24.985,25.007,6.9,14.9,2.205,117,0,117,0,117,117,0,57.0,1500
+6,equations,suksma - fickle will - dive - fed shd.milk,paced,6,0,768x432,2,24x18,0,59.0,4,118,16.667,16.695,25.003,6.4,14.4,2.204,118,0,118,0,118,118,0,56.0,1500
+6,equations,suksma - fickle will - dive - fed shd.milk,paced,7,0,640x360,2,24x18,0,59.5,2,119,16.666,16.679,25.0,6.2,12.0,2.137,119,0,119,0,119,119,0,56.5,1500
+6,equations,suksma - fickle will - dive - fed shd.milk,paced,8,1,640x360,2,24x18,0,60.0,0,120,16.667,16.677,16.685,6.1,11.1,2.244,120,0,120,0,120,120,0,55.0,600
+6,equations,suksma - fickle will - dive - fed shd.milk,paced,9,1,640x360,2,24x18,0,60.3,0,121,16.667,16.675,16.681,6.1,11.1,2.308,121,0,121,0,121,121,0,56.0,1500
+6,equations,suksma - fickle will - dive - fed shd.milk,paced,10,1,640x360,2,24x18,0,59.7,0,120,16.666,16.674,16.68,6.0,11.1,2.174,120,0,120,0,120,120,0,56.0,600
+7,composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,paced,1,0,768x432,1,32x24,1,93.4,35,187,8.333,16.674,24.997,7.0,9.8,2.338,188,1,187,0,189,189,0,56.5,1500
+7,composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,paced,2,1,768x432,1,32x24,0,119.9,0,240,8.333,8.348,8.402,3.8,7.5,1.942,240,0,240,0,240,240,0,56.0,1500
+7,composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,paced,3,1,768x432,1,32x24,0,120.1,0,241,8.333,8.339,8.412,3.7,7.5,1.987,241,0,241,0,241,241,0,56.0,1500
+7,composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,paced,4,1,768x432,1,32x24,0,119.9,0,240,8.333,8.339,8.352,3.8,7.5,2.004,240,0,240,0,240,240,0,57.0,1500
+8,composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,adaptive,1,0,768x432,1,32x24,1,91.3,37,183,8.334,16.674,41.688,7.5,10.1,2.447,184,1,183,0,185,185,0,57.0,1500
+8,composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,adaptive,2,1,768x432,1,32x24,0,119.9,0,240,8.333,8.347,8.384,3.9,7.6,2.059,240,0,240,0,240,240,0,56.5,1100
+8,composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,adaptive,3,1,768x432,1,32x24,0,120.1,0,241,8.333,8.339,8.378,3.9,7.7,2.134,241,0,241,0,241,241,0,56.0,1500
+8,composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,adaptive,4,1,768x432,1,32x24,0,119.9,0,240,8.333,8.338,8.342,3.8,7.6,2.062,240,0,240,0,240,240,0,55.5,1500
+9,visible vectors,suksma - barium titanate.milk,adaptive,1,0,960x540,1,48x36,0,36.9,74,74,25.0,25.016,49.952,21.4,26.3,0.056,75,1,74,0,76,76,0,57.0,1500
+9,visible vectors,suksma - barium titanate.milk,adaptive,2,0,960x540,2,48x36,0,52.8,102,106,16.669,25.004,25.01,14.0,18.9,0.058,106,0,106,0,106,106,0,56.5,1500
+9,visible vectors,suksma - barium titanate.milk,adaptive,3,1,960x540,2,48x36,0,39.4,78,79,25.0,25.013,33.335,14.2,25.1,0.054,79,0,79,0,79,79,0,56.5,600
+9,visible vectors,suksma - barium titanate.milk,adaptive,4,1,960x540,2,48x36,0,39.8,80,80,24.999,25.01,33.336,14.1,25.1,0.054,80,0,80,0,80,80,0,56.5,1500
+9,visible vectors,suksma - barium titanate.milk,adaptive,5,1,960x540,2,48x36,0,39.8,80,80,25.0,25.012,33.332,14.1,25.1,0.054,80,0,80,0,80,80,0,57.0,1500
+10,visible vectors,suksma - barium titanate.milk,paced,1,0,960x540,1,48x36,0,36.7,74,74,25.0,33.322,57.358,21.9,26.7,0.051,75,1,74,0,76,76,0,56.0,1500
+10,visible vectors,suksma - barium titanate.milk,paced,2,0,960x540,2,48x36,0,53.1,100,107,16.668,25.006,25.018,13.4,18.7,0.05,107,0,107,0,107,107,0,56.0,600
+10,visible vectors,suksma - barium titanate.milk,paced,3,0,960x540,2,48x36,0,39.8,80,80,25.0,25.01,33.335,14.2,25.1,0.057,80,0,80,0,80,80,0,56.0,1500
+10,visible vectors,suksma - barium titanate.milk,paced,4,0,768x432,2,48x36,0,41.4,68,83,24.999,33.325,33.343,13.4,23.8,0.059,83,0,83,0,83,83,0,56.5,600
+10,visible vectors,suksma - barium titanate.milk,paced,5,0,768x432,2,48x36,0,58.5,7,117,16.666,24.996,25.004,9.2,16.9,0.074,117,0,117,0,117,117,0,55.5,800
+10,visible vectors,suksma - barium titanate.milk,paced,6,0,768x432,2,48x36,0,57.8,8,116,16.666,24.998,25.006,9.0,17.0,0.075,116,0,116,0,116,116,0,56.5,700
+10,visible vectors,suksma - barium titanate.milk,paced,7,0,640x360,2,48x36,0,59.7,1,120,16.666,16.675,16.682,6.4,13.7,0.07,120,0,120,0,120,120,0,56.5,600
+10,visible vectors,suksma - barium titanate.milk,paced,8,1,640x360,2,48x36,0,60.3,0,121,16.666,16.674,16.678,6.1,13.6,0.071,121,0,121,0,121,121,0,56.5,800
+10,visible vectors,suksma - barium titanate.milk,paced,9,1,640x360,2,48x36,0,59.7,0,120,16.666,16.674,16.682,6.3,13.7,0.07,120,0,120,0,120,120,0,56.0,800
+10,visible vectors,suksma - barium titanate.milk,paced,10,1,640x360,2,48x36,0,60.3,0,121,16.667,16.674,16.681,6.3,13.6,0.072,121,0,121,0,121,121,0,55.5,800
+11,blur,flexi - fractal descent.milk,paced,1,0,768x432,1,48x36,0,53.9,93,108,16.666,25.005,33.331,13.0,17.7,0.051,109,1,108,0,110,110,0,56.5,1500
+11,blur,flexi - fractal descent.milk,paced,2,0,960x540,2,48x36,0,58.3,51,117,16.665,25.007,25.009,7.9,17.1,0.046,117,0,117,0,117,117,0,56.0,1100
+11,blur,flexi - fractal descent.milk,paced,3,0,960x540,2,48x36,0,49.9,39,100,16.674,25.003,25.006,6.9,19.8,0.049,100,0,100,0,100,100,0,55.5,1500
+11,blur,flexi - fractal descent.milk,paced,4,0,768x432,2,48x36,0,55.3,19,111,16.667,25.003,25.009,5.0,16.1,0.047,111,0,111,0,111,111,0,57.0,1500
+11,blur,flexi - fractal descent.milk,paced,5,1,768x432,2,48x36,0,60.3,0,121,16.667,16.674,16.682,3.0,13.2,0.051,121,0,121,0,121,121,0,55.0,600
+11,blur,flexi - fractal descent.milk,paced,6,1,768x432,2,48x36,0,59.7,0,120,16.667,16.674,16.676,2.9,13.2,0.051,120,0,120,0,120,120,0,56.0,600
+11,blur,flexi - fractal descent.milk,paced,7,1,768x432,2,48x36,0,60.0,0,120,16.666,16.674,16.677,2.9,13.2,0.049,120,0,120,0,120,120,0,56.0,600
+12,blur,flexi - fractal descent.milk,adaptive,1,0,768x432,1,48x36,0,54.0,92,108,16.666,25.006,25.345,13.4,17.8,0.05,109,1,108,0,110,110,0,56.0,1500
+12,blur,flexi - fractal descent.milk,adaptive,2,0,960x540,2,48x36,0,58.0,51,116,16.666,25.003,25.006,7.9,17.1,0.054,116,0,116,0,116,116,0,56.0,1500
+12,blur,flexi - fractal descent.milk,adaptive,3,1,960x540,2,48x36,0,50.0,40,100,16.674,25.007,25.009,7.1,19.9,0.05,100,0,100,0,100,100,0,55.5,600
+12,blur,flexi - fractal descent.milk,adaptive,4,1,960x540,2,48x36,0,50.4,40,101,16.674,25.004,25.007,7.0,19.9,0.053,101,0,101,0,101,101,0,55.5,1500
+12,blur,flexi - fractal descent.milk,adaptive,5,1,960x540,2,48x36,0,49.7,40,100,16.673,25.005,25.008,7.0,19.9,0.047,100,0,100,0,100,100,0,56.0,600
+13,composite,EVET - 3D Paint Splashes.milk,adaptive,1,0,960x540,1,48x36,0,107.7,7,216,8.333,8.344,16.672,5.9,8.8,0.543,217,1,216,0,218,218,0,56.0,900
+13,composite,EVET - 3D Paint Splashes.milk,adaptive,2,1,960x540,1,48x36,0,116.4,7,233,8.333,8.345,16.667,6.2,8.5,0.53,233,0,233,0,233,233,0,56.5,800
+13,composite,EVET - 3D Paint Splashes.milk,adaptive,3,1,960x540,1,48x36,0,118.1,4,237,8.333,8.343,16.665,5.9,8.4,0.51,237,0,237,0,237,237,0,56.5,600
+13,composite,EVET - 3D Paint Splashes.milk,adaptive,4,1,960x540,1,48x36,0,117.9,4,236,8.333,8.345,16.668,6.3,8.4,0.536,236,0,236,0,236,236,0,57.5,700
+14,composite,EVET - 3D Paint Splashes.milk,paced,1,0,960x540,1,48x36,0,108.9,3,218,8.333,8.34,16.66,4.6,8.7,0.496,219,1,218,0,220,220,0,56.5,1500
+14,composite,EVET - 3D Paint Splashes.milk,paced,2,1,960x540,1,48x36,0,118.9,2,238,8.333,8.34,8.357,5.4,8.3,0.502,238,0,238,0,238,238,0,57.0,1500
+14,composite,EVET - 3D Paint Splashes.milk,paced,3,1,960x540,1,48x36,0,119.1,2,239,8.333,8.339,8.347,5.3,8.3,0.501,239,0,239,0,239,239,0,56.5,1500
+14,composite,EVET - 3D Paint Splashes.milk,paced,4,1,960x540,1,48x36,0,118.5,3,237,8.333,8.341,16.661,6.6,8.3,0.518,237,0,237,0,237,237,0,56.5,1500
+15,dynamic vectors,"suksma - g-martin m-m w-!mu$ wp-m c-m - getting beat isn't embarrassing, it's no one cares.milk",paced,1,0,768x432,1,48x36,0,56.2,95,113,16.666,25.004,41.669,14.7,17.0,0.938,114,1,113,0,115,115,0,56.0,1500
+15,dynamic vectors,"suksma - g-martin m-m w-!mu$ wp-m c-m - getting beat isn't embarrassing, it's no one cares.milk",paced,2,0,960x540,2,48x36,0,55.5,55,111,16.669,25.006,25.012,11.0,17.9,1.037,111,0,111,0,111,111,0,57.0,1500
+15,dynamic vectors,"suksma - g-martin m-m w-!mu$ wp-m c-m - getting beat isn't embarrassing, it's no one cares.milk",paced,3,0,960x540,2,48x36,0,49.5,42,99,16.673,25.005,25.011,10.2,20.1,1.039,99,0,99,0,99,99,0,56.0,1500
+15,dynamic vectors,"suksma - g-martin m-m w-!mu$ wp-m c-m - getting beat isn't embarrassing, it's no one cares.milk",paced,4,0,768x432,2,48x36,0,55.0,19,110,16.667,25.003,25.011,7.6,16.2,1.076,110,0,110,0,110,110,0,56.0,1500
+15,dynamic vectors,"suksma - g-martin m-m w-!mu$ wp-m c-m - getting beat isn't embarrassing, it's no one cares.milk",paced,5,1,768x432,2,48x36,0,60.0,0,120,16.666,16.683,16.694,6.0,13.8,1.08,120,0,120,0,120,120,0,57.0,700
+15,dynamic vectors,"suksma - g-martin m-m w-!mu$ wp-m c-m - getting beat isn't embarrassing, it's no one cares.milk",paced,6,1,768x432,2,48x36,0,60.3,0,121,16.667,16.676,16.687,5.7,13.5,1.123,121,0,121,0,121,121,0,56.5,1500
+15,dynamic vectors,"suksma - g-martin m-m w-!mu$ wp-m c-m - getting beat isn't embarrassing, it's no one cares.milk",paced,7,1,768x432,2,48x36,0,60.0,0,120,16.666,16.675,16.693,5.5,13.4,1.074,120,0,120,0,120,120,0,55.5,600
+16,dynamic vectors,"suksma - g-martin m-m w-!mu$ wp-m c-m - getting beat isn't embarrassing, it's no one cares.milk",adaptive,1,0,768x432,1,48x36,0,57.6,97,116,16.666,25.004,41.186,14.1,16.8,0.766,117,1,116,0,118,118,0,56.0,1500
+16,dynamic vectors,"suksma - g-martin m-m w-!mu$ wp-m c-m - getting beat isn't embarrassing, it's no one cares.milk",adaptive,2,0,960x540,2,48x36,0,55.4,51,111,16.667,25.006,25.355,10.6,17.9,0.862,111,0,111,0,111,111,0,56.5,600
+16,dynamic vectors,"suksma - g-martin m-m w-!mu$ wp-m c-m - getting beat isn't embarrassing, it's no one cares.milk",adaptive,3,1,960x540,2,48x36,0,49.5,42,99,16.672,25.007,25.018,10.1,20.1,0.885,99,0,99,0,99,99,0,55.5,600
+16,dynamic vectors,"suksma - g-martin m-m w-!mu$ wp-m c-m - getting beat isn't embarrassing, it's no one cares.milk",adaptive,4,1,960x540,2,48x36,0,49.8,42,100,16.673,25.008,25.015,9.9,20.1,0.888,100,0,100,0,100,100,0,56.0,1500
+16,dynamic vectors,"suksma - g-martin m-m w-!mu$ wp-m c-m - getting beat isn't embarrassing, it's no one cares.milk",adaptive,5,1,960x540,2,48x36,0,47.0,50,94,24.988,25.008,33.338,11.5,21.1,0.919,94,0,94,0,94,94,0,56.5,1500

@@ -1,0 +1,19 @@
+preset,variant,stage,state,input,output,translate_us,opt_us,driver_us
+Cope-WIP - Strange Attractor 2 hack spoz.milk,original,warp,off,8658,0,9597,4,94021
+Cope-WIP - Strange Attractor 2 hack spoz.milk,glsl,warp,optimized,8658,11941,10080,196466,47225
+"suksma - g-martin m-m w-!mu$ wp-m c-m - getting beat isn't embarrassing, it's no one cares.milk",glsl,warp,optimized,6325,3454,5724,64800,21771
+"suksma - g-martin m-m w-!mu$ wp-m c-m - getting beat isn't embarrassing, it's no one cares.milk",glsl,comp,optimized,6831,7651,7810,110084,28013
+"suksma - g-martin m-m w-!mu$ wp-m c-m - getting beat isn't embarrassing, it's no one cares.milk",original,warp,off,6325,0,5804,1,40451
+"suksma - g-martin m-m w-!mu$ wp-m c-m - getting beat isn't embarrassing, it's no one cares.milk",original,comp,off,6831,0,7288,1,46305
+flexi - fractal descent.milk,original,warp,off,7593,0,7749,3,55160
+flexi - fractal descent.milk,original,comp,off,7918,0,8548,2,66985
+flexi - fractal descent.milk,glsl,warp,optimized,7593,7599,8205,92469,35331
+flexi - fractal descent.milk,glsl,comp,optimized,7918,11105,9356,144933,38560
+suksma - barium titanate.milk,glsl,warp,optimized,6112,4233,5667,65006,22190
+suksma - barium titanate.milk,glsl,comp,driver_fallback,6790,5576,7632,79079,61797
+_Vovan + Geiss - Bass With Flover (Feedback Mix ORIG).milk,original,warp,off,5718,0,5164,2,25742
+_Vovan + Geiss - Bass With Flover (Feedback Mix ORIG).milk,original,comp,off,5575,0,5556,2,17340
+_Vovan + Geiss - Bass With Flover (Feedback Mix ORIG).milk,glsl,warp,optimized,5718,528,5181,48213,11635
+_Vovan + Geiss - Bass With Flover (Feedback Mix ORIG).milk,glsl,comp,optimized,5575,421,4594,44488,4977
+Geiss - Swirlie 2.milk,glsl,warp,optimized,5902,2106,5260,56559,14362
+Geiss - Swirlie 2.milk,original,warp,off,5902,0,5679,3,33959

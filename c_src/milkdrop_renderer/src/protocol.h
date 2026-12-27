@@ -24,6 +24,7 @@ struct Command {
         Unlock,
         SetRotate,         // int_value: seconds
         SetHighFrequency,  // bool_value
+        SetProfile,        // string_value: performance or quality
         SetMinFps,         // number_value: frames per second
         Play,              // string_value: preset id; bool_value: lock
         ReloadUser,
@@ -155,6 +156,16 @@ std::string event_selection(int64_t gen, size_t eligible, bool playlist_fallback
 std::string event_exiting(std::string_view reason);
 
 struct StatsSnapshot {
+    uint64_t direct_frames = 0, mesh_changes = 0;
+    double mesh_ms = 0;
+    bool cache_hit = false;
+    uint64_t scaled_flips = 0;
+    uint64_t compact_flips = 0;
+    int64_t flip_draws = -1;
+    unsigned feedback_options = 0;
+    std::string mode, mesh;
+    double refresh_hz = 0, p50 = 0, p95 = 0, p99 = 0;
+    uint64_t borrowed_frames = 0, rendered_frames = 0, flip_samples = 0;
     double fps = 0;          // presented frames per second over the period
     double frame_ms = 0;     // mean CPU render+submit time
     double frame_ms_max = 0;

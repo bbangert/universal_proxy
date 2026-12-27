@@ -1,9 +1,11 @@
 // Host unit tests for milkdrop_renderer's GL-free core. Prints one line per
 // failure and exits non-zero if any check failed.
 
+#include "adaptive_mesh.h"
 #include "cost_guard.h"
 #include "exit_guard.h"
 #include "frame_pacer.h"
+#include "flip_samples.h"
 #include "json.h"
 #include "kmsg_watch.h"
 #include "manifest.h"
@@ -84,6 +86,43 @@ static std::vector<std::string> base_args() {
             "--rotate-s", "20", "--skip-file", "/tmp/s"};
 }
 
+static void test_adaptive_mesh() {
+    auto window = [](AdaptiveMesh& mesh, double dt, double cost) {
+        for (int i = 0; i < 29; ++i) CHECK(!mesh.sample(dt, cost, 10));
+        return mesh.sample(dt, cost, 10);
+    };
+    AdaptiveMesh gpu, cpu, fast, stalled;
+    CHECK(!window(gpu, 20, 1));
+    CHECK(!window(fast, 10, 5));
+    CHECK(window(cpu, 20, 9) && cpu.size() == (Resolution{32, 24}));
+    CHECK(window(cpu, 14, 4) && cpu.size() == (Resolution{24, 18}));
+    CHECK(!window(cpu, 10, 2));
+    CHECK(window(stalled, 20, 9));
+    CHECK(window(stalled, 20, 4) && stalled.size() == (Resolution{48, 36}));
+    CHECK(!window(stalled, 20, 9));
+    // A thermal clamp between trials invalidates both the old baseline
+    // and a partial window, even if the selected grid stays the same.
+    AdaptiveMesh thermal;
+    CHECK(window(thermal, 20, 9));
+    CHECK(!thermal.sample(20, 9, 10));
+    thermal.apply_level(true);
+    CHECK(thermal.size() == (Resolution{32, 24}));
+    CHECK(!window(thermal, 20, 1));
+    CHECK(thermal.size() == (Resolution{32, 24}));
+    thermal.apply_level(false);
+    CHECK(!window(thermal, 20, 9));  // same level retains the completed decision
+    thermal.apply_level(true);
+    CHECK(window(thermal, 20, 9) && thermal.size() == (Resolution{24, 18}));
+
+    auto restored = AdaptiveMesh::start(32);
+    CHECK(restored.size() == (Resolution{32, 24}));
+    CHECK(!window(restored, 10, 3) && restored.size() == (Resolution{32, 24}));
+    restored = AdaptiveMesh::start(32);
+    CHECK(window(restored, 20, 8) && restored.size() == (Resolution{24, 18}));
+    CHECK(window(restored, 20, 7) && restored.size() == (Resolution{32, 24}));
+    CHECK(AdaptiveMesh::start(99).size() == (Resolution{48, 36}));
+}
+
 static void test_options() {
     Options o;
     std::string err;
@@ -149,6 +188,85 @@ static void test_options() {
     auto rot = base_args();
     rot[7] = "0";
     CHECK(!parse_options(rot, bad, err));
+    auto bench = base_args();
+    bench.push_back("--benchmark");
+    Options baseline;
+    CHECK(parse_options(bench, baseline, err) && baseline.benchmark && !baseline.borrow_output);
+    bench.back() = "--borrow-output";
+    Options trial;
+    CHECK(parse_options(bench, trial, err) && trial.benchmark && trial.borrow_output);
+    bench.insert(bench.end(), {"--feedback-options", "7"});
+    Options optimized;
+    CHECK(parse_options(bench, optimized, err) && optimized.feedback_options == 7 && optimized.borrow_output);
+    bench.back() = "15";
+    CHECK(parse_options(bench, optimized, err) && optimized.feedback_options == 15);
+    bench.back() = "31";
+    CHECK(parse_options(bench, optimized, err) && optimized.feedback_options == 31);
+    bench.back() = "63";
+    CHECK(parse_options(bench, optimized, err) && optimized.feedback_options == 63);
+    bench.back() = "64";
+    CHECK(!parse_options(bench, optimized, err));
+    auto plane = base_args();
+    plane.push_back("--plane-scale");
+    Options scaled;
+    CHECK(parse_options(plane, scaled, err) && scaled.plane_scale && scaled.benchmark);
+    CHECK(!baseline.plane_scale && baseline.feedback_options == 0);
+    plane.back() = "--compact-scanout";
+    Options compact;
+    CHECK(parse_options(plane, compact, err) && compact.compact_scanout && compact.plane_scale &&
+          compact.benchmark && !baseline.compact_scanout && !scaled.compact_scanout);
+    auto paced = base_args();
+    paced.push_back("--refresh-aware");
+    Options aware;
+    CHECK(parse_options(paced, aware, err) && aware.refresh_aware && aware.high_refresh &&
+          !baseline.refresh_aware);
+    paced.back() = "--fast-selection";
+    Options quick;
+    CHECK(parse_options(paced, quick, err) && quick.fast_selection && quick.refresh_aware &&
+          quick.high_refresh && !aware.fast_selection && !baseline.fast_selection);
+    paced.back() = "--profile";
+    paced.push_back("performance");
+    Options performance;
+    CHECK(parse_options(paced, performance, err) && performance.profile == "performance" &&
+          performance.fast_selection && performance.refresh_aware && performance.high_refresh);
+    paced.back() = "quality";
+    Options quality;
+    CHECK(parse_options(paced, quality, err) && quality.profile == "quality");
+    paced.back() = "unknown";
+    Options invalid;
+    CHECK(!parse_options(paced, invalid, err));
+    const std::vector<Resolution> pi4{{960, 540}, {640, 360}, {480, 270}};
+    quick.ladder = performance.ladder = quality.ladder = pi4;
+    CHECK(quick.configure_ladder(120, false) == 2 && quick.ladder.size() == 4);
+    CHECK(performance.configure_ladder(120, true) == 1 && performance.ladder == pi4);
+    CHECK(performance.start_interval(120, true) == 2);
+    CHECK(performance.start_interval(119.88, false) == 1);
+    CHECK(quality.start_interval(119.88, false) == 2 && quality.start_interval(100, false) == 2);
+    CHECK(quality.start_interval(59.94, false) == 1 && quality.start_interval(50, false) == 1);
+    for (auto mode : {performance, quality}) {
+        const auto full_rate = mode.configure_ladder(60, false);
+        CHECK(full_rate == mode.ladder.size());
+        CHECK(mode.ladder.size() == (mode.profile == "quality" ? 6 : 5));
+        mode.ladder = pi4;
+        mode.interval = 1;
+        CHECK(mode.configure_ladder(120, false) == 1 && mode.ladder == pi4);
+        CHECK(mode.start_interval(120, false) == 1);
+    }
+    CHECK(performance.configure_ladder(120, false) == 3);
+    CHECK((performance.ladder == std::vector<Resolution>{{960, 540}, {768, 432}, {704, 396},
+                                                         {640, 360}, {480, 270}}));
+    CHECK(quality.configure_ladder(120, false) == 6 && quality.ladder.front().width == 1280);
+    performance.ladder = {{1280, 720}, {960, 540}, {640, 360}};
+    CHECK(performance.configure_ladder(120, false) == 4 && performance.ladder.size() == 5);
+    performance.ladder = {{1280, 720}};
+    CHECK(performance.configure_ladder(120, false) == 1 && performance.ladder.size() == 1);
+    auto direct = base_args();
+    direct.insert(direct.end(), {"--direct-output", "--adaptive-mesh"});
+    Options fast;
+    CHECK(parse_options(direct, fast, err) && fast.adaptive_mesh && fast.direct_output &&
+          fast.plane_scale && fast.borrow_output && fast.benchmark);
+    direct.insert(direct.end(), {"--mesh", "32x24"});
+    CHECK(!parse_options(direct, fast, err));
     auto checks = base_args();
     checks.insert(checks.end(), {"--test-tone", "--headless-frames", "300", "--card", "/dev/dri/renderD128"});
     Options o3;
@@ -264,6 +382,10 @@ static void test_protocol() {
     c = parse_command(R"({"cmd":"set_high_frequency","value":true})", err);
     CHECK(c && c->type == Command::Type::SetHighFrequency && c->bool_value);
     CHECK(!parse_command(R"({"cmd":"set_high_frequency","value":1})", err));
+    c = parse_command(R"({"cmd":"set_profile","value":"quality"})", err);
+    CHECK(c && c->type == Command::Type::SetProfile && c->string_value == "quality");
+    CHECK(!parse_command(R"({"cmd":"set_profile","value":"fast"})", err));
+    CHECK(!parse_command(R"({"cmd":"set_profile","value":1})", err));
     c = parse_command(R"({"cmd":"set_min_fps","value":25})", err);
     CHECK(c && c->type == Command::Type::SetMinFps && c->number_value == 25.0);
     CHECK(parse_command(R"({"cmd":"set_min_fps","value":27.5})", err)->number_value == 27.5);
@@ -338,6 +460,27 @@ static void test_protocol() {
     CHECK(event_skip(hostile, hostile, hostile + hostile).size() < MAX_EMIT_LINE_BYTES);
     CHECK(event_loading(hostile).size() < MAX_EMIT_LINE_BYTES);
     CHECK(json_parse(event_loading(hostile), v, err) && v.get("preset")->string == hostile);
+    CHECK(json_parse(event_stats(s), v, err) && !v.get("refresh_hz") && !v.get("cache_hit"));
+    FlipSamples samples;
+    samples.add(0);
+    CHECK(samples.percentile_ms(50) == 0);
+    samples.add(25000);
+    for (int i = 0; i < 19; ++i) samples.add(8333);
+    samples.sort();
+    CHECK(samples.percentile_ms(95) == 8.333 && samples.percentile_ms(99) == 25);
+    s.refresh_hz = 120;
+    s.cache_hit = true;
+    s.scaled_flips = 19;
+    s.feedback_options = 7;
+    CHECK(json_parse(event_stats(s), v, err) && v.get("scaled_flips")->number == 19 &&
+          v.get("feedback_options")->number == 7 && v.get("cache_hit")->boolean);
+    CHECK(json_parse(event_stats(s), v, err) && !v.get("flip_p99_ms"));
+    s.flip_samples = samples.us.size();
+    s.p99 = samples.percentile_ms(99);
+    s.borrowed_frames = 17;
+    CHECK(event_stats(s).size() < MAX_EMIT_LINE_BYTES);
+    CHECK(json_parse(event_stats(s), v, err) && v.get("flip_p99_ms")->number == 25 &&
+          v.get("borrowed_frames")->number == 17);
     s.temp_c = 61.25;
     s.arm_mhz = 1200;
     CHECK(json_parse(event_stats(s), v, err) && v.get("arm_mhz")->number == 1200 &&
@@ -710,6 +853,264 @@ static void feed(CostGuard& g, int frames, int64_t interval_us, CostGuard::Verdi
         auto v = g.on_flip(interval_us, measurable);
         if (v != CostGuard::Verdict::None) last = v;
     }
+}
+
+static void test_render_profiles() {
+    for (auto profile : {"performance", "quality"}) {
+        for (double hz : {59.94, 119.88}) {
+            Options opt;
+            opt.profile = profile;
+            opt.high_refresh = true;
+            opt.ladder = {{960, 540}, {640, 360}, {480, 270}};
+            CostGuard::Config cfg;
+            cfg.refresh_hz = hz;
+            cfg.start_interval = opt.start_interval(hz, false);
+            cfg.full_rate_rungs = opt.configure_ladder(hz, false);
+            cfg.rungs = opt.ladder.size();
+            cfg.refresh_aware = cfg.fast_selection = true;
+            CostGuard guard(cfg);
+            guard.begin("heavy");
+            auto verdict = CostGuard::Verdict::None;
+            if (hz < 60) {
+                for (size_t i = 0; i < cfg.rungs; ++i) {
+                    CHECK(guard.current().interval == 1 && guard.current().rung == i);
+                    feed(guard, 45, 33367, verdict);
+                }
+                CHECK(guard.current().interval == 2 && guard.current().rung == 0);
+            } else if (opt.profile == "quality") {
+                CHECK(guard.levels().size() == cfg.rungs);
+                for (const auto& level : guard.levels()) CHECK(level.interval == 2);
+            } else {
+                feed(guard, 90, 16683, verdict);
+                CHECK(guard.current().interval == 1 && guard.current().rung == 2);
+                feed(guard, 45, 16683, verdict);
+                CHECK(guard.current().interval == 2 && guard.current().rung == 0);
+            }
+        }
+    }
+}
+
+static void test_full_rate_rungs() {
+    CostGuard::Config cfg;
+    cfg.rungs = 3;
+    cfg.start_interval = 1;
+    cfg.refresh_hz = 120;
+    cfg.full_rate_rungs = 2;
+    CostGuard g(cfg);
+    g.begin("rate");
+    auto result = CostGuard::Verdict::None;
+    feed(g, 75, 16667, result);
+    CHECK(g.current().interval == 1 && g.current().rung == 1);
+    feed(g, 75, 8333, result);
+    CHECK(result == CostGuard::Verdict::Accept);
+    feed(g, 75, 16667, result);
+    CHECK(g.current().interval == 2 && g.current().rung == 0);
+    g.begin("thermal");
+    CHECK(g.set_rung_floor(1));
+    feed(g, 75, 16667, result);
+    CHECK(g.current().interval == 2 && g.current().rung == 1);
+}
+
+static void test_refresh_aware() {
+    using V = CostGuard::Verdict;
+    CostGuard::Config cfg;
+    cfg.rungs = 3;
+    cfg.start_interval = 1;
+    cfg.refresh_hz = 120;
+    cfg.full_rate_rungs = 2;
+    cfg.refresh_aware = true;
+    cfg.settle_frames = 0;
+    CostGuard g(cfg);
+    V result = V::None;
+    g.begin("slow");
+    feed(g, 60, 16667, result);
+    CHECK(result == V::StepDown && g.current().rung == 1 && g.current().interval == 1);
+    feed(g, 60, 16667, result);
+    CHECK(g.current().rung == 0 && g.current().interval == 2);
+    // At half refresh 3 late flips out of 119 miss the 2% limit,
+    // even though the measured 59.25 FPS clears the 98% threshold.
+    auto missed = [&] {
+        feed(g, 3, 25000, result);
+        feed(g, 116, 16667, result);
+    };
+    result = V::None;
+    missed();
+    CHECK(result == V::None);
+    feed(g, 120, 16667, result);
+    missed();
+    CHECK(result == V::None);  // interrupted streak
+    g.on_flip(16667, false);
+    missed();
+    CHECK(result == V::None);  // blend discarded the previous window
+    missed();
+    CHECK(result == V::StepDown && g.current().rung == 1 && g.last_fps() > 58.8);
+    result = V::None;
+    feed(g, 239, 16667, result);
+    CHECK(result == V::None);
+    feed(g, 1, 16667, result);
+    CHECK(result == V::Accept && g.begin("slow") == 3);
+    // Even one very long flip per window can drag FPS below 98%.
+    for (int i = 0; i < 2; ++i) {
+        feed(g, 114, 16667, result);
+        feed(g, 1, 100000, result);
+    }
+    CHECK(result == V::StepDown && g.current().rung == 2);
+    feed(g, 160, 25000, result);
+    CHECK(result == V::Accept);  // 40 FPS at last size beats the user floor
+    feed(g, 60, 70000, result);
+    CHECK(result == V::Skip);
+
+    // With half refresh excluded, 100 FPS at 120 Hz is usable.
+    cfg.min_fps = 90;
+    CostGuard high(cfg);
+    high.begin("high");
+    feed(high, 60, 10000, result);
+    CHECK(high.current().interval == 1 && high.current().rung == 1);
+    feed(high, 400, 10000, result);
+    CHECK(result == V::Accept && high.level() == 1);
+
+    // GLES2 starts at interval two and honours the pack and thermal floors.
+    cfg.start_interval = 2;
+    cfg.refresh_hz = 59.94;
+    cfg.min_fps = 20;
+    CostGuard low(cfg);
+    CHECK(low.begin("hint", 1) == 1);
+    feed(low, 120, 33367, result);
+    CHECK(result == V::Accept && low.level() == 1);
+    CHECK(low.set_rung_floor(2));
+    CHECK(low.begin("hint") == 2);
+    feed(low, 80, 50050, result);
+    CHECK(result == V::Accept);
+}
+
+static void test_fast_selection() {
+    using V = CostGuard::Verdict;
+    CostGuard::Config cfg;
+    cfg.rungs = 3;
+    cfg.start_interval = 1;
+    cfg.refresh_hz = 120;
+    cfg.refresh_aware = cfg.fast_selection = true;
+    cfg.settle_frames = 0;
+    CostGuard g(cfg);
+    V result = V::None;
+    g.begin("heavy");
+    feed(g, 29, 16667, result);
+    CHECK(result == V::None);
+    CHECK(g.on_flip(16667, true) == V::StepDown && g.current().interval == 2);
+    feed(g, 20, 25000, result);
+    g.on_flip(25000, false);  // ignore the blend, restart sampling
+    feed(g, 29, 25000, result);
+    CHECK(result == V::None);
+    CHECK(g.on_flip(25000, true) == V::StepDown && g.current().rung == 1);
+
+    // Five late flips distributed across three blocks of 30.
+    for (int late : {2, 2, 1}) {
+        feed(g, late, 25000, result);
+        feed(g, 30 - late, 16667, result);
+    }
+    CHECK(result == V::StepDown && g.current().rung == 2);
+    result = V::None;
+    feed(g, 90, 25000, result);
+    CHECK(result == V::None);  // no fast rejection at the last level
+    feed(g, 70, 25000, result);
+    CHECK(result == V::Accept);
+
+    cfg.start_interval = 2;
+    CostGuard half(cfg);
+    half.begin("burst");
+    result = V::None;
+    feed(half, 12, 16667, result);
+    feed(half, 12, 25000, result);
+    feed(half, 66, 16667, result);
+    CHECK(result == V::None && half.level() == 0);
+    half.begin("borderline");
+    for (int late : {1, 2, 1}) {
+        feed(half, late, 25000, result);
+        feed(half, 30 - late, 16667, result);
+    }
+    CHECK(result == V::None);
+    half.begin("cached");
+    feed(half, 240, 16667, result);
+    CHECK(result == V::Accept && half.begin("cached") == 0);
+    result = V::None;
+    feed(half, 90, 25000, result);
+    CHECK(result == V::None && half.level() == 0);
+    feed(half, 70, 25000, result);
+    CHECK(result == V::StepDown && half.current().rung == 1);
+}
+
+static void test_profile_after_reload() {
+    using V = CostGuard::Verdict;
+    CostGuard::Config cfg;
+    cfg.rungs = 3;
+    cfg.start_interval = 1;
+    cfg.refresh_hz = 120;
+    cfg.refresh_aware = cfg.fast_selection = true;
+    cfg.settle_frames = 0;
+    CostGuard performance(cfg);
+    const std::string file = "user/replaced.milk";
+    performance.begin(file);
+    performance.set_rung_floor(2);
+    performance.forget(file);
+
+    // Switching profiles resets the ladder, without loading the replacement.
+    cfg.start_interval = 2;
+    CostGuard quality(cfg);
+    quality.set_rung_floor(1);
+    quality.restart_profile(performance.run());
+    CHECK(quality.current().interval == 2 && quality.current().rung == 1);
+    auto measure = [&](int width) {
+        V result = V::None;
+        for (int i = 0; i < 240; ++i) result = quality.on_flip(16667, true, width);
+        CHECK(result == V::Accept);
+    };
+    measure(32);
+    CHECK(!quality.has_choice() && quality.measured_fps(file) < 0);
+    quality.begin(file);
+    CHECK(!quality.has_choice() && quality.cached_mesh_width() == 0);
+    measure(48);
+    CHECK(quality.has_choice() && quality.cached_mesh_width() == 48);
+    CHECK(quality.measured_fps(file) > 59);
+}
+
+static void test_ram_choices() {
+    using V = CostGuard::Verdict;
+    CostGuard::Config cfg;
+    cfg.rungs = 3;
+    cfg.start_interval = 1;
+    cfg.refresh_hz = 120;
+    cfg.refresh_aware = cfg.fast_selection = true;
+    cfg.settle_frames = 0;
+    CostGuard g(cfg);
+    auto present = [&](int frames, int dt, int mesh) {
+        V v = V::None;
+        for (int i = 0; i < frames; ++i) v = g.on_flip(dt, true, mesh);
+        return v;
+    };
+    CHECK(g.begin("a") == 0 && !g.has_choice());
+    CHECK(present(30, 16667, 48) == V::StepDown);
+    CHECK(present(30, 25000, 32) == V::StepDown);
+    CHECK(!g.has_choice() && g.cached_mesh_width() == 0);
+    CHECK(present(240, 16667, 32) == V::Accept);
+    CHECK(g.begin("b") == 0 && !g.has_choice());
+    CHECK(present(480, 8334, 24) == V::Accept);
+    CHECK(g.begin("a") == 2 && g.has_choice() && g.cached_mesh_width() == 32);
+    CHECK(g.current().interval == 2 && g.current().rung == 1);
+    CHECK(present(160, 25000, 32) == V::StepDown);
+    CHECK(!g.has_choice() && g.cached_mesh_width() == 0);
+    CHECK(present(240, 16667, 24) == V::Accept);
+    CHECK(g.begin("b") == 0 && g.cached_mesh_width() == 24);
+    g.forget("b");
+    CHECK(present(480, 8334, 32) == V::Accept);
+    CHECK(g.begin("b") == 0 && !g.has_choice());  // old frames cannot repopulate a replacement
+    CHECK(g.begin("a") == 3 && g.cached_mesh_width() == 24);
+    CostGuard restarted(cfg);
+    CHECK(restarted.begin("a") == 0 && restarted.cached_mesh_width() == 0);
+    CHECK(g.set_min_fps(25) == V::None);
+    CHECK(g.begin("a") == 0 && !g.has_choice());
+    CHECK(present(480, 8334, 32) == V::Accept);
+    CHECK(g.set_rung_floor(1));
+    CHECK(g.begin("a") != 0 && g.cached_mesh_width() == 0);
 }
 
 static void test_guard_ladder() {
@@ -2479,6 +2880,7 @@ static void test_user_changed() {
 int main() {
     test_json();
     test_options();
+    test_adaptive_mesh();
     test_connector_choice();
     test_mode_choice();
     test_protocol();
@@ -2488,6 +2890,12 @@ int main() {
     test_history();
     test_filters_and_lock();
     test_high_frequency_safety();
+    test_render_profiles();
+    test_full_rate_rungs();
+    test_refresh_aware();
+    test_fast_selection();
+    test_profile_after_reload();
+    test_ram_choices();
     test_guard_ladder();
     test_guard_60hz();
     test_guard_min_fps();

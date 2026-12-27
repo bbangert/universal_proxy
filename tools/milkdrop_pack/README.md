@@ -201,3 +201,30 @@ nerves_ssh; the script never sends `System.halt`.
 tests (`python3 -m unittest discover -s tests -t .` from this directory)
 and installs a pipeline-built tarball through `MilkDrop.Pack` and the
 renderer's manifest parser.
+
+## Pi 4 presentation benchmark coverage
+
+Use the [standing roster](../../docs/plans/11_milkdrop_pi4_suite.csv)
+for paired HDMI tests. Keep the original 24 workloads, the four extra
+presets from focused trials and Gone Wrong in both variants. Focused
+repeats can supplement a full comparison. Report missing or excluded
+presets separately if a complete sweep is impossible.
+
+For the 1080p120 live-audio benchmark, provide one CSV row per two-second
+window in the [recorded format](../../docs/plans/11_milkdrop_pi4_arithmetic_hdmi.csv).
+Mark only the three settled windows per run with `settled=1`. Omit startup
+and discard the first window following the last ladder change. Check
+coverage and generate a one-row-per-preset comparison from the repo root
+with this command.
+
+```sh
+python3 tools/milkdrop_pack/presentation_summary.py \
+  docs/plans/11_milkdrop_pi4_arithmetic_hdmi.csv original arithmetic
+```
+
+The arguments after the CSV name are the control and trial labels.
+The summary requires both runs for every roster entry. HDMI runs need stable mesh and
+rung within a run, and no silent PCM reads during settled windows.
+A run holds cadence if its mean FPS reaches 98% of its selected rate
+and at most 2% of presented frames are late. Check the source size and
+mesh when comparing runs that held different rates.

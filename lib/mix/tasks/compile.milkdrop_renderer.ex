@@ -108,7 +108,8 @@ defmodule Mix.Tasks.Compile.MilkdropRenderer do
           []
       end
 
-    base ++ target_flags ++ source_flags
+    optimized = if target in [:rpi3, :rpi4, :rpi5], do: "ON", else: "OFF"
+    base ++ target_flags ++ ["-DMILKDROP_OPTIMIZED=#{optimized}"] ++ source_flags
   end
 
   defp build(target) do

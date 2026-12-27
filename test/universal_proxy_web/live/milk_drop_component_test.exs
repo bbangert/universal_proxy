@@ -372,7 +372,21 @@ defmodule UniversalProxyWeb.MilkDropComponentTest do
       on_exit(fn -> Application.delete_env(:universal_proxy, :milkdrop_max_min_fps) end)
 
       {:ok, view, _html} = live(conn, "/audio")
+      refute has_element?(view, "#milkdrop-profile")
       assert option_values(view) == [20, 25, 30]
+    end
+
+    test "switches rendering mode without changing the skip threshold", %{conn: conn} do
+      {:ok, view, _} = live(conn, "/audio")
+      assert has_element?(view, "#milkdrop-profile option[value=performance][selected]")
+      view |> form("#milkdrop-profile-form", %{profile: "quality"}) |> render_change()
+      assert has_element?(view, "#milkdrop-profile option[value=quality][selected]")
+      assert %{profile: "quality", min_fps: 20} = Store.settings()
+
+      assert render_change(element(view, "#milkdrop-profile-form"), %{profile: "invalid"}) =~
+               "Choose Performance or Quality"
+
+      assert Store.settings().profile == "quality"
     end
 
     test "a selection updates the Store", %{conn: conn} do

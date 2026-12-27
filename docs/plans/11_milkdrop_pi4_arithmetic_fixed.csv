@@ -1,0 +1,25 @@
+run,group,preset,variant,window,settled,rung,interval,mesh,mesh_changes,flip_draws,feedback_options,fps,late,frames,flip_p50_ms,flip_p95_ms,flip_p99_ms,frame_ms,gpu_ms,mesh_ms,direct_frames,borrowed_frames,scaled_flips,compact_flips,rendered_frames,pcm_ok,pcm_silent,temp_c,arm_mhz
+1,reference,flexi - gone wrong [visitation 39].milk,original,1,0,960x540,2,48x36,0,0,31,50.7,17,102,16.666,25.006,33.387,13.7,18.3,5.634,103,1,102,0,104,104,0,71.6,1100
+1,reference,flexi - gone wrong [visitation 39].milk,original,2,1,960x540,2,48x36,0,0,31,56.1,16,113,16.667,25.004,25.058,12.6,17.6,5.641,113,0,113,0,113,113,0,71.6,1500
+1,reference,flexi - gone wrong [visitation 39].milk,original,3,1,960x540,2,48x36,0,0,31,56.4,14,113,16.667,25.005,25.012,12.1,17.4,5.459,113,0,113,0,113,113,0,70.6,1100
+1,reference,flexi - gone wrong [visitation 39].milk,original,4,1,960x540,2,48x36,0,0,31,56.1,16,113,16.667,25.004,25.008,12.4,17.5,5.541,113,0,113,0,113,113,0,72.1,1500
+2,reference,flexi - gone wrong [visitation 39].milk,arithmetic,1,0,960x540,2,48x36,0,0,63,54.9,2,110,16.666,16.71,40.739,8.4,16.0,3.225,111,1,110,0,112,112,0,72.5,1500
+2,reference,flexi - gone wrong [visitation 39].milk,arithmetic,2,1,960x540,2,48x36,0,0,63,60.3,0,121,16.667,16.681,16.763,7.1,15.0,2.997,121,0,121,0,121,121,0,72.1,1500
+2,reference,flexi - gone wrong [visitation 39].milk,arithmetic,3,1,960x540,2,48x36,0,0,63,59.7,0,120,16.667,16.685,16.772,7.1,15.0,3.019,120,0,120,0,120,120,0,71.6,900
+2,reference,flexi - gone wrong [visitation 39].milk,arithmetic,4,1,960x540,2,48x36,0,0,63,60.3,0,121,16.666,16.68,16.791,7.0,14.8,2.736,121,0,121,0,121,121,0,72.5,1500
+3,composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,arithmetic,1,0,960x540,2,48x36,0,0,63,55.0,2,110,16.666,16.704,24.999,5.7,11.9,2.791,111,1,110,0,112,112,0,71.1,600
+3,composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,arithmetic,2,1,960x540,2,48x36,0,0,63,60.3,0,121,16.666,16.684,16.765,5.2,11.4,3.074,121,0,121,0,121,121,0,71.1,1500
+3,composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,arithmetic,3,1,960x540,2,48x36,0,0,63,59.7,0,120,16.665,16.684,16.729,5.3,11.5,3.282,120,0,120,0,120,120,0,72.1,600
+3,composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,arithmetic,4,1,960x540,2,48x36,0,0,63,60.0,0,120,16.666,16.683,16.774,5.2,11.4,3.202,120,0,120,0,120,120,0,72.1,1500
+4,composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,original,1,0,960x540,2,48x36,0,0,31,55.4,2,111,16.666,16.687,24.997,7.4,13.6,5.031,112,1,111,0,113,113,0,71.6,1500
+4,composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,original,2,1,960x540,2,48x36,0,0,31,60.0,0,120,16.666,16.674,16.695,7.0,13.1,5.204,120,0,120,0,120,120,0,71.1,900
+4,composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,original,3,1,960x540,2,48x36,0,0,31,60.0,0,120,16.667,16.679,16.704,7.0,13.1,5.199,120,0,120,0,120,120,0,71.1,800
+4,composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,original,4,1,960x540,2,48x36,0,0,31,60.0,0,120,16.666,16.673,16.693,7.0,13.1,5.146,120,0,120,0,120,120,0,71.1,800
+5,equations,suksma - fickle will - dive - fed shd.milk,original,1,0,960x540,2,48x36,0,0,31,38.4,64,77,24.999,25.046,58.331,21.6,25.0,7.862,78,1,77,0,79,79,0,70.6,1500
+5,equations,suksma - fickle will - dive - fed shd.milk,original,2,1,960x540,2,48x36,0,0,31,44.0,61,88,24.998,25.006,33.337,17.1,22.7,8.014,88,0,88,0,88,88,0,71.1,1500
+5,equations,suksma - fickle will - dive - fed shd.milk,original,3,1,960x540,2,48x36,0,0,31,43.3,66,87,24.999,25.005,41.673,17.6,23.1,8.223,87,0,87,0,87,87,0,71.1,1500
+5,equations,suksma - fickle will - dive - fed shd.milk,original,4,1,960x540,2,48x36,0,0,31,43.2,63,87,24.999,25.014,41.667,17.6,23.1,8.115,87,0,87,0,87,87,0,71.6,1100
+6,equations,suksma - fickle will - dive - fed shd.milk,arithmetic,1,0,960x540,2,48x36,0,0,63,44.2,44,89,16.74,25.01,50.003,16.2,21.8,3.901,90,1,89,0,91,91,0,70.6,900
+6,equations,suksma - fickle will - dive - fed shd.milk,arithmetic,2,1,960x540,2,48x36,0,0,63,47.8,49,96,24.995,25.012,25.112,12.6,20.8,4.099,96,0,96,0,96,96,0,71.1,1500
+6,equations,suksma - fickle will - dive - fed shd.milk,arithmetic,3,1,960x540,2,48x36,0,0,63,48.4,45,97,16.669,25.009,33.337,12.4,20.5,4.271,97,0,97,0,97,97,0,71.1,900
+6,equations,suksma - fickle will - dive - fed shd.milk,arithmetic,4,1,960x540,2,48x36,0,0,63,48.2,46,97,16.684,25.011,41.669,12.5,20.7,4.272,97,0,97,0,97,97,0,70.6,1500

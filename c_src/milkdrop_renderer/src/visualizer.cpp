@@ -59,7 +59,39 @@ void Visualizer::on_log(const char* message, projectm_log_level level, void* use
     self->last_error_ = first_line(message);
 }
 
-bool Visualizer::create(std::string& err) {
+uint32_t Visualizer::flip_draws() const {
+#ifdef PROJECTM_HAS_FOLDED_FLIPS
+    return projectm_flip_draws(pm_);
+#else
+    return 0;
+#endif
+}
+
+bool Visualizer::create(std::string& err, unsigned feedback_options) {
+#ifndef PROJECTM_HAS_MESH_ARITHMETIC
+    if (feedback_options & 32) {
+        err = "feedback bit 32 requires the projectM mesh-arithmetic patch";
+        return false;
+    }
+#endif
+#ifndef PROJECTM_HAS_TILE_DISCARD
+    if (feedback_options & 16) {
+        err = "feedback bit 16 requires the projectM tile-discard patch";
+        return false;
+    }
+#endif
+#ifndef PROJECTM_HAS_FOLDED_FLIPS
+    if (feedback_options & 8) {
+        err = "feedback bit 8 requires the projectM folded-flips patch";
+        return false;
+    }
+#endif
+#ifndef PROJECTM_HAS_FEEDBACK_OPTIONS
+    if (feedback_options) {
+        err = "--feedback-options requires the projectM feedback patch";
+        return false;
+    }
+#endif
     projectm_set_log_callback(&Visualizer::on_log, false, this);
     projectm_set_log_level(PROJECTM_LOG_LEVEL_ERROR, false);
     pm_ = projectm_create_with_opengl_load_proc(&load_proc, nullptr);
@@ -67,6 +99,9 @@ bool Visualizer::create(std::string& err) {
         err = "projectm_create failed";
         return false;
     }
+#ifdef PROJECTM_HAS_FEEDBACK_OPTIONS
+    projectm_set_feedback_options(pm_, feedback_options);
+#endif
     projectm_set_preset_load_result_event_callback(pm_, &Visualizer::on_load_result, this);
     return true;
 }
@@ -128,9 +163,25 @@ void Visualizer::add_pcm(const int16_t* stereo, uint32_t frames) {
     projectm_pcm_add_int16(pm_, stereo, frames, PROJECTM_STEREO);
 }
 
-void Visualizer::render(uint32_t fbo, double time_s) {
+void Visualizer::set_mesh(Resolution size) {
+    projectm_set_mesh_size(pm_, size.width, size.height);
+}
+
+uint32_t Visualizer::render(uint32_t fbo, double time_s, bool borrow, Trial* trial) {
     projectm_set_frame_time(pm_, time_s);
+#ifdef PROJECTM_HAS_DIRECT_OUTPUT
+    if (trial) return projectm_render_trial(pm_, fbo, trial->destination, trial->y,
+                                           &trial->direct, &trial->mesh_ms, &trial->adaptable);
+#else
+    (void)trial;
+#endif
+#ifdef PROJECTM_HAS_BORROWED_OUTPUT
+    if (borrow) return projectm_opengl_render_frame_borrow(pm_, fbo);
+#else
+    (void)borrow;
+#endif
     projectm_opengl_render_frame_fbo(pm_, fbo);
+    return 0;
 }
 
 }  // namespace md

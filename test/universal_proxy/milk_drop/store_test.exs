@@ -41,6 +41,7 @@ defmodule UniversalProxy.MilkDrop.StoreTest do
       assert Store.settings(server) == %{
                include_high_frequency: false,
                rotate_s: 20,
+               profile: "performance",
                min_fps: 20,
                locked: nil
              }
@@ -60,6 +61,7 @@ defmodule UniversalProxy.MilkDrop.StoreTest do
       assert Store.settings(server) == %{
                include_high_frequency: true,
                rotate_s: 45,
+               profile: "performance",
                min_fps: 20,
                locked: "a/b.milk"
              }
@@ -92,7 +94,22 @@ defmodule UniversalProxy.MilkDrop.StoreTest do
                  bogus: 1
                })
 
-      assert settings == %{include_high_frequency: true, rotate_s: 30, min_fps: 20, locked: nil}
+      assert settings == %{
+               profile: "performance",
+               include_high_frequency: true,
+               rotate_s: 30,
+               min_fps: 20,
+               locked: nil
+             }
+    end
+
+    test "quality persists and invalid profiles preserve it", %{path: path} do
+      server = start_store(path)
+      assert {:ok, %{profile: "quality"}} = Store.update(server, %{"profile" => "quality"})
+      stop_supervised!(Store)
+      server = start_store(path)
+      assert Store.settings(server).profile == "quality"
+      assert {:ok, %{profile: "quality"}} = Store.update(server, %{profile: "unknown"})
     end
 
     test "min_fps runs from 20 to the board's maximum in steps of 5", %{path: path} do
@@ -1333,6 +1350,7 @@ defmodule UniversalProxy.MilkDrop.StoreTest do
       assert Store.settings(server) == %{
                include_high_frequency: false,
                rotate_s: 120,
+               profile: "performance",
                min_fps: 60,
                locked: nil
              }

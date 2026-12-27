@@ -20,6 +20,7 @@ defmodule UniversalProxyWeb.MilkDropComponent do
       preset browser (`UniversalProxyWeb.MilkDropPresetsLive`).
     * **Rotation interval** — 10..120 s (`rotate_s`); anything else is
       refused inline without a write.
+    * **Rendering mode** (`profile`) — Performance or Quality on Pi 4 and Pi 5.
     * **Minimum frame rate** (`min_fps`) — a select of
       `Store.min_fps_options/0` (20 fps up to the board's maximum, in steps
       of 5); anything else is refused inline without a write.
@@ -173,6 +174,14 @@ defmodule UniversalProxyWeb.MilkDropComponent do
          )}
     end
   end
+
+  def handle_event("set_profile", %{"profile" => profile}, socket)
+      when profile in ["performance", "quality"] do
+    {:noreply, write(socket, %{profile: profile})}
+  end
+
+  def handle_event("set_profile", _, socket),
+    do: {:noreply, assign(socket, :error, "Choose Performance or Quality.")}
 
   def handle_event("set_min_fps", params, socket) do
     with raw when is_binary(raw) <- params["min_fps"],
@@ -377,6 +386,30 @@ defmodule UniversalProxyWeb.MilkDropComponent do
             {@settings.rotate_s} s
           </div>
         </div>
+
+        <form
+          :if={UniversalProxy.MilkDrop.max_min_fps() >= 60}
+          id={"#{@id}-profile-form"}
+          phx-change="set_profile"
+          phx-target={@myself}
+          class="flex items-center gap-3 pt-3 pr-5 pb-3 pl-[22px] border-t border-border-2"
+        >
+          <div class="flex-1 min-w-0">
+            <label for={"#{@id}-profile"} class="text-sm text-fg-2">Rendering mode</label>
+            <div class="text-xs text-fg-3 mt-0.5">
+              Performance lowers resolution to reach 120 fps on supported displays.
+              Quality aims for 60 fps at the highest sustainable resolution.
+            </div>
+          </div>
+          <select
+            id={"#{@id}-profile"}
+            name="profile"
+            class="h-9 px-3 rounded-md text-sm border border-border-strong bg-surface text-fg-1 outline-none focus:border-accent focus:shadow-focus"
+          >
+            <option value="performance" selected={@settings.profile == "performance"}>Performance</option>
+            <option value="quality" selected={@settings.profile == "quality"}>Quality</option>
+          </select>
+        </form>
 
         <%!-- Minimum frame rate --%>
         <form

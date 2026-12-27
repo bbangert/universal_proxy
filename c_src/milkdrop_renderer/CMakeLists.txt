@@ -88,14 +88,25 @@ set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
 set(BUILD_DOCS OFF CACHE BOOL "" FORCE)
 set(BUILD_TRANSLATOR_HARNESS OFF CACHE BOOL "" FORCE)
 
+option(MILKDROP_OPTIMIZED "Build the Raspberry Pi projectM optimizations" OFF)
 include(FetchContent)
+if(MILKDROP_OPTIMIZED)
+    # Populate only. Build a patched copy without modifying the fetched
+    # checkout or a developer's source override.
+    set(_populate_only SOURCE_SUBDIR _populate_only)
+endif()
 FetchContent_Declare(
     projectm
     GIT_REPOSITORY https://github.com/bbangert/projectm.git
     GIT_TAG        ${PROJECTM_REF}
     GIT_SUBMODULES vendor/projectm-eval
+    ${_populate_only}
 )
 FetchContent_MakeAvailable(projectm)
+if(MILKDROP_OPTIMIZED)
+    include(OptimizedProjectM.cmake)
+    add_subdirectory("${_optimized_src}" "${projectm_BINARY_DIR}")
+endif()
 
 if(FETCHCONTENT_SOURCE_DIR_PROJECTM)
     execute_process(
@@ -142,4 +153,26 @@ if(MILKDROP_GLES2)
 endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(milkdrop_renderer PRIVATE -Wall -Wextra)
+endif()
+
+# Optional off-device comparison using Mesa's surfaceless EGL platform.
+option(MILKDROP_BORROW_TEST "Build the projectM borrowed output comparison" OFF)
+if(MILKDROP_BORROW_TEST)
+    add_executable(milkdrop_borrow_test test/borrow_test.cpp src/visualizer.cpp)
+    target_link_libraries(milkdrop_borrow_test PRIVATE milkdrop_core libprojectM::projectM
+                          ${EGL_LIBRARY} ${GLES2_LIBRARY})
+    target_include_directories(milkdrop_borrow_test PRIVATE ${EGL_INCLUDE_DIR} ${GLES2_INCLUDE_DIR})
+    target_compile_definitions(milkdrop_borrow_test PRIVATE
+        ES_VERSION=$<IF:$<BOOL:${MILKDROP_GLES2}>,2,3>
+        FEEDBACK_PRESET="${CMAKE_CURRENT_SOURCE_DIR}/test/feedback.milk"
+        ARITHMETIC_PRESET="${CMAKE_CURRENT_SOURCE_DIR}/test/arithmetic.milk"
+        ARITHMETIC_FALLBACK_PRESET="${CMAKE_CURRENT_SOURCE_DIR}/test/arithmetic_fallback.milk"
+        CLIP_PRESET="${CMAKE_CURRENT_SOURCE_DIR}/test/clip.milk"
+        WARP_CLIP_PRESET="${CMAKE_CURRENT_SOURCE_DIR}/test/warp_clip.milk"
+        CLASSIC_PRESET="${CMAKE_CURRENT_SOURCE_DIR}/test/classic.milk"
+        ECHO_PRESET="${CMAKE_CURRENT_SOURCE_DIR}/test/echo.milk"
+        DEFAULT_WARP_PRESET="${CMAKE_CURRENT_SOURCE_DIR}/test/default_warp.milk"
+        POINT_PRESET="${CMAKE_CURRENT_SOURCE_DIR}/test/point.milk"
+        VECTOR_PRESET="${CMAKE_CURRENT_SOURCE_DIR}/test/vectors.milk"
+        TEST_PRESET="${CMAKE_CURRENT_SOURCE_DIR}/test/borrow.milk")
 endif()

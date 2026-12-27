@@ -3,7 +3,7 @@
 // ladder of levels (internal resolution x vblanks per frame) until the
 // preset holds its level's minimum, or skips it past the last level.
 //
-// Levels, for ladder rungs r0 > r1 > ... and a start interval i0:
+// Default levels, for ladder rungs r0 > r1 > ... and a start interval i0:
 //   i0 == 1 (60 Hz capable): (r0,1) (r0,2) (r1,2) (r2,2) ...
 //   i0 >= 2:                 (r0,i0) (r1,i0) ...
 // `min_fps` is the frame rate a preset must hold (the user's minimum,
@@ -16,6 +16,10 @@
 // level must also hold 90 % of the refresh while an interval-2 level can
 // still hold the floor (a steady half rate beats a jittery full one);
 // otherwise only the floor.
+//
+// With refresh_aware, require 98% of the selected cadence and at most
+// 2% late flips while there is another reachable level. At the final
+// level only the user floor applies. See on_flip for the fast rejection.
 //
 // Pure logic; the caller feeds it flip intervals and applies verdicts.
 //
@@ -47,7 +51,10 @@ public:
         double refresh_hz = 60.0;
         double min_fps = 20.0;   // the frame rate a preset must hold
         int settle_frames = 15;  // after a preset start, blend or level change
-        int window_frames = 60;  // frames per verdict
+        int window_frames = 60;  // default verdict or early full-rate rejection
+        size_t full_rate_rungs = 1;  // try these sizes before half refresh
+        bool fast_selection = false;  // early rejection of sustained overload
+        bool refresh_aware = false;  // require sustained cadence while alternatives remain
     };
 
     enum class Verdict { None, Accept, StepDown, Skip };
@@ -65,7 +72,12 @@ public:
     // false for frames that don't reflect the preset alone (blends). The
     // verdict refers to the current preset: StepDown means level() moved
     // one down (re-render at it), Skip means no level holds.
-    Verdict on_flip(int64_t interval_us, bool measurable);
+    Verdict on_flip(int64_t interval_us, bool measurable, int mesh_width = 0);
+
+    // A grid is valid only together with its accepted level. Zero means
+    // use the normal starting grid. This map lives only in this renderer.
+    int cached_mesh_width() const;
+    bool has_choice() const;
 
     // A new minimum frame rate (the current one changes nothing): level
     // floors follow, levels settled this session are forgotten (presets are
@@ -88,8 +100,12 @@ public:
     // the thermal floor).
     void resume(const Run& run);
 
+    // A new profile has a different ladder, but the same revision is
+    // still on screen. Only a real load may reattach a replaced upload.
+    void restart_profile(const Run& playing);
+
     // Restart the settle period (after a hold such as a warm-up).
-    void resettle() { settle_left_ = config_.settle_frames; window_.clear(); }
+    void resettle();
 
     size_t level() const { return level_; }
     const GuardLevel& current() const { return levels_[level_]; }
@@ -114,7 +130,11 @@ public:
 private:
     Config config_;
     std::vector<GuardLevel> levels_;
-    std::map<std::string, size_t> settled_;  // file -> level
+    struct Choice {
+        size_t level;
+        int mesh_width;
+    };
+    std::map<std::string, Choice> settled_;
     std::map<std::string, double> fps_;      // file -> last window fps
     std::string file_;
     bool detached_ = false;  // file_'s windows don't record (forget())
@@ -123,6 +143,11 @@ private:
     int settle_left_ = 0;
     std::vector<int64_t> window_;
     double last_fps_ = -1;
+    int64_t elapsed_us_ = 0;
+    size_t late_ = 0;
+    int streak_ = 0;  // positive for passing windows, negative for misses
+    bool overloaded(int64_t period_us) const;
+    Verdict decide(bool pass, int mesh_width = 0);
 
     size_t clamp_to_floor(size_t level) const;
     void apply_floors();
