@@ -560,10 +560,11 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
       # A paired session whose activation carries no role.
       psk = pair!(ctx)
       peer = Peer.connect!(port, psk: psk)
-      assert_receive {:source_event, @key, :disconnected}, 2_000
       peer = peer |> Peer.handshake!() |> Peer.hello!()
       {_hello, peer} = Peer.await_json!(peer, "client/hello")
-      _peer = peer |> Peer.activate!(roles: [], activities: []) |> Peer.barrier!(source)
+      peer = Peer.activate!(peer, roles: [], activities: [])
+      assert_receive {:source_event, @key, :disconnected}, 2_000
+      _peer = Peer.barrier!(peer, source)
       assert %{fsm: :awaiting_activate, capture: nil} = :sys.get_state(source)
     end
 
@@ -739,25 +740,37 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
       assert %{fsm: :awaiting_activate, capture: nil} = :sys.get_state(source)
     end
 
-    test "when a parked challenger displaces the session", ctx do
-      {source, _peer, _psk, capture} = sensing!(ctx)
+    test "a provisional downgrade cannot cancel an incumbent settle timer", ctx do
+      psk = pair!(ctx)
 
-      challenger =
-        spawn(fn ->
-          receive do
-            {:sendspin_ws_close, _reason} -> :ok
-          end
-        end)
+      {source, port} =
+        start_source!(ctx,
+          capture_opts: [arecord_path: write_driven_arecord!()],
+          send_after: fn dest, msg, _ -> Process.send_after(dest, msg, 60_000) end
+        )
 
-      on_exit(fn -> Process.exit(challenger, :kill) end)
-      send(source, {:sendspin_ws_open, challenger})
-      %{liveness_gen: gen, parked_socket: ^challenger} = :sys.get_state(source)
+      _first = activate_unsettled!(port, psk, source)
+      %{sense: %{settle: {timer, _}}} = :sys.get_state(source)
+      next = port |> Peer.connect!(psk: psk) |> Peer.handshake!() |> Peer.hello!()
+      {_hello, next} = Peer.await_json!(next, "client/hello")
+      next = Peer.rehandshake!(next, Noise.sentinel_psk(), category: :sentinel)
+      next = Peer.activate!(next)
+      assert {%{"reason" => "pairing_required"}, _} = Peer.await_json!(next, "client/goodbye")
+      assert is_integer(Process.read_timer(timer))
+    end
 
-      # The incumbent "failed" its liveness probe.
-      send(source, {:incumbent_liveness_timeout, gen})
+    test "a returning server releases the old capture only on admission", ctx do
+      {source, _peer, psk, capture} = sensing!(ctx)
+
+      next =
+        source |> Source.port() |> Peer.connect!(psk: psk) |> Peer.handshake!() |> Peer.hello!()
+
+      {_hello, next} = Peer.await_json!(next, "client/hello")
+      assert Process.alive?(capture)
+      _next = Peer.leave_pairing!(next)
       assert_receive {:source_event, @key, :disconnected}, 2_000
       assert_stopped!(capture)
-      assert %{socket: ^challenger, capture: nil} = :sys.get_state(source)
+      assert %{capture: nil} = :sys.get_state(source)
     end
 
     test "when the source shuts down", ctx do
