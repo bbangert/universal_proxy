@@ -1,0 +1,27 @@
+run,group,preset,variant,window,settled,rung,interval,mesh,mesh_changes,flip_draws,feedback_options,fps,late,frames,flip_p50_ms,flip_p95_ms,flip_p99_ms,frame_ms,gpu_ms,mesh_ms,direct_frames,borrowed_frames,scaled_flips,compact_flips,rendered_frames,pcm_ok,pcm_silent,temp_c,arm_mhz
+1,composite,_Vovan + Geiss - Bass With Flover (Feedback Mix ORIG).milk,tile,1,0,960x540,1,48x36,0,0,31,110.2,2,221,8.333,8.342,8.415,3.5,5.8,1.308,222,1,221,0,223,223,0,70.6,1500
+1,composite,_Vovan + Geiss - Bass With Flover (Feedback Mix ORIG).milk,tile,2,1,960x540,1,48x36,0,0,31,120.0,0,240,8.333,8.341,8.388,3.3,5.5,1.296,240,0,240,0,240,240,0,70.1,1000
+1,composite,_Vovan + Geiss - Bass With Flover (Feedback Mix ORIG).milk,tile,3,1,960x540,1,48x36,0,0,31,119.9,0,240,8.333,8.342,8.368,3.2,5.5,1.268,240,0,240,0,240,240,0,70.1,800
+1,composite,_Vovan + Geiss - Bass With Flover (Feedback Mix ORIG).milk,tile,4,1,960x540,1,48x36,0,0,31,120.1,0,241,8.333,8.341,8.374,3.3,5.5,1.271,241,0,241,0,241,241,0,69.6,800
+2,composite,_Vovan + Geiss - Bass With Flover (Feedback Mix ORIG).milk,original,1,0,960x540,1,48x36,0,0,15,108.4,2,217,8.333,8.357,8.435,3.6,6.7,1.27,218,1,217,0,219,219,0,69.1,700
+2,composite,_Vovan + Geiss - Bass With Flover (Feedback Mix ORIG).milk,original,2,1,960x540,1,48x36,0,0,15,119.9,0,240,8.333,8.342,8.378,3.2,6.3,1.274,240,0,240,0,240,240,0,69.6,800
+2,composite,_Vovan + Geiss - Bass With Flover (Feedback Mix ORIG).milk,original,3,1,960x540,1,48x36,0,0,15,120.1,0,241,8.333,8.343,8.373,3.3,6.3,1.284,241,0,241,0,241,241,0,70.1,900
+2,composite,_Vovan + Geiss - Bass With Flover (Feedback Mix ORIG).milk,original,4,1,960x540,1,48x36,0,0,15,119.9,0,240,8.333,8.344,8.364,3.2,6.2,1.251,240,0,240,0,240,240,0,70.6,1500
+3,composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,original,1,0,768x432,1,32x24,1,0,15,94.9,31,190,8.334,16.672,33.338,7.0,9.7,2.375,191,1,190,0,192,192,0,70.1,1500
+3,composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,original,2,1,768x432,1,32x24,0,0,15,119.9,0,240,8.333,8.347,8.433,3.7,7.5,2.073,240,0,240,0,240,240,0,69.6,900
+3,composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,original,3,1,768x432,1,32x24,0,0,15,120.1,0,241,8.333,8.356,8.486,3.8,7.6,2.136,241,0,241,0,241,241,0,69.1,900
+3,composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,original,4,1,768x432,1,32x24,0,0,15,119.9,0,240,8.333,8.36,8.476,3.7,7.5,2.102,240,0,240,0,240,240,0,70.1,1000
+4,composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,tile,1,0,960x540,1,32x24,1,0,31,93.1,34,187,8.334,16.672,41.099,8.6,10.2,2.472,188,1,187,0,189,189,0,69.6,1500
+4,composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,tile,2,0,960x540,1,32x24,0,0,31,105.6,29,212,8.334,16.671,16.674,7.5,9.4,2.144,212,0,212,0,212,212,0,70.1,900
+4,composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,tile,3,0,768x432,1,32x24,0,0,31,114.1,12,229,8.333,16.661,16.673,5.1,7.9,2.202,229,0,229,0,229,229,0,69.6,1500
+4,composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,tile,4,1,768x432,1,32x24,0,0,31,119.9,0,240,8.333,8.34,8.423,3.8,7.1,2.136,240,0,240,0,240,240,0,69.6,1500
+4,composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,tile,5,1,768x432,1,32x24,0,0,31,120.1,0,241,8.333,8.354,8.448,3.8,7.2,2.198,241,0,241,0,241,241,0,68.7,1500
+4,composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,tile,6,1,768x432,1,32x24,0,0,31,119.9,0,240,8.333,8.359,8.407,3.8,7.1,2.185,240,0,240,0,240,240,0,70.6,1500
+5,warp only,Geiss - Swirlie 2.milk,tile,1,0,960x540,1,48x36,0,0,31,110.6,2,222,8.333,8.36,8.46,2.7,7.3,0.056,0,224,222,0,224,224,0,70.1,600
+5,warp only,Geiss - Swirlie 2.milk,tile,2,1,960x540,1,48x36,0,0,31,119.9,0,240,8.332,8.354,8.405,2.3,7.0,0.062,0,240,240,0,240,240,0,69.6,1500
+5,warp only,Geiss - Swirlie 2.milk,tile,3,1,960x540,1,48x36,0,0,31,120.1,0,241,8.333,8.351,8.422,2.3,7.0,0.058,0,241,241,0,241,241,0,69.6,1500
+5,warp only,Geiss - Swirlie 2.milk,tile,4,1,960x540,1,48x36,0,0,31,119.9,0,240,8.332,8.363,8.411,2.3,7.0,0.056,0,240,240,0,240,240,0,69.6,1500
+6,warp only,Geiss - Swirlie 2.milk,original,1,0,960x540,1,48x36,0,0,15,111.1,2,223,8.333,8.38,8.512,2.4,7.9,0.053,0,225,223,0,225,225,0,69.1,1500
+6,warp only,Geiss - Swirlie 2.milk,original,2,1,960x540,1,48x36,0,0,15,120.0,0,240,8.333,8.375,8.44,2.3,7.7,0.056,0,240,240,0,240,240,0,70.1,600
+6,warp only,Geiss - Swirlie 2.milk,original,3,1,960x540,1,48x36,0,0,15,119.9,0,240,8.333,8.351,8.455,2.2,7.7,0.053,0,240,240,0,240,240,0,70.1,600
+6,warp only,Geiss - Swirlie 2.milk,original,4,1,960x540,1,48x36,0,0,15,120.1,0,241,8.333,8.361,8.443,2.3,7.7,0.063,0,241,241,0,241,241,0,70.6,600

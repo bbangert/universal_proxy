@@ -1,0 +1,34 @@
+run,group,preset,variant,window,settled,rung,interval,mesh,mesh_changes,flip_draws,feedback_options,fps,late,frames,flip_p50_ms,flip_p95_ms,flip_p99_ms,frame_ms,gpu_ms,mesh_ms,direct_frames,borrowed_frames,scaled_flips,compact_flips,rendered_frames,pcm_ok,pcm_silent,temp_c,arm_mhz
+1,reference,flexi - gone wrong [visitation 39].milk,arithmetic,1,0,768x432,1,32x24,1,0,63,79.4,62,159,8.336,16.67,33.33,10.3,12.0,1.511,160,1,159,0,161,161,0,71.6,1300
+1,reference,flexi - gone wrong [visitation 39].milk,arithmetic,2,0,768x432,1,32x24,0,0,63,110.0,20,220,8.333,16.667,16.674,7.7,9.0,1.231,220,0,220,0,220,220,0,72.5,1500
+1,reference,flexi - gone wrong [visitation 39].milk,arithmetic,3,0,960x540,2,32x24,0,0,63,100.9,19,203,8.334,16.672,16.674,7.7,9.5,1.31,203,0,203,0,203,203,0,71.1,1500
+1,reference,flexi - gone wrong [visitation 39].milk,arithmetic,4,1,960x540,2,32x24,0,0,63,60.0,0,120,16.666,16.683,16.779,5.9,13.3,1.679,120,0,120,0,120,120,0,71.6,700
+1,reference,flexi - gone wrong [visitation 39].milk,arithmetic,5,1,960x540,2,32x24,0,0,63,60.3,0,121,16.666,16.68,16.766,6.1,13.3,1.693,121,0,121,0,121,121,0,72.1,900
+1,reference,flexi - gone wrong [visitation 39].milk,arithmetic,6,1,960x540,2,32x24,0,0,63,59.7,0,120,16.666,16.709,16.762,6.1,13.4,1.718,120,0,120,0,120,120,0,71.1,700
+2,reference,flexi - gone wrong [visitation 39].milk,original,1,0,768x432,1,32x24,1,0,31,73.4,72,147,8.396,16.674,33.327,12.0,12.9,3.002,148,1,147,0,149,149,0,71.1,1500
+2,reference,flexi - gone wrong [visitation 39].milk,original,2,0,960x540,2,32x24,0,0,31,61.5,1,123,16.666,16.682,16.748,6.8,13.9,2.589,123,0,123,0,123,123,0,70.6,1000
+2,reference,flexi - gone wrong [visitation 39].milk,original,3,1,960x540,2,32x24,0,0,31,59.9,0,120,16.667,16.714,16.778,7.2,14.4,2.826,120,0,120,0,120,120,0,72.1,1500
+2,reference,flexi - gone wrong [visitation 39].milk,original,4,1,960x540,2,32x24,0,0,31,59.7,0,120,16.667,16.699,16.761,7.3,14.5,2.88,120,0,120,0,120,120,0,72.1,900
+2,reference,flexi - gone wrong [visitation 39].milk,original,5,1,960x540,2,32x24,0,0,31,60.3,0,121,16.667,16.698,16.746,7.2,14.4,2.785,121,0,121,0,121,121,0,71.6,1000
+3,composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,original,1,0,960x540,1,32x24,1,0,31,92.4,37,186,8.334,16.672,25.024,8.2,10.2,2.528,187,1,186,0,188,188,0,72.1,800
+3,composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,original,2,0,960x540,1,32x24,0,0,31,106.4,27,213,8.334,16.671,16.726,7.4,9.3,2.198,213,0,213,0,213,213,0,71.1,1500
+3,composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,original,3,0,768x432,1,32x24,0,0,31,114.2,12,229,8.333,16.549,16.669,5.0,7.9,2.21,229,0,229,0,229,229,0,71.1,900
+3,composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,original,4,1,768x432,1,32x24,0,0,31,119.9,0,240,8.333,8.361,8.46,3.8,7.2,2.203,240,0,240,0,240,240,0,70.1,1500
+3,composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,original,5,1,768x432,1,32x24,0,0,31,120.1,0,241,8.333,8.352,8.407,3.7,7.1,2.169,241,0,241,0,241,241,0,71.1,1100
+3,composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,original,6,1,768x432,1,32x24,0,0,31,119.9,0,240,8.333,8.35,8.451,3.8,7.2,2.208,240,0,240,0,240,240,0,71.6,1500
+4,composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,arithmetic,1,0,960x540,1,32x24,1,0,63,103.6,15,208,8.334,16.668,16.672,7.3,9.1,1.487,209,1,208,0,210,210,0,71.6,1500
+4,composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,arithmetic,2,0,960x540,1,32x24,0,0,63,115.1,10,231,8.333,8.518,16.674,6.1,8.5,1.359,231,0,231,0,231,231,0,69.6,1500
+4,composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,arithmetic,3,0,768x432,1,32x24,0,0,63,118.4,3,237,8.333,8.372,16.659,4.2,7.1,1.439,237,0,237,0,237,237,0,69.6,1500
+4,composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,arithmetic,4,1,768x432,1,32x24,0,0,63,120.0,0,240,8.333,8.355,8.394,3.1,6.4,1.396,240,0,240,0,240,240,0,71.1,800
+4,composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,arithmetic,5,1,768x432,1,32x24,0,0,63,120.1,0,241,8.333,8.341,8.4,3.1,6.5,1.486,241,0,241,0,241,241,0,70.6,1500
+4,composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,arithmetic,6,1,768x432,1,32x24,0,0,63,119.9,0,240,8.333,8.341,8.414,3.2,6.5,1.491,240,0,240,0,240,240,0,71.6,1500
+5,equations,suksma - fickle will - dive - fed shd.milk,arithmetic,1,0,768x432,1,32x24,1,0,63,56.3,85,113,16.666,25.002,41.659,15.3,17.2,2.315,114,1,113,0,115,115,0,71.1,1500
+5,equations,suksma - fickle will - dive - fed shd.milk,arithmetic,2,0,768x432,2,32x24,0,0,63,58.3,16,117,16.667,24.998,25.007,7.8,15.1,1.949,117,0,117,0,117,117,0,70.1,1500
+5,equations,suksma - fickle will - dive - fed shd.milk,arithmetic,3,1,768x432,2,32x24,0,0,63,59.4,1,119,16.667,16.709,16.792,6.1,13.1,2.067,119,0,119,0,119,119,0,71.6,1500
+5,equations,suksma - fickle will - dive - fed shd.milk,arithmetic,4,1,768x432,2,32x24,0,0,63,59.8,1,120,16.666,16.689,16.797,6.2,13.2,2.025,120,0,120,0,120,120,0,70.1,700
+5,equations,suksma - fickle will - dive - fed shd.milk,arithmetic,5,1,768x432,2,32x24,0,0,63,59.7,1,120,16.667,16.691,16.819,6.0,13.0,2.038,120,0,120,0,120,120,0,70.6,1500
+6,equations,suksma - fickle will - dive - fed shd.milk,original,1,0,960x540,1,24x18,2,0,31,49.3,91,99,16.668,25.01,57.592,17.4,19.6,3.85,100,1,99,0,101,101,0,71.1,1500
+6,equations,suksma - fickle will - dive - fed shd.milk,original,2,0,768x432,2,24x18,0,0,31,68.2,53,137,16.663,24.996,25.003,10.2,14.3,1.991,137,0,137,0,137,137,0,70.6,600
+6,equations,suksma - fickle will - dive - fed shd.milk,original,3,1,768x432,2,24x18,0,0,31,60.3,0,121,16.667,16.682,16.816,6.1,12.8,2.18,121,0,121,0,121,121,0,70.6,1500
+6,equations,suksma - fickle will - dive - fed shd.milk,original,4,1,768x432,2,24x18,0,0,31,59.7,0,120,16.666,16.689,16.778,6.2,12.8,2.212,120,0,120,0,120,120,0,71.6,700
+6,equations,suksma - fickle will - dive - fed shd.milk,original,5,1,768x432,2,24x18,0,0,31,60.3,0,121,16.667,16.681,16.77,6.2,12.8,2.231,121,0,121,0,121,121,0,70.6,700

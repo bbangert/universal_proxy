@@ -1,0 +1,54 @@
+trial,order,path,preset,feedback_options,scaled_flips,window,rung,interval,fps,frames,late,flip_p50_ms,flip_p95_ms,flip_p99_ms,frame_ms,gpu_ms,temp_c,arm_mhz,borrowed_frames,rendered_frames,pcm_ok,pcm_silent
+fbresults,1,borrow-output,flexi - gone wrong [visitation 39].milk,0,,1,960x540,2,38.6,193,192,24.999,25.029,41.666,18.8,25.5,71.1,1000,195,195,195,0
+fbresults,1,borrow-output,flexi - gone wrong [visitation 39].milk,0,,2,960x540,2,40.0,200,197,24.999,25.026,33.336,18.0,25.0,72.1,1100,200,200,200,0
+fbresults,1,borrow-output,flexi - gone wrong [visitation 39].milk,0,,3,960x540,2,39.9,200,191,25.0,25.046,33.337,18.2,25.0,72.1,1100,200,200,200,0
+fbresults,2,borrow-output,flexi - gone wrong [visitation 39].milk,1,,1,960x540,2,39.8,199,173,25.0,33.337,41.665,17.5,24.5,71.6,1500,201,201,201,0
+fbresults,2,borrow-output,flexi - gone wrong [visitation 39].milk,1,,2,960x540,2,41.5,208,166,24.999,33.337,33.344,16.1,24.0,71.6,1500,208,208,208,0
+fbresults,2,borrow-output,flexi - gone wrong [visitation 39].milk,1,,3,960x540,2,41.3,207,171,25.0,33.337,33.348,16.3,24.1,71.6,1500,207,207,207,0
+fbresults,3,borrow-output,flexi - gone wrong [visitation 39].milk,2,,1,960x540,2,38.6,193,193,24.999,25.012,48.657,18.8,25.2,71.1,1500,195,195,195,0
+fbresults,3,borrow-output,flexi - gone wrong [visitation 39].milk,2,,2,960x540,2,40.2,201,195,24.999,25.019,33.339,17.1,24.8,71.1,1500,201,201,201,0
+fbresults,3,borrow-output,flexi - gone wrong [visitation 39].milk,2,,3,960x540,2,40.3,202,193,25.0,25.01,33.336,17.3,24.8,70.6,1500,202,202,202,0
+fbresults,4,borrow-output,flexi - gone wrong [visitation 39].milk,4,,1,960x540,2,38.6,193,189,25.0,25.043,33.347,18.5,25.2,69.6,1500,195,195,195,0
+fbresults,4,borrow-output,flexi - gone wrong [visitation 39].milk,4,,2,960x540,2,40.1,201,200,24.999,25.011,25.017,17.4,25.0,71.1,900,201,201,201,0
+fbresults,4,borrow-output,flexi - gone wrong [visitation 39].milk,4,,3,960x540,2,40.0,200,200,25.0,25.01,25.013,17.4,24.9,71.1,900,200,200,200,0
+fbresults,5,borrow-output,flexi - gone wrong [visitation 39].milk,7,,1,960x540,2,41.9,210,156,25.0,25.016,33.341,17.1,23.2,71.6,1000,212,212,212,0
+fbresults,5,borrow-output,flexi - gone wrong [visitation 39].milk,7,,2,960x540,2,43.0,215,163,25.0,25.015,33.339,16.5,23.2,70.6,1000,215,215,215,0
+fbresults,5,borrow-output,flexi - gone wrong [visitation 39].milk,7,,3,960x540,2,43.5,218,163,25.0,25.01,25.338,16.4,22.9,71.6,1500,218,218,218,0
+fbresults,6,borrow-output,flexi - gone wrong [visitation 39].milk,7,,1,960x540,2,41.3,207,162,25.0,25.012,33.342,17.5,23.6,71.1,1500,209,209,209,0
+fbresults,6,borrow-output,flexi - gone wrong [visitation 39].milk,7,,2,960x540,2,42.7,214,164,25.0,25.031,33.343,16.6,23.3,71.1,1500,214,214,214,0
+fbresults,6,borrow-output,flexi - gone wrong [visitation 39].milk,7,,3,960x540,2,42.5,213,172,25.0,25.009,33.333,16.5,23.4,70.6,1500,213,213,213,0
+fbresults,7,borrow-output,flexi - gone wrong [visitation 39].milk,0,,1,960x540,2,38.5,193,187,25.0,33.335,41.657,19.1,25.3,72.1,1000,195,195,195,0
+fbresults,7,borrow-output,flexi - gone wrong [visitation 39].milk,0,,2,960x540,2,40.0,200,193,24.999,25.015,33.336,18.3,25.0,70.6,1000,200,200,200,0
+fbresults,7,borrow-output,flexi - gone wrong [visitation 39].milk,0,,3,960x540,2,39.9,200,193,24.999,25.021,33.34,18.3,25.0,70.6,1500,200,200,200,0
+planeresults,1,borrow-output,flexi - gone wrong [visitation 39].milk,7,246,1,960x540,2,49.2,246,148,16.668,25.006,25.023,15.7,20.0,71.1,1500,248,248,248,0
+planeresults,1,borrow-output,flexi - gone wrong [visitation 39].milk,7,246,2,960x540,2,49.2,246,108,16.668,25.006,25.008,14.4,20.3,70.6,1500,246,246,246,0
+planeresults,1,borrow-output,flexi - gone wrong [visitation 39].milk,7,247,3,960x540,2,49.3,247,108,16.669,25.006,25.009,14.3,20.2,72.5,1500,247,247,247,0
+planeresults,2,borrow-output,flexi - gone wrong [visitation 39].milk,7,0,1,960x540,2,42.9,215,183,24.998,25.013,33.347,17.9,22.7,71.6,1000,217,217,217,0
+planeresults,2,borrow-output,flexi - gone wrong [visitation 39].milk,7,0,2,960x540,2,42.6,214,164,25.0,33.329,33.339,16.9,23.4,71.1,1500,214,214,214,0
+planeresults,2,borrow-output,flexi - gone wrong [visitation 39].milk,7,0,3,960x540,2,42.7,214,160,25.0,33.333,33.344,16.9,23.3,71.1,1100,214,214,214,0
+planeresults,3,borrow-output,flexi - gone wrong [visitation 39].milk,7,307,1,640x360,2,61.4,307,42,16.666,16.67,16.672,10.1,13.1,70.1,1500,309,309,309,0
+planeresults,3,borrow-output,flexi - gone wrong [visitation 39].milk,7,300,2,640x360,2,59.9,300,0,16.666,16.669,16.672,9.2,13.1,71.1,1300,300,300,300,0
+planeresults,3,borrow-output,flexi - gone wrong [visitation 39].milk,7,300,3,640x360,2,60.0,300,0,16.666,16.67,16.675,8.9,12.8,70.1,1100,300,300,300,0
+planeresults,4,borrow-output,flexi - gone wrong [visitation 39].milk,7,0,1,640x360,2,53.2,266,113,16.667,25.006,25.011,14.4,18.1,70.6,1500,268,268,268,0
+planeresults,4,borrow-output,flexi - gone wrong [visitation 39].milk,7,0,2,640x360,2,54.3,272,58,16.667,25.008,25.013,13.1,18.1,71.1,1200,272,272,272,0
+planeresults,4,borrow-output,flexi - gone wrong [visitation 39].milk,7,0,3,640x360,2,54.6,273,54,16.667,25.007,25.015,12.9,17.9,71.1,1500,273,273,273,0
+planeresults,5,borrow-output,flexi - gone wrong [visitation 39].milk,7,248,1,960x540,2,49.6,248,151,16.668,25.005,25.009,15.1,19.7,71.1,1500,250,250,250,0
+planeresults,5,borrow-output,flexi - gone wrong [visitation 39].milk,7,244,2,960x540,2,48.8,244,112,16.669,25.008,25.026,14.3,20.4,70.1,1500,244,244,244,0
+planeresults,5,borrow-output,flexi - gone wrong [visitation 39].milk,7,248,3,960x540,2,49.5,248,107,16.668,25.007,25.053,14.1,20.2,71.1,1100,248,248,248,0
+moreresults,1,borrow-output,_Mig_304 - geiss remix.milk,0,0,1,960x540,2,45.6,228,168,24.987,25.012,25.055,13.5,21.5,70.6,600,230,230,230,0
+moreresults,1,borrow-output,_Mig_304 - geiss remix.milk,0,0,2,960x540,2,45.7,229,142,24.993,25.011,25.047,11.5,21.8,71.6,600,229,229,229,0
+moreresults,1,borrow-output,_Mig_304 - geiss remix.milk,0,0,3,960x540,2,45.7,229,143,24.993,25.012,25.025,11.4,21.8,70.6,600,229,229,229,0
+moreresults,2,borrow-output,_Mig_304 - geiss remix.milk,7,271,1,960x540,2,54.1,271,112,16.668,25.003,25.016,10.0,17.9,71.1,1500,273,273,273,0
+moreresults,2,borrow-output,_Mig_304 - geiss remix.milk,7,272,2,960x540,2,54.3,272,57,16.67,25.001,25.008,8.4,18.1,71.1,700,272,272,272,0
+moreresults,2,borrow-output,_Mig_304 - geiss remix.milk,7,272,3,960x540,2,54.3,272,56,16.67,25.003,25.009,8.3,18.0,70.1,600,272,272,272,0
+moreresults,3,borrow-output,shifter + Geiss - molten glass wrap.milk,0,0,1,960x540,2,51.8,259,135,16.667,25.011,25.019,11.9,18.7,70.6,800,261,261,261,0
+moreresults,3,borrow-output,shifter + Geiss - molten glass wrap.milk,0,0,2,960x540,2,51.4,257,85,16.669,25.009,25.017,10.1,19.3,71.6,600,257,257,257,0
+moreresults,3,borrow-output,shifter + Geiss - molten glass wrap.milk,0,0,3,960x540,2,51.5,258,85,16.667,25.014,25.025,10.0,19.3,71.1,1500,258,258,258,0
+moreresults,4,borrow-output,shifter + Geiss - molten glass wrap.milk,7,314,1,960x540,2,62.7,314,28,16.666,16.681,16.701,6.8,11.9,69.6,1500,316,316,316,0
+moreresults,4,borrow-output,shifter + Geiss - molten glass wrap.milk,7,300,2,960x540,2,60.0,300,0,16.666,16.678,16.694,5.8,11.9,70.6,1500,300,300,300,0
+moreresults,4,borrow-output,shifter + Geiss - molten glass wrap.milk,7,301,3,960x540,2,60.1,301,0,16.666,16.68,16.706,5.8,12.0,69.1,700,301,301,301,0
+ladderresults,1,borrow-output,flexi - gone wrong [visitation 39].milk,7,267,1,800x450,2,53.4,267,110,16.667,25.003,25.012,14.5,18.3,71.1,1300,269,269,269,0
+ladderresults,1,borrow-output,flexi - gone wrong [visitation 39].milk,7,299,2,800x450,2,59.7,299,3,16.666,16.669,25.0,12.6,16.7,71.6,1200,299,299,299,0
+ladderresults,1,borrow-output,flexi - gone wrong [visitation 39].milk,7,295,3,768x432,2,58.9,295,10,16.666,16.67,25.002,11.6,16.4,70.6,1500,295,295,295,0
+ladderresults,1,borrow-output,flexi - gone wrong [visitation 39].milk,7,301,4,768x432,2,60.1,301,0,16.666,16.669,16.672,9.5,15.4,71.1,1300,301,301,301,0
+ladderresults,1,borrow-output,flexi - gone wrong [visitation 39].milk,7,300,5,768x432,2,60.0,300,0,16.666,16.669,16.672,9.5,15.4,71.1,1200,300,300,300,0

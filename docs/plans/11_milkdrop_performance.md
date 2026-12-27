@@ -1,0 +1,628 @@
+# MilkDrop performance on Raspberry Pi 3, 4 and 5
+
+Pi 3, Pi 4 and Pi 5 firmware use the [optimized pipeline](../../c_src/milkdrop_renderer/README.md#firmware-defaults). Pi 4 and Pi 5 offer Performance and Quality. Pi 3 retains its GLES2 timing and pack hints. The [physical HDMI results](11_milkdrop_pi4_profiles_summary.csv) are from Pi 4. Pi 3 and Pi 5 still need on-device measurements. Earlier opt-in notes describe individual experiments.
+
+## Goal and decisions
+
+Maximize sustained, evenly paced **presented frames per second** at a useful image quality. Aim for one new frame per HDMI refresh, including 120 Hz on Pi 4 when the complete display path supports it. A 120 Hz signal with every frame shown twice counts as 60 FPS. Select one HDMI timing for the display session. Adapt rendering per preset without changing that timing under live HDMI audio.
+
+Keep three quantities separate in settings, logs and benchmarks.
+
+- The HDMI mode determines the output size and available refresh rate.
+- The internal resolution determines how much detail the feedback and composite passes render. Upscaling 540p to 1080p still gives 540p of source detail.
+- The presentation interval determines how many refresh periods each frame occupies. At 120 Hz, intervals 1, 2, 3 and 4 target 120, 60, 40 and 30 FPS. Use the measured mode rate, including fractional rates.
+
+Provisional quality thresholds for testing follow. The minimum internal size here applies only when trading resolution for full refresh. Slower fallback levels remain available for demanding presets.
+
+| Target | Current highest internal size | Full-refresh trials, highest first | HDMI modes to exercise when advertised |
+| --- | --- | --- | --- |
+| Pi 3, GLES2 | 640×360 | 640×360 | 720p50/60 and higher available rates |
+| Pi 4, GLES3 | 960×540 | 1280×720, 960×540 | 1080p60/120, 720p120 |
+| Pi 5, GLES3 | 1280×720 | 1920×1080, 1280×720 | 1080p60/120 and higher available rates |
+
+Treat larger sizes as trials. Check allocation, heat and visual quality before adding them to defaults. Use capabilities and actual refresh for future targets. Keep today's board defaults as the control. The existing user minimum FPS setting is an acceptance floor and does not cap the initial target.
+
+Use `flexi - gone wrong [visitation 39].milk` as a standing reference in
+every board benchmark and variant. Report its settled FPS, source size,
+mesh and late flips separately. Record a missing preset or unsupported
+path explicitly. Keep additional presets representative of the change.
+
+## 1. Establish a reproducible baseline
+
+- [ ] Extend [the device sweep](../../tools/milkdrop_pack/device_sweep.py) with a separate presentation benchmark. Preserve the existing headless 720p60 pack workflow and its manifest semantics. Use the real take, page-flip and release path with the existing display handover. Keep benchmark results and skips separate from production state.
+- [ ] Add optional aggregate telemetry in [the renderer](../../c_src/milkdrop_renderer/src/main.cpp) and projectM. Record actual mode, internal size, mesh, interval, presented FPS, late slots, p50/p95/p99 flip intervals, CPU mesh time, render/submit time, pass counts, temperature and clocks. Include GPU timings only when supported and valid. Avoid synchronous readback during timed runs. Keep protocol lines within the existing limit.
+- [ ] Pin firmware, fork SHA, pack, preset IDs, seed, audio, cooling and display. Cover classic effects, custom warp/composite, heavy equations, blur, motion vectors off/on/dynamic, textures and transitions. Respect preset safety filters and Pi 3 exclusions. Run three paired 60-second samples per case after warm-up. Report transitions separately. Run a 30-minute mixed rotation on finalists.
+- [ ] Capture reference sequences separately at fixed simulation times and fixed inputs. Compare orientation, edges, feedback evolution, blur, vector direction, waveform alignment and cuts. Include real HDMI audio and repeated display take/release in integration tests.
+
+**Exit** — reproduce today's results on each board. Identify whether missed slots correlate with mesh CPU time, pixel work or presentation. At 120 Hz the frame period is 8.33 ms. CPU submission time alone cannot establish that the GPU met it.
+
+## 2. Remove redundant full-screen draws on both backends
+
+Implement fork changes in a projectM checkout via `MILKDROP_PROJECTM_SOURCE_DIR`. Test both GLES builds and then update the pinned SHA in [CMake](../../c_src/milkdrop_renderer/CMakeLists.txt). Do not edit FetchContent build artifacts. Land and measure each change separately.
+
+- [ ] Start with the ordinary single-preset path in `ProjectM::RenderFrame`. Expose a borrowed output texture valid through presentation so [GlOutput](../../c_src/milkdrop_renderer/src/gl_output.cpp) can sample it directly. Specify lifetime, sampler state and ownership. Keep rendering to the existing internal FBO for transitions, sprites, sentinel checks and any unsupported path. Verify the copy draw actually disappears.
+- [ ] Trace attachment ownership in `MilkdropPreset::RenderFrame` and `CopyTexture`. Reuse the already flipped feedback image only while its source and destination are unchanged. Invalidate on vector writes, attachment swaps, first frame, resize, preset activation and warm-up. Classic effects can swap the scratch attachment. Never sample a texture attached for writing.
+- [ ] Separately evaluate folding remaining flips into sampling coordinates. Check custom shader samplers, wrap/clamp, blur and old-style effects. Preserve feedback order and the fork's direct-render blur fix. Keep the original path wherever equivalence is uncertain.
+
+**Exit** — fewer verified full-screen draws on eligible frames, equivalent reference output and no regression in blends, warm-up detection or preset changes.
+
+## 3. Reduce GLES3 work on Pi 4 and Pi 5
+
+- [ ] In `PerPixelMesh`, verify actual buffer traffic. Move invariant mesh geometry and radius/angle uploads to initialization and geometry changes. Ensure resize, aspect and mesh changes invalidate them. Test constant vertex attributes for presets without per-vertex code before adding shader variants.
+- [ ] In `MilkdropPreset`, omit the full-size RG16F motion-vector attachment only for presets proven never to use it. A zero alpha this frame is insufficient because the next frame can consume this frame's UVs. Keep the existing path for dynamic or unknown cases. Check framebuffer completeness, shader outputs and the first visible vector frame.
+- [ ] If the attachment remains expensive, compare a mesh-based vector path against the existing GLES3 path. Include CPU cost of reconstructing UVs, which GLES3 currently computes on the GPU. Retain it only with a measured net gain.
+
+**Exit** — verify upload and attachment reductions and compare on both boards. Build and smoke-test GLES2 after shared fork changes.
+
+## 4. Make the performance guard refresh-aware
+
+- [ ] Replace the implicit ordering in [CostGuard](../../c_src/milkdrop_renderer/src/cost_guard.cpp) with explicit candidates containing internal size, interval and mesh policy. Generate sustainable integer divisors of the active refresh. Try full refresh at each qualifying size before reducing cadence. At a slower cadence allow a return to higher detail if thermal and preset limits permit.
+- [ ] Example Pi 4 search at 120 Hz with a 20 FPS floor, subject to benchmark results — try 720p120, 540p120, 720p60, 540p60, then lower quality or cadence. Compare 540p40 with 360p60 visually before fixing that order. Keep lower fallback levels down to the user's floor. Do not accept 40 FPS as a successful 60 FPS trial merely because it clears a 20 FPS floor.
+- [ ] Replace assumptions that rung indices only increase in hint, thermal, reachability and cache logic. Filter candidates by constraints before selecting. Preserve Pi 3 pack exclusions and hints, explicit interval overrides and minimum-FPS behavior. Trial interval 1 on Pi 3 behind a switch. Keep interval 2 available.
+- [ ] Judge each candidate by DRM flip timestamps and missed slots over time-based windows. Start by testing a 98% cadence threshold with at most 2% late slots over two consecutive two-second windows. Exclude settling, warm-up and fades. Keep a separate last-resort floor check before skipping. Bound search time per preset, remember stable choices and retry upgrades only after sustained headroom or a changed constraint.
+- [ ] Update projectM's reported FPS, predicted presentation time and audio alignment together. Invalidate cached decisions when mode, minimum FPS, thermal constraints or available paths change. Avoid resizing during a blend. Test whether resizing clears visible feedback and defer disruptive upgrades to the next activation.
+
+**Exit** — deterministic tests for 50, 59.94, 60, 100, 119.88, 120 and 144 Hz, missed slots, floor changes, thermal drops, hints, cache invalidation and bounded fallback. Verify actual cadence and audio sync on hardware.
+
+## 5. Adapt mesh work for CPU-heavy presets
+
+- [ ] Use the [web renderer's mesh timing approach](https://www.geisswerks.com/milkdrop2web/milkdrop_preset.js) as a reference. Measure per-vertex evaluation separately from upload and GPU work. When the preset misses cadence and mesh work dominates, try 48×36 → 32×24 → 24×18 before dropping image resolution. Respect explicit mesh overrides.
+- [ ] Compare a smaller native mesh with evaluating alternate vertices and interpolating the missing UVs on GLES2. On GLES3, interpolating warp parameters before nonlinear shader math can produce a different result. Validate each path independently. Preserve the previous mesh used by motion vectors.
+- [ ] Test expressions using mesh dimensions, randomness, registers and shared memory. Fewer evaluations can change preset behavior. Keep the full mesh for unsafe or visually degraded presets. Revert trials that do not improve cadence.
+
+**Exit** — demonstrate improved sustained cadence on equation-heavy presets without reducing detail on GPU-bound presets.
+
+## 6. Select HDMI modes and evaluate hardware scaling
+
+- [ ] Extend [OutputMode](../../lib/universal_proxy/display/output_mode.ex) at initial display setup. Prefer the fastest progressive mode above a validated output-size floor, then the higher resolution at equal refresh. Test 1080p120 first when available. Compare 720p120 against 1080p60 including text readability in Emerge. Preserve explicit user modes, connector selection and existing fallback behavior. Keep current defaults until the tradeoff is validated.
+- [ ] Confirm the selected mode is accepted and actually scanned out. If it fails, fall back during display initialization. Keep MilkDrop on Emerge's active timing to protect HDMI audio. Never switch modes per preset.
+- [ ] Prototype DRM plane scaling separately in [KMS](../../c_src/milkdrop_renderer/src/kms.cpp). The current path uses legacy SetCrtc/PageFlip. Probe atomic modesetting, compatible planes, formats, modifiers and source/destination rectangles. Test-only commit each candidate before using it. Render directly to a scanout-capable buffer at internal size and let the plane scale it. Sampling projectM's borrowed texture alone does not make it scanout-capable.
+- [ ] Preserve flip events, fences, buffer lifetime, release and recovery. Keep the GLES scaler available for unsupported hardware, failed commits or poor scaling quality. Verify changes of internal size without modesetting or dropping HDMI audio.
+
+**Exit** — adopt plane scaling independently per board only if it removes a draw and improves measured performance or thermal headroom with acceptable image quality.
+
+## Rollout and acceptance
+
+1. Ship instrumentation first. Use independent opt-in switches for experiments and retain a baseline configuration for paired runs.
+2. Run the [renderer unit suite](../../test/milkdrop_renderer_unit_test.exs), display mode and MilkDrop integration tests, pack tool tests and firmware builds for all three targets. Add regression cases beside each change.
+3. Publish per-board, per-mode results with the share of presets sustaining full refresh at the quality threshold, actual frame intervals, internal sizes, skips, late frames and thermal drops. Report unavailable HDMI modes separately from rendering failures.
+4. Enable improvements independently when gains exceed run-to-run variation. Require no new GPU resets, display handover failures, audio dropouts or unexplained visual regressions. Recheck previously budget-skipped presets without clearing unrelated safety exclusions.
+5. Update the renderer documentation, pack measurements where affected and board defaults. Keep the old path available for rollback until each target passes a sustained rotation.
+
+The first deliverable is a baseline report and a measured single-preset output-copy experiment. That gives all three boards a common comparison before changing quality policy.
+
+
+## First Pi 4 trial
+
+The Pi 4 Model B Rev 1.5 ran the patched GLES3 binary on V3D 4.2.14.0
+with Mesa 26.1.8. All seven handovers retained the active 1920×1080 at
+120 Hz timing. The preset was `flexi - gone wrong [visitation 39].milk`
+from pack 2026.11.1, locked with a 48×36 mesh and live PCM. The audio
+varied between runs. No measured window reported missing PCM.
+
+[Five-second samples](11_milkdrop_pi4_samples.csv) include the first window
+of each run for inspection. Exclude window 1 when calculating the following
+means. The reported p95 is the mean of window p95 values.
+
+| Internal size | Path | Measured seconds | FPS | p95 flip ms | Late vs 60 FPS |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 960×540 | Baseline | 40 | 39.33 | 33.34 | 79.5% |
+| 960×540 | Borrowed | 40 | 39.99 | 25.02 | 99.1% |
+| 640×360 | Baseline | 10 | 52.20 | 25.01 | 29.8% |
+| 640×360 | Borrowed | 10 | 53.50 | 25.01 | 24.3% |
+
+The `results` trials used interval 2 in baseline, borrowed, borrowed,
+baseline order. All 1,602 measured borrowed frames skipped the copy.
+At 540p the borrowed path clustered around three refresh periods per
+frame. This tightened spacing while increasing the fraction missing the
+two-period target. The separate `rates` trials started at interval 1 and
+all stepped down to interval 2. The extra 540p borrowed trial averaged
+40.0 FPS and is excluded from the paired comparison above.
+
+Keep the path experimental. One live preset cannot establish pack-wide
+gains. Test a 40 FPS cadence at 540p and measure the cost of the final
+1080p upscale before lowering the quality floor.
+
+## Pi 4 feedback and scaling trials
+
+The [follow-up samples](11_milkdrop_pi4_feedback.csv) use the same Pi,
+1080p120 HDMI timing, 48×36 mesh and live PCM input. All variants include
+the earlier borrowed output change. The same renderer binary ran both
+sides of each comparison. Exclude the first five-second window after
+each launch and any window spanning a size change. These are short
+observations with changing audio, not pack-wide estimates.
+
+At 960×540 on the locked flexi preset, the initial seven runs
+(`fbresults`, interval 2) averaged 39.95 FPS with the original borrowed
+output path, 41.40 with flip reuse alone, 40.25 with the vector map
+optimization alone, 40.05 with static geometry alone and 42.93 combined.
+Only flip reuse showed a clear individual gain in this sample. With flip
+reuse alone, mean window p95 rose from 25 to 33 ms despite higher FPS.
+
+The next trials started at full refresh and stepped down to interval 2.
+All scaled windows used hardware scaling on every measured flip.
+
+| Preset and internal size | Comparison | Before FPS | After FPS |
+| --- | --- | ---: | ---: |
+| flexi - gone wrong [visitation 39], 960×540 | Add plane scaling to all three feedback changes | 42.65 | 49.20 |
+| Same preset, 640×360 | Add plane scaling to all three feedback changes | 54.45 | 59.95 |
+| _Mig_304 - geiss remix, 960×540 | Add feedback changes and plane scaling | 45.70 | 54.30 |
+| shifter + Geiss - molten glass wrap, 960×540 | Add feedback changes and plane scaling | 51.45 | 60.05 |
+
+Each variant contributed ten seconds after warm-up, except the two
+960×540 scaled flexi runs which contributed twenty seconds together.
+The final ladder test used a 60 FPS floor. It moved from 960×540 through
+800×450 to 768×432. At 768×432 the final two windows recorded 601 flips
+and no late frames. Consider this size for the Pi 4 ladder before dropping
+to 640×360. The kernel accepted scaling across those size changes without
+a timing switch. No trial sustained 120 FPS.
+
+Keep these controls experimental pending TV image inspection (crop,
+filtering and edges), extended thermal runs and more presets. The plane
+prototype retains the full-size scanout buffer and a smaller GL copy.
+See [the renderer instructions](../../c_src/milkdrop_renderer/README.md#feedback-and-display-scaling-trials)
+for the patch order and switches. The original renderer and preset were
+restored after testing.
+
+## Pi 4 direct composite, mesh and refresh trials
+
+[Measured windows](11_milkdrop_pi4_direct.csv) cover 15 launches on the
+same 1080p120 display. All trials used live audio, all three feedback
+options and plane scaling. The first five seconds of each run include
+startup and guard decisions. Exclude those windows for the means below.
+A zero mesh time on the original path means measurement was disabled.
+
+| Preset and internal size | Renderer configuration | Mean presented FPS |
+| --- | --- | ---: |
+| Flexi, 960×540 | Prior plane scaler, 48×36 | 49.55 |
+| Flexi, 960×540 | Direct composite, 48×36 | 52.85 |
+| Flexi, 960×540 | Direct composite, fixed 32×24 | 59.95 |
+| Flexi, 960×540 | Adaptive mesh and prior plane scaler | 59.95 |
+| Flexi, 960×540 | Direct composite and adaptive mesh | 60.05 |
+| Molten Glass, 960×540 | Prior plane scaler or combined | 60.00 |
+| Molten Glass, 768×432 | Combined, 60-second run | 120.00 |
+
+The first six rows come from the direct and isolate series. Trials
+contributed ten seconds each, with two repeats each for the original and
+combined Flexi paths. In the long series, Molten Glass retained its full
+48×36 mesh. All 7,205 presented frames met their slots and every rendered
+frame received PCM. The prior scaler also reached 120 FPS in a ten-second
+control at 768×432. Direct rendering reduced reported GPU time from 8.0
+to about 7.3 ms there. The resolution choice was the key to reaching
+full refresh. At 960×540 on Flexi the mesh change provided the larger
+gain and settled at either 32×24 or 24×18 in repeated trials.
+
+The last two control runs started with the Pi 4 default ladder and
+the experimental high-refresh option. Molten Glass selected 768×432
+at 120 FPS. Flexi tried the smaller size and returned to 960×540 at
+60 FPS with a 32×24 mesh. Both held their final cadence for ten measured
+seconds. Keep this policy opt-in pending broader preset and visual testing.
+A lower mesh resolution can change fine warp detail. Software pixel tests
+cover the direct path at equal mesh sizes, not the visual effect of reducing
+the mesh or the TV's final scaled image.
+
+## Pi 4 broad preset comparison
+
+[Per-window measurements](11_milkdrop_pi4_broad.csv) cover 24 presets
+from pack 2026.11.1 on V3D 4.2, GLES 3.1, Mesa 26.1.8. HDMI stayed at
+1920×1080 at 120 Hz. Both runs used borrowed output, feedback mask 7
+and primary-plane scaling. The adaptive run added direct output, mesh
+adaptation and the high-refresh ladder. The comparison measures their
+combined effect, including any reduction in internal resolution.
+
+From 990 top-level candidates with usable manifest timings and outside
+the device exclusion lists, group by the first matching source marker
+in this order — animated vector alpha, positive vector alpha, over 400
+bytes of per-pixel equations, blur references, warp without composite,
+then composite. Select four per group near the quartile midpoints of
+manifest evaluation time. These are workload hints, not proof that a
+particular shader feature ran. Shuffle with seed 119 and alternate the
+order of the two variants by preset. This deliberately varied sample
+does not estimate the distribution of the entire pack.
+
+Each launch used live audio and seed 1. Exclude startup, windows crossing
+a ladder change and the first window after the final change. Use the
+remaining three two-second windows per preset (settled = 1). There were
+no mesh changes or silent PCM reads in the measured windows. After the
+original renderer restarted during the sixth pair, resume with a handback
+between launches. Repeat both runs of Bass With Flover after missing PCM
+in one run. The CSV contains only completed, accepted pairs. Peak reported
+temperature was 57.5 °C. No accepted launch changed HDMI timing.
+
+| Metric | Plane scaling | Adaptive |
+| --- | ---: | ---: |
+| Mean of preset FPS | 52.77 | 69.33 |
+| Median of preset FPS | 49.94 | 51.62 |
+| Median preset late-flip percentage | 40.6% | 32.7% |
+| Held 120 FPS | 1 | 6 |
+| Held 60 FPS at interval 2 | 7 | 1 |
+| Missed selected cadence | 16 | 17 |
+
+For this comparison, holding cadence requires mean FPS ≥98% of the
+selected rate and ≤2% late flips across the six seconds. The median
+paired gain was 2.34 FPS. Seventeen gained over 1 FPS and none lost
+over 1 FPS. Direct output ran on 18 presets. Four reduced mesh detail.
+Five of the six 120 FPS successes used 768×432, with only Bass With
+Flover holding 120 at 960×540. EVET's 3D Paint Splashes went from
+60.1 to 116.5 FPS at 960×540 but missed 3% of flips. That explains
+why more 120 FPS successes did not increase the total meeting cadence.
+
+The remaining constraint is the guard accepting irregular presentation
+above the minimum FPS. For example Fickle Will improved from 40.1 to
+51.4 FPS at 960×540 with a 24×18 mesh yet missed 34% of slots. Test
+a sustained late-flip threshold at interval 2 before promoting this
+policy. Live input varied between runs and the test did not assess
+perceived detail, long-term thermal stability or HDMI audio continuity.
+
+## Pi 4 internal-size scanout
+
+[Six paired trials](11_milkdrop_pi4_compact.csv) repeated the adaptive
+configuration with and without `--compact-scanout`. Same HDMI timing,
+sampling and settling rules as above. Every one of the 2,656 measured
+compact flips used a smaller buffer. Both configurations held 120 FPS
+on two presets and 60 FPS on one. The six-preset mean changed from
+73.91 to 73.63 FPS. Median paired change was zero. Average reported GPU
+time changed from 15.25 to 15.32 ms. A separate release and retake
+on Bass With Flover resumed compact flips with the ordinary compositor.
+
+At equal internal sizes the plane was already reading only the requested
+source rectangle. A smaller window reduces pixel storage per active
+buffer, but retaining the takeover window and lazily cached windows
+can increase total allocation. Keep this experiment opt-in.
+
+Fickle Will accounted for the largest drop, 50.83 to 48.37 FPS, but
+the adaptive mesh settled at 24×18 on full-size buffers and 32×24 on
+compact ones. A [separate fixed 24×18 repeat](11_milkdrop_pi4_fixed_mesh.csv)
+reversed the result, 48.3 to 50.8 FPS. In that file the adaptive label
+identifies the full-size control with mesh adaptation disabled on both
+sides. These short live-input runs show no consistent buffer-size gain.
+
+## Refresh-aware pacing on Pi 4
+
+[Eight paired trials](11_milkdrop_pi4_pacing.csv) used the same patched
+renderer, feedback mask 7, direct composite, adaptive mesh and high-refresh
+ladder on both sides. Only the paced run enabled `--refresh-aware`.
+The panel stayed at 1920×1080 at 120 Hz. The sample targeted five
+presets that repeatedly missed 60 FPS, two stable 120 FPS controls and
+one borderline 120 FPS preset. Alternate the launch order, exclude
+startup and the first reporting window after the final change, and
+compare the next six seconds per preset. All 16 launches completed
+without missing PCM reads or a timing change. Peak temperature was
+57.9 °C. Mesh sizes matched within each pair.
+
+| Settled metric | High refresh | Refresh-aware |
+| --- | ---: | ---: |
+| Mean of preset FPS | 73.39 | 82.37 |
+| Median of preset FPS | 49.40 | 60.10 |
+| Late flips across all presets | 826 / 3,530 | 7 / 3,961 |
+| Presets holding selected cadence | 2 / 8 | 8 / 8 |
+
+The five slower presets all held 60 FPS without a late flip. Fractal
+Descent and Getting Beat needed 768×432, while Fickle Will, Barium
+Titanate and Strange Attractor needed 640×360. All five previously
+ran at 960×540. The three full-rate trials kept their previous sizes.
+3D Paint Splashes accounted for all seven late flips and crossed the
+98% FPS / 2% late threshold without changing size. The narrow difference
+on that preset could reflect normal variation with live audio.
+
+The initial search has a visible cost. The final step on the three
+360p trials occurred roughly 10–14 seconds after startup, estimated
+from the two-second reporting windows. The two 432p half-rate trials
+reached their final step around 6–8 seconds. Short rotations can end
+before a stable choice is cached. Keep the policy opt-in pending visual
+review, longer rotations and tests on other boards. The next useful
+experiment is to shorten clearly overloaded half-rate trials without
+lowering detail in response to brief hitches.
+
+## Faster resolution selection on Pi 4
+
+[Eight paired trials](11_milkdrop_pi4_fast_selection.csv) compared
+`--refresh-aware` (paced) and `--fast-selection` (fast) in one build.
+Both used feedback mask 7, direct output, adaptive mesh, the Pi 4
+high-refresh ladder, seed 1 and live audio. Trial order alternated.
+HDMI stayed at 1920×1080 at 120 Hz. The Pi reported no missing PCM
+reads, no mode changes and a peak of 62.3 °C.
+
+The test process timestamped renderer events on the Pi's monotonic
+clock. For each launch, `step_times_s` lists changes since the
+`presenting` event. The last change is `last_step_s`, zero if the
+initial level held. This measures the end of the observed level search,
+excluding startup and the later time to confirm and cache a choice.
+For steady performance, discard the reporting window crossing the
+last change (or the initial window), then measure six seconds.
+
+| Preset targeting 60 FPS | Previous seconds | Fast seconds | Both final sizes |
+| --- | ---: | ---: | --- |
+| Strange Attractor | 11.49 | 7.09 | 640×360 |
+| Fickle Will | 15.13 | 8.50 | 640×360 |
+| Barium Titanate | 12.02 | 4.98 | 640×360 |
+| Fractal Descent | 6.82 | 2.45 | 768×432 |
+| Getting Beat | 6.75 | 2.78 | 768×432 |
+
+Mean time across these five fell 50.6%, from 10.44 to 5.16 seconds.
+Among the three presets holding 120 FPS, Airhandler took 1.25 versus
+1.19 seconds to reach 768×432. Bass With Flover and 3D Paint Splashes
+stayed at 960×540 throughout. Across all eight, the prior policy had
+9 late flips out of 3,960 and fast selection had 8 out of 3,961.
+All eight met the same cadence threshold on both paths. These short
+samples measure search time and do not establish a steady FPS advantage.
+
+Fickle Will was the only pair where mesh detail differed (32×24
+previously, 24×18 with fast selection). In a [fixed 24×18 repeat](11_milkdrop_pi4_fast_fixed.csv)
+with reversed run order, both selected 768×432. The last change took
+6.75 versus 2.76 seconds. The fast run had five late flips versus one
+in the control, still within the 2% limit. Live inputs varied. This
+repeat demonstrates why a single run cannot predict exact quality for
+every activation. Keep fast selection opt-in pending longer visual
+tests, especially with transient workload spikes and other boards.
+
+## Pi 4 RAM-only performance cache
+
+The cost guard already retained resolution and presentation interval
+for the life of the renderer. Its per-preset choice now includes the
+accepted adaptive grid. No persistence or pack changes are involved.
+
+Two tests used live audio, 1080p120, fast selection, adaptive mesh,
+direct output, feedback mask 7 and a 0.5-second blend setting. Timing
+starts at the take or play notification and ends at the final level
+change. Zero indicates that the starting level held. It excludes time
+needed to load the preset. Steady results use the last three two-second
+windows of each visit.
+
+* [Revisits, invalidation and restart](11_milkdrop_pi4_ram.csv).
+  Airhandler and Fickle Will initially took 1.19 and 4.58 seconds to
+  reach 768×432. Both reused a 32×24 mesh. Airhandler started its
+  revisit at interval 1 and Fickle Will at interval 2. Changing the
+  minimum from 30 to 29 FPS caused Airhandler to start fresh. After
+  relearning it, a separate renderer process also started cold.
+* [Independent render sizes](11_milkdrop_pi4_ram_sizes.csv).
+  Barium Titanate, Bass With Flover and Airhandler returned at 640×360,
+  960×540 and 768×432 respectively. The first two retained 48×36
+  meshes and Airhandler reused 32×24.
+
+All five revisits reported cache hits with no further level or mesh
+changes. There were no late flips in the measured steady windows.
+These tests cover four distinct presets on one board. The CSV files
+are development measurements only. The renderer neither creates nor
+reads them.
+
+## Pi 4 texture orientation passes
+
+[Fixed-size measurements](11_milkdrop_pi4_flips.csv) compare the same
+patched renderer with feedback masks 7 and 15, direct output enabled,
+a 48×36 mesh, 960×540 internally and interval 2 on 1080p120 HDMI.
+Alternate trial order per preset, use live PCM and seed 1, discard the
+first two-second window and measure the next six seconds. The new
+counter records the actual Y-flip draws in the preset renderer.
+
+Five of six presets removed all orientation draws. Across all six,
+the control performed 3,249 draws for 1,786 rendered frames. The new
+path performed 456 for 1,840, all on Barium Titanate. Mean GPU time
+per preset fell from 18.32 to 16.89 ms (7.8%). Mean FPS increased
+from 49.43 to 50.97 with the 60 FPS cap. Strange Attractor went from
+41.9 to 47.3 FPS. Swirlie 2 held 60 FPS on both, with GPU time falling
+from 11.17 to 7.67 ms.
+
+Barium Titanate uses point-wrapped main reads. An experimental shader
+that reflected the centre of the selected row produced a one-pixel
+error of 127/255 per frame on a high-contrast boundary test. Discard
+that variant and retain the original copies for unsupported reads.
+The retained patch passed software EGL tests on GLES2 and GLES3,
+including feedback, vector changes, a textured shape, point fallback,
+direct output, cuts and blend fallback. Classic filters and echo use
+asymmetric orientation checks because their corner colours vary by run.
+These checks do not establish pixel identity for every preset on V3D.
+
+[Four adaptive pairs](11_milkdrop_pi4_flips_adaptive.csv) used the
+fast-selection policy with adaptive mesh and the default Pi 4 ladder.
+The optimized renderer performed zero orientation draws over 2,164
+settled frames versus 2,886 draws for the same frame count previously.
+Bass With Flover and Airhandler held 120 FPS at 960×540 and 768×432
+respectively. Fractal Descent held 60 FPS at 768×432. Strange Attractor
+held 60 FPS at 768×432 instead of 640×360, a 44% increase in source
+pixels. Neither series changed HDMI timing or recorded missing PCM.
+Peak reported temperature was 67.7 °C. Keep the new mask opt-in
+pending longer trials and visual checks on the physical display.
+
+## Pi 4 multi-pass blur (discarded)
+
+[Eight paired trials](11_milkdrop_pi4_blur.csv) compared folded flips
+with and without a blur optimization at 960×540, 48×36 mesh and a 60 FPS
+cap on 1080p120 HDMI. Each run used six settled seconds of live audio.
+Skipping inactive edge calculations, retaining constant uniforms and
+pruning unused blur levels left the draw count per frame unchanged on
+every preset. Mean GPU time went from 19.98 to 20.03 ms and mean FPS
+from 50.16 to 50.05. A narrower scratch texture changed high-contrast
+pixels by up to 8/255. The trial code was removed. Mask 31 and
+`blur_draws` in the historical data refer only to that experiment.
+
+## Pi 4 tile loads before warp and composite
+
+A [six-preset pilot](11_milkdrop_pi4_tiles_pilot.csv) used mask 15 with
+a temporary environment switch for clears and invalidation. At 960×540
+and a 60 FPS cap, mean GPU time fell from 16.89 to 16.24 ms and FPS
+rose from 50.98 to 51.71. Keep the trial opt-in for its larger savings
+near the 8.33 ms budget at 120 Hz.
+
+The [guarded build](11_milkdrop_pi4_tiles.csv) compared masks 15 and 31
+with adaptive mesh and fast selection on 1080p120 HDMI. Alternate order
+per preset, seed 1, live PCM, six settled seconds per run. All three
+held 120 FPS with zero late flips and unchanged source sizes. Mean GPU
+time fell from 7.17 to 6.54 ms (8.7%). Bass With Flover and Swirlie 2
+used 960×540, Airhandler 768×432. Peak temperature was 70.6 °C.
+These are short runs on selected presets. No higher rung was demonstrated.
+
+GLES2 and GLES3 software tests compare each output path with itself
+before and after enabling tile discard. They include feedback, vectors,
+point sampling, a textured shape and cuts. A clip fixture checks that
+partially written targets retain prior pixels. The GLES3 point fixture
+already differs between direct and borrowed output on mask 15 (176
+channel values, maximum difference 127/255). Tile discard did not
+change either path. Direct default-framebuffer invalidation needs
+physical display inspection. The host test uses an offset FBO.
+
+## Butterchurn shader conversion review
+
+[Butterchurn](https://github.com/jberg/butterchurn/blob/fbac2f6bab62fd9c6a50ebbeb29359c5eb05903e/src/rendering/shaders/warp.js#L154-L335)
+wraps converted shader bodies and compiles and links WebGL programs.
+The [browser converter](https://github.com/jberg/milkdrop-preset-converter/blob/df7b41c3573ce78b857d123a7f633717bdd57ef3/src/index.js#L9-L23)
+uses hlslparser-js. The [Node converter](https://github.com/jberg/milkdrop-preset-converter-node/blob/b9de8b925a1ad2f58f4ba20fd4429b2f5a5321bf/src/index.js#L63-L70)
+uses an [ES 3.00 translator and GLSL optimizer](https://github.com/jberg/milkdrop-shader-converter/blob/291c8851d2ed0769fce5d06cf32b39d51d027875/src/main.cpp#L124-L162).
+The resulting GLSL still needs driver compilation. A different optimizer
+could change steady GPU cost, but there is no Pi measurement of that here.
+
+Our [pack builder](../../tools/milkdrop_pack/milkpack/translate.py)
+already pretranslates ES 1.00 for Pi 3. Pi 4 and 5 use ES 3.00.
+The Pi 4 reported zero pack cache hits across 40 translated stage loads
+in the fixed pilot and two adaptive sweeps (20 + 10 + 10, including
+repeats). This counts source translations, separate from driver caching.
+Profile translation and driver compile/link separately before adding
+a bounded RAM-only reuse path. Retain projectM's target-specific
+sampler, motion vector and feedback handling. No new disk cache.
+
+## Pi 4 GLSL optimizer (discarded)
+
+Tested the [optimizer revision pinned by Butterchurn's Node converter](https://github.com/jberg/glsl-optimizer/tree/b8eba1e4c67b6c38c14c4a2cf473133181faca0a)
+with the ES 3.00 fragment target after projectM translation and flip
+folding. The original build stalled in recursion detection on the host
+and timed out on the Pi. Rebuilding with `-fno-strict-aliasing` resolved
+the stalls in this sample. Each optimizer invocation ran in an isolated
+child with a 350 ms alarm and returned source through shared memory.
+No shader files or new runtime dependencies were installed.
+
+[Five complete pairs](11_milkdrop_pi4_glsl.csv) used the same temporary
+binary, mask 31, direct output enabled, seed 1, 48×36 mesh, live PCM,
+960×540 source and 1080p120 HDMI. Alternate order per preset. Start at
+interval one, allow the guard to step down, discard the first reporting
+window and compare six settled seconds. Both paths held 120 FPS on Bass
+With Flover and Swirlie 2. The other three selected interval two.
+Mean GPU time was 14.11 ms baseline and 14.12 ms optimized. Mean FPS was
+78.75 and 78.68 respectively. Peak temperature was 72.1 °C with zero
+silent PCM windows. The sixth preset, Barium Titanate, was skipped after
+the optimized composite failed compilation with an invalid integer
+`mod` call. The renderer recorded the error even after retrying the
+original shader. Exclude this preset from both timing averages.
+
+[Stage timings](11_milkdrop_pi4_glsl_stages.csv) are in microseconds,
+with input/output lengths in bytes. Across eight paired stages, total
+driver compile/link time fell from 380 to 202 ms. The optimizer added
+758 ms including process isolation. Translation, optimization and
+compile/link together averaged 87 ms per preset before and 203 ms after.
+These timings exclude other loading and first-draw work.
+
+Offscreen Pi 4 V3D checks compared four 160×90 frames without live
+audio. All six deterministic fixtures matched exactly. Fractal Descent
+and Bass With Flover also matched. The other four pack presets varied
+between baseline repeats, so pixel equivalence is unresolved for them.
+No optimizer code was retained.
+
+## Pi 4 per-vertex arithmetic
+
+The [mesh arithmetic patch](../../c_src/milkdrop_renderer/mesh-arithmetic.patch)
+converts eligible arithmetic trees to ordered operations at load time.
+Compare mask 31 with 63 in the same binary on 1080p120 HDMI with live
+PCM, seed 1 and direct output. No preset data is persisted.
+
+[Fixed-grid pairs](11_milkdrop_pi4_arithmetic_fixed.csv) used 960×540,
+48×36 mesh and a 60 FPS cap. Alternate order and ignore the first two
+seconds, then average six seconds. Mesh time on Gone Wrong fell from
+5.55 to 2.92 ms, FPS rose from 56.2 to 60.1 and late flips fell from
+46/339 to 0/362. Airhandler held 60 FPS as mesh time fell from 5.18
+to 3.19 ms. Fickle Will improved from 43.5 to 48.1 FPS with mesh time
+falling from 8.12 to 4.21 ms.
+
+[Adaptive pairs](11_milkdrop_pi4_arithmetic_adaptive.csv) reversed
+order and used fast selection. Gone Wrong held 60 FPS at 960×540
+with a 32×24 mesh and no late flips on either path. It did not sustain
+120 FPS. Airhandler held 120 FPS at 768×432. Fickle Will stayed at
+768×432 but selected 32×24 instead of 24×18, with three late flips out
+of 359 versus zero out of 362. Selection varies with timing and audio.
+
+A separate Pi 4 comparison used each preset's actual per-vertex program
+with controlled inputs over 16 full grids. All ten warp parameters were
+bit-identical at each of 87,024 vertices. Host GLES2 and GLES3 tests
+also compare pixels for arithmetic and conditional fallback fixtures.
+These tests do not establish equivalence for the full preset pack.
+
+A [longer full-grid repeat](11_milkdrop_pi4_arithmetic_repeat.csv)
+on Gone Wrong reversed the first pair's order and used 16 settled
+seconds per variant. Mesh time fell from 5.29 to 3.09 ms, FPS rose
+from 57.16 to 60.00, and late flips fell from 92/918 to 0/962. Peak
+reported temperature across all three sweeps was 72.5 °C. No reporting
+window recorded silent PCM. Keep the new option experimental.
+
+## Pi 4 full arithmetic comparison
+
+The [standing suite](11_milkdrop_pi4_suite.csv) preserves all 24 presets
+from the broad sweep, four additional presets from focused trials and
+Gone Wrong. The [paired summary](11_milkdrop_pi4_arithmetic_summary.csv)
+and [raw HDMI windows](11_milkdrop_pi4_arithmetic_hdmi.csv) include the
+three original adaptive pairs and 26 more using the same renderer and
+settings. Compare mask 31 with mask 63, both with direct output, adaptive
+mesh and fast selection on 1080p120 HDMI. This isolates the option within
+the adaptive policy. It does not compare against stock firmware.
+
+Each variant contributes six settled seconds per preset. Live PCM varied.
+Two interrupted Oscilloscope pairs with missing audio were discarded and
+both variants rerun after playback resumed. No accepted window recorded
+missing PCM. Offscreen checks are excluded. Peak temperature was 72.5 °C.
+The [summary tool](../../tools/milkdrop_pack/presentation_summary.py)
+checks both variants against the complete roster.
+
+The mean rose from 76.38 to 78.44 FPS, but the median paired change was
+zero. 27 of 29 changed by less than one FPS. Eight presets held the
+120 FPS target before and nine after, using the 98% rate and 2% late
+thresholds. Oscilloscope moved from 60.0 at 960×540 to 118.03 at 768×432.
+This accounts for most of the mean gain. Start From a Cat Head also
+selected a smaller image, from 768×432 to 640×360 at about 60 FPS.
+Fickle Will used a finer mesh. Only 007 missed cadence on both paths,
+improving from 54.90 to 57.97 FPS at 480×270. The short runs do not
+establish that the selection changes repeat under other audio or load.
+
+### Performance and Quality on Pi 4
+
+The [29-preset comparison](11_milkdrop_pi4_intermediate_summary.csv)
+uses the installed mask 63, direct output, adaptive mesh and fast
+selection on 1920×1080 at 120 Hz. Each pair ran on the same test binary,
+alternating order across presets. The only change was the 704×396 step
+after 768×432 at full and half refresh (`tier`, now Performance).
+Each result uses three settled two-second windows with seed 1 and live
+audio. A held target requires at least 98% of its rate and at most 2%
+late flips. The [raw HDMI samples](11_milkdrop_pi4_intermediate_hdmi.csv)
+contain no silent audio windows.
+
+The mean rose from 78.57 to 82.67 FPS. Gone Wrong and Altar to a Shadow
+moved from 960×540 at 60 FPS to 704×396 at 120 FPS. This increased the
+count holding 120 from 9 to 11. Squeakers kept 60 FPS with more pixels
+and Pulsecube kept 60 FPS with fewer. Only 007 missed cadence in both
+runs. The [time to the last resolution change](11_milkdrop_pi4_intermediate_timing.csv)
+is measured from the presenting event, with zero for an unchanged size.
+Among 18 presets that selected half refresh both times, the median
+paired delay was 0.87 seconds. The mean time rose from 3.34 to 4.86
+seconds. The renderer caches the choice in RAM for subsequent plays.
+
+The [mode comparison](11_milkdrop_pi4_profiles_summary.csv) reuses those
+Performance samples and adds a [Quality sweep](11_milkdrop_pi4_quality_hdmi.csv)
+on the same output, with the profile-aware binary. Quality tried
+1280×720 first and paced every other vblank. All 29 held 60 FPS
+(mean 59.95). Eight selected 1280×720, seven 960×540, twelve 768×432,
+one 704×396 and one 480×270. Quality raised the source size on 12 and
+matched Performance on 17. Gone Wrong held 60.0 FPS at 960×540 with a
+48×36 mesh versus 119.97 FPS at 704×396 with a 32×24 mesh in Performance.
+Both samples had zero late flips. The peak across all three settings
+was 70.6 °C. Live audio varied across runs. In particular, 007 used
+480×270 at half refresh in both modes, so its change in cadence cannot
+be attributed to the mode alone.
+
+A [30-second repeat](11_milkdrop_pi4_intermediate_repeat.csv) on Gone
+Wrong reversed the original test order and used the final profile
+binary. Installed settings presented 1,804 frames at 60.00 FPS at
+960×540. Performance presented 3,607 at 119.99 FPS at 704×396.
+Both used a 32×24 mesh with zero late frames or silent audio samples.
+
+A live Performance → Quality → Performance switch kept Gone Wrong locked
+on 1080p120 HDMI. During selection some flips were late. Once settled,
+the renderer returned to 704×396 at 120 FPS after 960×540 at 60 FPS.
+A separate 1080p60 simulated KMS check on the same Pi used one vblank
+per frame throughout both switches and settled at 960×540 in both
+modes. This checks selection and pacing without a physical 60 Hz TV.

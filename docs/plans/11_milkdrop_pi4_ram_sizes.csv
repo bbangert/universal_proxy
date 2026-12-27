@@ -1,0 +1,27 @@
+run,visit,preset,window,elapsed_s,cache_hit,changes,last_change_s,rung,interval,mesh,mesh_changes,fps,late,frames,flip_p95_ms,scaled_flips,direct_frames,pcm_ok,pcm_silent,temp_c
+1,cold_a,suksma - barium titanate.milk,1,1.895,False,1,1.183,768x432,1,48x36,0,44.0,86,88,25.09,88,89,90,0,63.3
+1,cold_a,suksma - barium titanate.milk,2,3.899,False,3,3.13,768x432,2,48x36,0,47.4,53,95,25.009,95,95,95,0,63.8
+1,cold_a,suksma - barium titanate.milk,3,5.903,False,4,4.974,640x360,2,48x36,0,58.8,5,118,16.69,118,118,118,0,62.3
+1,cold_a,suksma - barium titanate.milk,4,7.907,False,4,4.974,640x360,2,48x36,0,59.7,0,120,16.673,120,120,120,0,62.3
+1,cold_a,suksma - barium titanate.milk,5,9.919,False,4,4.974,640x360,2,48x36,0,60.3,0,121,16.673,121,121,121,0,61.8
+1,cold_a,suksma - barium titanate.milk,6,11.923,False,4,4.974,640x360,2,48x36,0,59.7,0,120,16.676,120,120,120,0,62.3
+1,cold_b,_Vovan + Geiss - Bass With Flover (Feedback Mix ORIG).milk,1,1.867,False,0,0,960x540,1,48x36,0,89.2,16,179,33.332,179,164,179,0,61.8
+1,cold_b,_Vovan + Geiss - Bass With Flover (Feedback Mix ORIG).milk,2,3.867,False,0,0,960x540,1,48x36,0,120.0,0,240,8.339,240,240,240,0,61.8
+1,cold_b,_Vovan + Geiss - Bass With Flover (Feedback Mix ORIG).milk,3,5.868,False,0,0,960x540,1,48x36,0,119.9,0,240,8.339,240,240,240,0,62.3
+1,cold_b,_Vovan + Geiss - Bass With Flover (Feedback Mix ORIG).milk,4,7.875,False,0,0,960x540,1,48x36,0,120.1,0,241,8.338,241,241,241,0,62.3
+1,cold_c,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,1,1.908,False,1,1.722,768x432,1,32x24,1,79.5,69,159,16.675,159,130,159,0,63.8
+1,cold_c,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,2,3.916,False,1,1.722,768x432,1,32x24,0,120.1,0,241,8.338,241,241,241,0,61.8
+1,cold_c,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,3,5.916,False,1,1.722,768x432,1,32x24,0,119.9,0,240,8.338,240,240,240,0,62.8
+1,cold_c,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,4,7.924,False,1,1.722,768x432,1,32x24,0,120.1,0,241,8.337,241,241,241,0,63.3
+1,warm_a,suksma - barium titanate.milk,1,1.846,True,0,0,640x360,2,48x36,0,49.4,17,99,33.334,99,82,99,0,63.8
+1,warm_a,suksma - barium titanate.milk,2,3.849,True,0,0,640x360,2,48x36,0,59.7,0,120,16.675,120,120,120,0,61.8
+1,warm_a,suksma - barium titanate.milk,3,5.862,True,0,0,640x360,2,48x36,0,60.3,0,121,16.673,121,121,121,0,62.8
+1,warm_a,suksma - barium titanate.milk,4,7.865,True,0,0,640x360,2,48x36,0,59.7,0,120,16.674,120,120,120,0,63.3
+1,warm_b,_Vovan + Geiss - Bass With Flover (Feedback Mix ORIG).milk,1,1.873,True,0,0,960x540,1,48x36,0,89.8,17,180,33.332,180,164,180,0,63.8
+1,warm_b,_Vovan + Geiss - Bass With Flover (Feedback Mix ORIG).milk,2,3.874,True,0,0,960x540,1,48x36,0,119.9,0,240,8.339,240,240,240,0,62.3
+1,warm_b,_Vovan + Geiss - Bass With Flover (Feedback Mix ORIG).milk,3,5.882,True,0,0,960x540,1,48x36,0,120.1,0,241,8.338,241,241,241,0,62.8
+1,warm_b,_Vovan + Geiss - Bass With Flover (Feedback Mix ORIG).milk,4,7.882,True,0,0,960x540,1,48x36,0,119.9,0,240,8.337,240,240,240,0,63.3
+1,warm_c,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,1,1.913,True,0,0,768x432,1,32x24,0,99.6,29,200,16.668,200,170,200,0,62.3
+1,warm_c,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,2,3.912,True,0,0,768x432,1,32x24,0,119.9,0,240,8.337,240,240,240,0,63.3
+1,warm_c,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,3,5.921,True,0,0,768x432,1,32x24,0,120.1,0,241,8.339,241,241,241,0,62.8
+1,warm_c,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,4,7.921,True,0,0,768x432,1,32x24,0,119.9,0,240,8.34,240,240,240,0,62.8

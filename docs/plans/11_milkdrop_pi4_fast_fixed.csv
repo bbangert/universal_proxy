@@ -1,0 +1,13 @@
+run,group,preset,variant,window,settled,rung,interval,mesh,mesh_changes,fps,late,frames,flip_p50_ms,flip_p95_ms,flip_p99_ms,frame_ms,gpu_ms,mesh_ms,direct_frames,borrowed_frames,scaled_flips,compact_flips,rendered_frames,pcm_ok,pcm_silent,temp_c,arm_mhz,last_step_s,step_times_s
+1,equations,suksma - fickle will - dive - fed shd.milk,fast,1,0,960x540,2,24x18,0,61.8,83,124,16.663,25.001,41.67,13.7,15.6,1.918,125,1,124,0,126,126,0,61.3,1500,2.759,0.895 1.85 2.759
+1,equations,suksma - fickle will - dive - fed shd.milk,fast,2,0,768x432,2,24x18,0,55.8,17,112,16.668,25.002,25.005,7.5,16.2,2.132,112,0,112,0,112,112,0,62.3,700,2.759,0.895 1.85 2.759
+1,equations,suksma - fickle will - dive - fed shd.milk,fast,3,1,768x432,2,24x18,0,59.3,3,119,16.666,16.68,25.005,6.1,13.9,2.088,119,0,119,0,119,119,0,60.4,700,2.759,0.895 1.85 2.759
+1,equations,suksma - fickle will - dive - fed shd.milk,fast,4,1,768x432,2,24x18,0,59.7,1,120,16.666,16.678,16.69,6.2,14.2,2.104,120,0,120,0,120,120,0,61.3,600,2.759,0.895 1.85 2.759
+1,equations,suksma - fickle will - dive - fed shd.milk,fast,5,1,768x432,2,24x18,0,59.8,1,120,16.666,16.675,16.696,6.0,14.2,2.126,120,0,120,0,120,120,0,60.9,700,2.759,0.895 1.85 2.759
+2,equations,suksma - fickle will - dive - fed shd.milk,paced,1,0,768x432,1,24x18,0,55.9,95,112,16.666,25.006,41.657,15.2,17.3,2.071,113,1,112,0,114,114,0,60.9,1500,6.752,1.419 2.392 6.752
+2,equations,suksma - fickle will - dive - fed shd.milk,paced,2,0,960x540,2,24x18,0,57.8,47,116,16.666,25.008,25.047,10.4,17.2,2.254,116,0,116,0,116,116,0,61.3,1500,6.752,1.419 2.392 6.752
+2,equations,suksma - fickle will - dive - fed shd.milk,paced,3,0,960x540,2,24x18,0,49.4,39,99,16.671,25.015,33.335,10.3,20.0,2.407,99,0,99,0,99,99,0,61.8,1500,6.752,1.419 2.392 6.752
+2,equations,suksma - fickle will - dive - fed shd.milk,paced,4,0,768x432,2,24x18,0,55.0,17,110,16.667,25.003,33.318,8.0,16.4,2.408,110,0,110,0,110,110,0,61.8,700,6.752,1.419 2.392 6.752
+2,equations,suksma - fickle will - dive - fed shd.milk,paced,5,1,768x432,2,24x18,0,59.8,1,120,16.666,16.675,16.682,6.1,14.3,2.215,120,0,120,0,120,120,0,60.9,1500,6.752,1.419 2.392 6.752
+2,equations,suksma - fickle will - dive - fed shd.milk,paced,6,1,768x432,2,24x18,0,60.3,0,121,16.667,16.675,16.68,6.0,14.0,2.281,121,0,121,0,121,121,0,61.8,800,6.752,1.419 2.392 6.752
+2,equations,suksma - fickle will - dive - fed shd.milk,paced,7,1,768x432,2,24x18,0,59.9,0,120,16.666,16.676,16.684,6.3,14.4,2.3,120,0,120,0,120,120,0,60.4,800,6.752,1.419 2.392 6.752

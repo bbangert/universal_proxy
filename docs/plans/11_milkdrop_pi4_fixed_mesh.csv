@@ -1,0 +1,11 @@
+run,group,preset,variant,window,settled,rung,interval,mesh,mesh_changes,fps,late,frames,flip_p50_ms,flip_p95_ms,flip_p99_ms,frame_ms,gpu_ms,mesh_ms,direct_frames,borrowed_frames,scaled_flips,compact_flips,rendered_frames,pcm_ok,pcm_silent,temp_c,arm_mhz
+1,equations,suksma - fickle will - dive - fed shd.milk,adaptive,1,0,768x432,1,24x18,0,55.8,93,112,16.666,25.002,49.443,14.9,17.4,1.932,113,1,112,0,114,114,0,54.5,1500
+1,equations,suksma - fickle will - dive - fed shd.milk,adaptive,2,0,960x540,2,24x18,0,56.7,51,114,16.666,25.007,25.013,10.4,17.4,2.071,114,0,114,0,114,114,0,54.5,600
+1,equations,suksma - fickle will - dive - fed shd.milk,adaptive,3,1,960x540,2,24x18,0,46.8,52,94,24.993,25.009,33.333,11.5,21.3,2.386,94,0,94,0,94,94,0,56.0,600
+1,equations,suksma - fickle will - dive - fed shd.milk,adaptive,4,1,960x540,2,24x18,0,48.4,47,97,16.679,25.011,33.333,11.1,20.7,2.353,97,0,97,0,97,97,0,56.0,1500
+1,equations,suksma - fickle will - dive - fed shd.milk,adaptive,5,1,960x540,2,24x18,0,49.7,40,100,16.672,25.007,25.017,10.4,19.9,2.235,100,0,100,0,100,100,0,54.5,600
+2,equations,suksma - fickle will - dive - fed shd.milk,compact,1,0,768x432,1,24x18,0,53.2,94,107,16.666,25.01,41.658,16.2,17.9,2.09,108,1,107,107,109,109,0,55.0,1500
+2,equations,suksma - fickle will - dive - fed shd.milk,compact,2,0,960x540,2,24x18,0,58.0,52,116,16.667,25.003,25.006,10.5,17.0,2.081,116,0,116,116,116,116,0,56.0,600
+2,equations,suksma - fickle will - dive - fed shd.milk,compact,3,1,960x540,2,24x18,0,51.4,35,103,16.669,25.012,25.071,10.0,19.4,2.255,103,0,103,103,103,103,0,55.0,1500
+2,equations,suksma - fickle will - dive - fed shd.milk,compact,4,1,960x540,2,24x18,0,50.5,35,101,16.672,25.01,33.327,10.0,19.6,2.229,101,0,101,101,101,101,0,54.5,1500
+2,equations,suksma - fickle will - dive - fed shd.milk,compact,5,1,960x540,2,24x18,0,50.5,38,101,16.672,25.009,25.02,10.2,19.7,2.218,101,0,101,101,101,101,0,55.5,1500
