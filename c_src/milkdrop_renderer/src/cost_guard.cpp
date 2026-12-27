@@ -229,6 +229,11 @@ void CostGuard::resume(const Run& run) {
     last_fps_ = -1;
 }
 
+void CostGuard::restart_profile(const Run& playing) {
+    begin(playing.file);
+    detached_ = playing.detached;
+}
+
 void CostGuard::forget(const std::string& file) {
     settled_.erase(file);
     fps_.erase(file);

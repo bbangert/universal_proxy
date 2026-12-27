@@ -415,6 +415,7 @@ void App::configure_guard() {
 void App::set_profile(const std::string& profile) {
     if (opt_.profile.empty() || profile == opt_.profile || GLES2 || opt_.interval) return;
     // A thermal limit must survive changes in ladder indices.
+    const auto playing = guard_->run();
     opt_.profile = profile;
     configure_guard();  // cached choices belonged to the previous target
     if (thermal_max_area_) {
@@ -422,7 +423,7 @@ void App::set_profile(const std::string& profile) {
         while (i + 1 < opt_.ladder.size() && opt_.ladder[i].area() > thermal_max_area_) ++i;
         guard_->set_rung_floor(i);
     }
-    if (current_) guard_->begin(current_->file, hint_rung(*current_));
+    if (current_ && playing.file == current_->file) guard_->restart_profile(playing);
     cache_hit_ = false;
     if (opt_.adaptive_mesh) {
         mesh_ = AdaptiveMesh::start(0);

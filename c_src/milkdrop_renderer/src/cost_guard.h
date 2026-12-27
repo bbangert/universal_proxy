@@ -100,6 +100,10 @@ public:
     // the thermal floor).
     void resume(const Run& run);
 
+    // A new profile has a different ladder, but the same revision is
+    // still on screen. Only a real load may reattach a replaced upload.
+    void restart_profile(const Run& playing);
+
     // Restart the settle period (after a hold such as a warm-up).
     void resettle();
 

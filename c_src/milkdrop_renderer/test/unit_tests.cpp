@@ -1039,6 +1039,40 @@ static void test_fast_selection() {
     CHECK(result == V::StepDown && half.current().rung == 1);
 }
 
+static void test_profile_after_reload() {
+    using V = CostGuard::Verdict;
+    CostGuard::Config cfg;
+    cfg.rungs = 3;
+    cfg.start_interval = 1;
+    cfg.refresh_hz = 120;
+    cfg.refresh_aware = cfg.fast_selection = true;
+    cfg.settle_frames = 0;
+    CostGuard performance(cfg);
+    const std::string file = "user/replaced.milk";
+    performance.begin(file);
+    performance.set_rung_floor(2);
+    performance.forget(file);
+
+    // Switching profiles resets the ladder, without loading the replacement.
+    cfg.start_interval = 2;
+    CostGuard quality(cfg);
+    quality.set_rung_floor(1);
+    quality.restart_profile(performance.run());
+    CHECK(quality.current().interval == 2 && quality.current().rung == 1);
+    auto measure = [&](int width) {
+        V result = V::None;
+        for (int i = 0; i < 240; ++i) result = quality.on_flip(16667, true, width);
+        CHECK(result == V::Accept);
+    };
+    measure(32);
+    CHECK(!quality.has_choice() && quality.measured_fps(file) < 0);
+    quality.begin(file);
+    CHECK(!quality.has_choice() && quality.cached_mesh_width() == 0);
+    measure(48);
+    CHECK(quality.has_choice() && quality.cached_mesh_width() == 48);
+    CHECK(quality.measured_fps(file) > 59);
+}
+
 static void test_ram_choices() {
     using V = CostGuard::Verdict;
     CostGuard::Config cfg;
@@ -2860,6 +2894,7 @@ int main() {
     test_full_rate_rungs();
     test_refresh_aware();
     test_fast_selection();
+    test_profile_after_reload();
     test_ram_choices();
     test_guard_ladder();
     test_guard_60hz();
