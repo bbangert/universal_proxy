@@ -477,7 +477,10 @@ defmodule UniversalProxy.Display.MilkDrop do
     fast_selection: ["--feedback-options", "7" | @fast],
     folded_flips: ["--feedback-options", "15" | @fast],
     tile_discard: ["--feedback-options", "31" | @fast],
-    mesh_arithmetic: ["--feedback-options", "63" | @fast]
+    mesh_arithmetic: ["--feedback-options", "63" | @fast],
+    refine_mesh: ["--refine-mesh", "--feedback-options", "127" | @fast],
+    mesh_invariants: ["--feedback-options", "127" | @fast],
+    predictive_selection: ["--predictive-selection", "--feedback-options", "63" | @fast]
   }
 
   @doc """
@@ -523,7 +526,13 @@ defmodule UniversalProxy.Display.MilkDrop do
 
     config = %{
       profiles:
-        is_nil(Application.get_env(:universal_proxy, :milkdrop_benchmark)) and @supports_profiles,
+        Application.get_env(:universal_proxy, :milkdrop_benchmark) in [
+          nil,
+          :predictive_selection,
+          :mesh_invariants,
+          :refine_mesh
+        ] and
+          @supports_profiles,
       benchmark:
         Application.get_env(:universal_proxy, :milkdrop_benchmark, default_pipeline(@target)),
       mode: Keyword.fetch!(opts, :mode),

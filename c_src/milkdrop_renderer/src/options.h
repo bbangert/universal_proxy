@@ -86,9 +86,11 @@ struct Options {
     bool high_refresh = false;
     bool refresh_aware = false;
     bool fast_selection = false;
+    bool predictive_selection = false;
     std::string profile;  // empty for legacy and benchmark runs
     int start_interval(double refresh, bool gles2) const;
     std::size_t configure_ladder(double refresh, bool gles2);
+    bool refine_mesh = false;
     bool adaptive_mesh = false, direct_output = false;
     bool plane_scale = false;
     bool compact_scanout = false;

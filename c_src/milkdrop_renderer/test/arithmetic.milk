@@ -13,6 +13,10 @@ per_pixel_2=dx=(cos(tmp)*a-sin(tmp)*b)*0.2;
 per_pixel_3=dy=(sin(tmp)*a+cos(tmp)*b)*0.2;
 per_pixel_4=rot=0.1*abs(a)+0.02*above(a,b)-0.03*below(a,b)+0.01*equal(a,b);
 per_pixel_5=dx=dx+1/(x*0.000001)+a/15;
+per_pixel_6=last=carry;carry=x;dx=dx+0.07*last;
+per_pixel_7=state=0.5*state+y;dy=dy+0.03*state;
+per_pixel_8=t=time;dx=dx+0.01*t;t=x;dy=dy+0.03*t;
+per_pixel_9=zoom=zoom+0.01*cos(time);rot=rot+0.02*zoom;
 warp_1=`shader_body
 warp_2=`{
 warp_3=`ret = tex2D(sampler_main, uv).xyz * 0.5 + float3(uv.x, uv.y, 0.25) * 0.4;

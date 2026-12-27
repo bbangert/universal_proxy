@@ -1,0 +1,7 @@
+preset,original_s,predict_s,original_steps,predict_steps,original_path,predict_path,original_fps,predict_fps,original_rung,predict_rung,original_mesh,predict_mesh,original_late_pct,predict_late_pct
+flexi - gone wrong [visitation 39].milk,5.56,5.235,2,2,768x432 704x396,768x432 704x396,120.0,120.0,704x396,704x396,32x24,32x24,0.0,0.0
+Cope-WIP - Strange Attractor 2 hack spoz.milk,3.013,0.907,4,1,768x432 704x396 960x540 768x432,768x432,60.0,60.1,768x432,768x432,48x36,48x36,0.0,0.0
+Eo.S. - pulsecube f demon - mash0000 - yakuza gut cake.milk,6.938,1.724,4,2,768x432 704x396 960x540 768x432,704x396 960x540,60.0,59.33,768x432,960x540,48x36,48x36,0.0,2.24
+suksma - fickle will - dive - fed shd.milk,5.127,5.394,4,4,768x432 704x396 960x540 768x432,768x432 704x396 960x540 768x432,60.0,59.57,768x432,768x432,32x24,32x24,0.0,1.4
+suksma - ed geining hateops - squeakers.milk,9.253,6.449,5,3,768x432 704x396 960x540 768x432 704x396,960x540 768x432 704x396,60.0,60.0,704x396,704x396,32x24,32x24,0.0,0.0
+007.milk,6.954,3.974,7,4,768x432 704x396 960x540 768x432 704x396 640x360 480x270,768x432 704x396 640x360 480x270,56.83,59.9,480x270,480x270,48x36,48x36,11.11,0.28

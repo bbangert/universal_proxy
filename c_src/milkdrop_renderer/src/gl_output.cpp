@@ -261,17 +261,27 @@ void GlOutput::gpu_begin() {
     begin_query_(GL_TIME_ELAPSED_EXT, queries_[query_next_]);
 }
 
-void GlOutput::gpu_end() {
-    if (!timer_ || query_active_[query_next_]) return;
+uint64_t GlOutput::gpu_end() {
+    if (!timer_ || query_active_[query_next_]) return 0;
     end_query_(GL_TIME_ELAPSED_EXT);
     query_active_[query_next_] = true;
+    tickets_[query_next_] = ++query_serial_;
     query_next_ = (query_next_ + 1) % QUERIES;
+    return query_serial_;
+}
+
+double GlOutput::frame_gpu_ms(uint64_t ticket) {
+    if (!ticket) return -1;
+    const auto i = (ticket - 1) % QUERIES;
+    if (query_active_[i] && tickets_[i] == ticket) collect_queries();
+    return tickets_[i] == ticket && !query_active_[i] ? frame_ms_[i] : -1;
 }
 
 void GlOutput::collect_queries() {
     GLint disjoint = 0;
     glGetIntegerv(GL_GPU_DISJOINT_EXT, &disjoint);
     for (int i = 0; i < QUERIES; i++) {
+        if (disjoint) tickets_[i] = 0;
         if (!query_active_[i]) continue;
         GLuint available = 0;
         get_query_uiv_(queries_[i], GL_QUERY_RESULT_AVAILABLE_EXT, &available);
@@ -279,8 +289,9 @@ void GlOutput::collect_queries() {
         uint64_t ns = 0;
         get_query_ui64v_(queries_[i], GL_QUERY_RESULT_EXT, &ns);
         query_active_[i] = false;
-        if (!disjoint) {
-            gpu_ms_sum_ += static_cast<double>(ns) / 1e6;
+        if (tickets_[i]) {
+            frame_ms_[i] = static_cast<double>(ns) / 1e6;
+            gpu_ms_sum_ += frame_ms_[i];
             gpu_samples_++;
         }
     }

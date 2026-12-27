@@ -51,7 +51,9 @@ public:
     // GPU time of recent frames (ms, mean since the last call), or < 0
     // without the extension.
     void gpu_begin();
-    void gpu_end();
+    uint64_t gpu_end();
+    // Nonblocking. Zero tickets, disjoint and recycled slots have no sample.
+    double frame_gpu_ms(uint64_t ticket);
     double take_gpu_ms();
 
     const std::string& renderer() const { return renderer_; }
@@ -89,6 +91,9 @@ private:
     GLuint queries_[QUERIES] = {};
     bool query_active_[QUERIES] = {};
     int query_next_ = 0;
+    uint64_t query_serial_ = 0;
+    uint64_t tickets_[QUERIES] = {};
+    double frame_ms_[QUERIES] = {};
     bool timer_ = false;
     double gpu_ms_sum_ = 0;
     int gpu_samples_ = 0;

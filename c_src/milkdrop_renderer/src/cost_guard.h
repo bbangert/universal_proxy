@@ -53,6 +53,7 @@ public:
         int settle_frames = 15;  // after a preset start, blend or level change
         int window_frames = 60;  // default verdict or early full-rate rejection
         size_t full_rate_rungs = 1;  // try these sizes before half refresh
+        std::vector<long> pixels;  // per rung, empty disables prediction
         bool fast_selection = false;  // early rejection of sustained overload
         bool refresh_aware = false;  // require sustained cadence while alternatives remain
     };
@@ -71,13 +72,15 @@ public:
     // A flip landed `interval_us` after the previous one. `measurable` is
     // false for frames that don't reflect the preset alone (blends). The
     // verdict refers to the current preset: StepDown means level() moved
-    // one down (re-render at it), Skip means no level holds.
-    Verdict on_flip(int64_t interval_us, bool measurable, int mesh_width = 0);
+    // to a lower level (re-render at it), Skip means no level holds.
+    Verdict on_flip(int64_t interval_us, bool measurable, int mesh_width = 0,
+                    double gpu_ms = -1, double mesh_ms = 0);
 
     // A grid is valid only together with its accepted level. Zero means
     // use the normal starting grid. This map lives only in this renderer.
     int cached_mesh_width() const;
     bool has_choice() const;
+    bool wants_gpu_sample() const;
 
     // A new minimum frame rate (the current one changes nothing): level
     // floors follow, levels settled this session are forgotten (presets are
@@ -147,7 +150,9 @@ private:
     size_t late_ = 0;
     int streak_ = 0;  // positive for passing windows, negative for misses
     bool overloaded(int64_t period_us) const;
-    Verdict decide(bool pass, int mesh_width = 0);
+    std::vector<double> pixel_times_;
+    size_t predict_next();
+    Verdict decide(bool pass, int mesh_width = 0, bool predict = false);
 
     size_t clamp_to_floor(size_t level) const;
     void apply_floors();

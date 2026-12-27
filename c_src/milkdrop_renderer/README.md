@@ -754,8 +754,20 @@ The separate minimum frame rate still controls skipping.
 
 `--profile performance` and `--profile quality` imply `--fast-selection`.
 Only standard board ladders get new sizes. An explicit `--interval`
-overrides automatic pacing. The app omits profiles during benchmark
+overrides automatic pacing. The app omits profiles for legacy benchmark
 overrides so previous experiments retain their original selection rules.
+
+The experimental `--predictive-selection` option works with either GLES3
+profile and automatic pacing. Set `:milkdrop_benchmark` to
+`:predictive_selection` to try it with the normal profile controls.
+After sustained missed flips on a new level, the renderer uses the lower
+quartile of GPU times after subtracting mesh time. It skips a candidate
+only if scaling that estimate by pixel count still exceeds the candidate's
+frame budget by more than 10%. It assumes no extra cost for a larger
+size when switching to half refresh. Missing or invalid GPU samples
+fall back to sequential trials if fewer than 80% of frames have usable
+timings. The last available level is always tested. Acceptance and the
+RAM-only cache still depend on measured presentation cadence.
 
 ### Renderer-local performance cache
 
@@ -839,3 +851,42 @@ Compare masks 31 and 63 with the same mesh and interval to isolate
 selection. Firmware defaults to `:mesh_arithmetic`. For Pi 4 performance sweeps,
 always include `flexi - gone wrong [visitation 39].milk` in every
 variant and report its resolution, mesh, FPS and late frames separately.
+
+### Reusing per-frame mesh calculations
+
+The experimental [mesh invariants patch](mesh-invariants.patch) adds bit 64
+to the arithmetic evaluator. Compare feedback masks 63 and 127 with
+identical profiles, or set `:milkdrop_benchmark` to `:mesh_invariants`
+for the trial. Predictive resolution selection remains separate.
+
+At preset load the evaluator partitions supported instructions into
+two ordered lists. The first runs once per mesh after frame inputs are
+available. The second runs for each vertex. Coordinates, warp outputs,
+multiple assignments, reads before assignment and all operations
+depending on those values stay in the vertex loop. This preserves
+state carried between vertices. Both lists live in the preset's RAM.
+
+In Performance at 100 Hz or higher, moving calculations out of the
+vertex loop can lower measured mesh time enough to suppress a useful
+grid trial. With bits 32 and 64 enabled, a 48×36 grid missing cadence
+can try 32×24 when the mesh costs at least 15% of the frame budget.
+The existing 5% improvement test and the 30% threshold for trying
+24×18 still apply. Fixed grids and Quality use their existing rules.
+
+### Retrying a finer mesh
+
+The opt-in `--refine-mesh` setting implies `--adaptive-mesh` and is
+incompatible with a fixed `--mesh`. The application benchmark
+`:refine_mesh` uses the same profile and feedback settings as
+`:mesh_invariants` and enables this trial. The default is unchanged.
+
+After the adaptive search finishes on a reduced grid, the renderer
+checks 30 flips at that resolution and cadence. It requires no missed
+slots and at least 24 valid GPU timings. The estimate adds the extra
+mesh time, scaled by the increase in grid cells, to mean GPU time.
+If the total fits within 90% of the frame budget, try one step finer
+for 30 flips. A missed slot during that trial immediately restores
+the prior grid. Normal cadence checks continue after the trial.
+A resolution or presentation interval change resets the comparison.
+The renderer skips refinement for an accepted RAM cache entry and
+during a blend.

@@ -144,6 +144,10 @@ int main() {
         REQUIRE(reference != feedback);
         REQUIRE(run(true, 63, fixture) == reference);
         REQUIRE(run(false, 63, fixture, true) == reference);
+#ifdef PROJECTM_HAS_MESH_INVARIANTS
+        REQUIRE(run(true, 127, fixture) == reference);
+        REQUIRE(run(false, 127, fixture, true) == reference);
+#endif
     }
 #endif
 #ifdef PROJECTM_HAS_TILE_DISCARD

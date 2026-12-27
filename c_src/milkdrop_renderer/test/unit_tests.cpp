@@ -92,6 +92,15 @@ static void test_adaptive_mesh() {
         return mesh.sample(dt, cost, 10);
     };
     AdaptiveMesh gpu, cpu, fast, stalled;
+    AdaptiveMesh reuse, normal, slower;
+    for (int i = 0; i < 30; ++i) {
+        CHECK(reuse.sample(11, 1.5, 8.33, true) == (i == 29));
+        CHECK(!normal.sample(11, 1.5, 8.33));
+        CHECK(!slower.sample(22, 3, 16.67, true));
+    }
+    CHECK(reuse.size() == (Resolution{32, 24}));
+    for (int i = 0; i < 30; ++i) CHECK(reuse.sample(11, 1, 8.33, true) == (i == 29));
+    CHECK(reuse.size() == (Resolution{48, 36}));
     CHECK(!window(gpu, 20, 1));
     CHECK(!window(fast, 10, 5));
     CHECK(window(cpu, 20, 9) && cpu.size() == (Resolution{32, 24}));
@@ -121,6 +130,46 @@ static void test_adaptive_mesh() {
     CHECK(window(restored, 20, 8) && restored.size() == (Resolution{24, 18}));
     CHECK(window(restored, 20, 7) && restored.size() == (Resolution{32, 24}));
     CHECK(AdaptiveMesh::start(99).size() == (Resolution{48, 36}));
+}
+
+static void test_mesh_refinement() {
+    auto steady = [](int width) {
+        auto mesh = AdaptiveMesh::start(width);
+        for (int i = 0; i < 30; ++i) CHECK(!mesh.sample(10, 1, 10));
+        return mesh;
+    };
+    auto probe = [](AdaptiveMesh& mesh, double gpu, int valid) {
+        for (int i = 0; i < 29; ++i)
+            CHECK(!mesh.refine(1, i < valid ? gpu : -1, 10, false));
+        return mesh.refine(1, valid == 30 ? gpu : -1, 10, false);
+    };
+    CHECK(!steady(48).wants_refinement());
+    auto mesh = steady(32);
+    CHECK(mesh.wants_refinement() && probe(mesh, 7, 24));
+    CHECK(mesh.size().width == 48 && !mesh.wants_refinement());
+    for (int i = 0; i < 29; ++i) CHECK(!mesh.refine(2, -1, 10, false));
+    CHECK(mesh.refine(2, -1, 10, true) && mesh.size().width == 32);
+    CHECK(!mesh.wants_refinement());  // no oscillation
+    mesh = steady(24);
+    CHECK(probe(mesh, 8, 30));
+    for (int i = 0; i < 30; ++i) CHECK(!mesh.refine(2, -1, 10, false));
+    CHECK(!mesh.refine(2, -1, 10, true) && mesh.size().width == 32);
+    CHECK(!mesh.wants_refinement());  // one step only
+    mesh = steady(32);
+    CHECK(!probe(mesh, 8, 30));  // higher incremental cost for 48x36
+    mesh = steady(32);
+    CHECK(!probe(mesh, 5, 23) && !mesh.wants_refinement());
+    mesh = steady(32);
+    CHECK(!mesh.refine(1, 4, 10, true) && !mesh.wants_refinement());
+    mesh.apply_level(true);
+    CHECK(!mesh.wants_refinement());
+    for (int i = 0; i < 30; ++i) CHECK(!mesh.sample(10, 1, 10));
+    CHECK(mesh.wants_refinement());
+    for (int i = 0; i < 20; ++i) CHECK(!mesh.refine(1, 5, 10, false));
+    mesh.reset_window();
+    CHECK(probe(mesh, 5, 30));
+    mesh.apply_level(true);
+    CHECK(!mesh.refine(1, 5, 10, true));  // no stale comparison across levels
 }
 
 static void test_options() {
@@ -204,7 +253,9 @@ static void test_options() {
     CHECK(parse_options(bench, optimized, err) && optimized.feedback_options == 31);
     bench.back() = "63";
     CHECK(parse_options(bench, optimized, err) && optimized.feedback_options == 63);
-    bench.back() = "64";
+    bench.back() = "127";
+    CHECK(parse_options(bench, optimized, err) && optimized.feedback_options == 127);
+    bench.back() = "128";
     CHECK(!parse_options(bench, optimized, err));
     auto plane = base_args();
     plane.push_back("--plane-scale");
@@ -224,6 +275,11 @@ static void test_options() {
     Options quick;
     CHECK(parse_options(paced, quick, err) && quick.fast_selection && quick.refresh_aware &&
           quick.high_refresh && !aware.fast_selection && !baseline.fast_selection);
+    auto predicted = paced;
+    predicted.push_back("--predictive-selection");
+    Options predictive;
+    CHECK(parse_options(predicted, predictive, err) && predictive.predictive_selection);
+    CHECK(!quick.predictive_selection);
     paced.back() = "--profile";
     paced.push_back("performance");
     Options performance;
@@ -265,6 +321,13 @@ static void test_options() {
     Options fast;
     CHECK(parse_options(direct, fast, err) && fast.adaptive_mesh && fast.direct_output &&
           fast.plane_scale && fast.borrow_output && fast.benchmark);
+    CHECK(!fast.refine_mesh);
+    auto refine = base_args();
+    refine.push_back("--refine-mesh");
+    Options finer;
+    CHECK(parse_options(refine, finer, err) && finer.adaptive_mesh && finer.refine_mesh);
+    refine.insert(refine.end(), {"--mesh", "32x24"});
+    CHECK(!parse_options(refine, finer, err));
     direct.insert(direct.end(), {"--mesh", "32x24"});
     CHECK(!parse_options(direct, fast, err));
     auto checks = base_args();
@@ -981,6 +1044,73 @@ static void test_refresh_aware() {
     CHECK(low.begin("hint") == 2);
     feed(low, 80, 50050, result);
     CHECK(result == V::Accept);
+}
+
+static void test_predictive_selection() {
+    using V = CostGuard::Verdict;
+    CostGuard::Config cfg;
+    cfg.rungs = 5;
+    cfg.start_interval = 1;
+    cfg.refresh_hz = 120;
+    cfg.full_rate_rungs = 3;
+    cfg.refresh_aware = cfg.fast_selection = true;
+    cfg.settle_frames = 0;
+    cfg.pixels = {960*540, 768*432, 704*396, 640*360, 480*270};
+    auto reject = [](CostGuard& g, double gpu, double mesh = 0, int valid = 30) {
+        for (int i = 0; i < 30; ++i) {
+            const auto verdict = g.on_flip(25000, true, 48, i < valid ? gpu : -1, mesh);
+            CHECK(verdict == (i == 29 ? V::StepDown : V::None));
+        }
+        return g.level();
+    };
+    CostGuard g(cfg);
+    g.begin("steady");
+    CHECK(g.wants_gpu_sample());
+    for (int i = 0; i < 30; ++i) g.on_flip(8334, true, 48, 6);
+    CHECK(!g.wants_gpu_sample());
+    for (int i = 30; i < 480; ++i) g.on_flip(8334, true, 48, 6);
+    CHECK(g.has_choice());
+    g.begin("steady");
+    CHECK(!g.wants_gpu_sample());
+    g.begin("borderline");
+    CHECK(reject(g, 14) == 1);  // margin protects 768x432
+    g.begin("middle");
+    CHECK(reject(g, 16) == 2);  // still try 704x396 at full refresh
+    g.begin("half");
+    CHECK(reject(g, 18) == 3 && g.current().interval == 2 && g.current().rung == 0);
+    g.begin("heavy");
+    CHECK(reject(g, 22) == 4 && g.current().rung == 1);
+    g.begin("cpu");
+    CHECK(reject(g, 18, 5) == 1);
+    g.begin("missing");
+    CHECK(reject(g, 40, 0, 23) == 1);
+    g.begin("outliers");
+    for (int i = 0; i < 30; ++i) g.on_flip(25000, true, 48, i < 10 ? 10 : 40);
+    CHECK(g.level() == 1);
+    g.begin("blend");
+    for (int i = 0; i < 25; ++i) g.on_flip(25000, true, 48, 50);
+    g.on_flip(25000, false, 48, 50);
+    CHECK(reject(g, -1) == 1);
+    g.begin("last");
+    CHECK(reject(g, 100) == g.levels().size() - 1);
+    CHECK(!g.has_choice());
+    CHECK(g.on_flip(25000, true, 48, 100) == V::None);
+    // Quality at 120 Hz starts at half refresh. Modest, distributed
+    // misses get a second prediction opportunity at 90 samples.
+    cfg.start_interval = 2;
+    CostGuard quality(cfg);
+    quality.begin("quality");
+    for (int i = 0; i < 90; ++i) {
+        CHECK(quality.wants_gpu_sample());
+        const auto verdict = quality.on_flip(i % 15 == 0 ? 25000 : 16667, true, 48, 30);
+        CHECK(verdict == (i == 89 ? V::StepDown : V::None));
+    }
+    CHECK(quality.current().interval == 2 && quality.current().rung == 2);
+    cfg.pixels.clear();
+    CostGuard control(cfg);
+    control.begin("control");
+    CHECK(!control.wants_gpu_sample());
+    CHECK(reject(control, 22) == 1);
 }
 
 static void test_fast_selection() {
@@ -2881,6 +3011,7 @@ int main() {
     test_json();
     test_options();
     test_adaptive_mesh();
+    test_mesh_refinement();
     test_connector_choice();
     test_mode_choice();
     test_protocol();
@@ -2894,6 +3025,7 @@ int main() {
     test_full_rate_rungs();
     test_refresh_aware();
     test_fast_selection();
+    test_predictive_selection();
     test_profile_after_reload();
     test_ram_choices();
     test_guard_ladder();

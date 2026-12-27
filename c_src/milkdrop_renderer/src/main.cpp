@@ -80,6 +80,7 @@ constexpr int64_t FLIP_TIMEOUT_US = 1000000;
 constexpr int64_t RESET_BLAME_ATTEMPT_US = 1000000;
 
 struct InFlight {
+    uint64_t gpu_ticket = 0;
     double mesh_ms = 0;
     int mesh_width = 0;
     bool adaptable = false;
@@ -404,6 +405,9 @@ void App::configure_guard() {
     CostGuard::Config gcfg;
     gcfg.full_rate_rungs = opt_.configure_ladder(refresh, GLES2);
     gcfg.rungs = opt_.ladder.size();
+    if (opt_.predictive_selection && !GLES2 && !opt_.profile.empty() && !opt_.interval) {
+        for (const auto& size : opt_.ladder) gcfg.pixels.push_back(size.area());
+    }
     gcfg.start_interval = opt_.start_interval(refresh, GLES2);
     gcfg.refresh_hz = refresh;
     gcfg.refresh_aware = opt_.refresh_aware && opt_.interval == 0 && refresh > 1;
@@ -867,7 +871,7 @@ bool App::render_frame(InFlight& out) {
     if (trial.direct) ++direct_frames_;
     const bool swapped = trial.direct ? gl_.swap_direct() : gl_.present_internal(borrowed, out.crop.width != 0);
     if (borrowed) ++borrowed_frames_;
-    gl_.gpu_end();
+    out.gpu_ticket = gl_.gpu_end();
     auto retry_full = [&]() {
         if (out.owner == kms_.surface()) return false;
         opt_.compact_scanout = false;
@@ -914,9 +918,19 @@ void App::on_flip(int64_t t_us) {
     }
     // No verdicts on a preset that is being replaced.
     if (current_ == nullptr || sw_.holding_frames()) return;
-    if (opt_.adaptive_mesh && front_.adaptable && front_.measurable &&
-        front_.mesh_width == mesh_.size().width && vtime_ >= blend_until_ &&
-        mesh_.sample(dt / 1000.0, front_.mesh_ms, pacer_->period_us() * pacer_->interval() / 1000.0)) {
+    const bool steady = opt_.adaptive_mesh && front_.adaptable && front_.measurable && dt > 0 &&
+                        front_.mesh_width == mesh_.size().width && vtime_ >= blend_until_;
+    const bool refine = steady && opt_.refine_mesh && mesh_.wants_refinement() && !guard_->has_choice();
+    const bool time_gpu = refine || (front_.measurable && guard_->wants_gpu_sample());
+    const double gpu_ms = time_gpu ? gl_.frame_gpu_ms(front_.gpu_ticket) : -1;
+    const auto period = pacer_->period_us();
+    const int interval = pacer_->interval();
+    const double budget_ms = period * interval / 1000.0;
+    const bool reuse = (opt_.feedback_options & 96) == 96 && opt_.profile == "performance";
+    const bool change_grid = steady && mesh_.sample(dt / 1000.0, front_.mesh_ms, budget_ms, reuse);
+    if (change_grid || ((refine || (steady && mesh_.probing())) &&
+                        mesh_.refine(front_.mesh_ms, gpu_ms, budget_ms,
+                                     FramePacer::late_flip(dt, period, interval)))) {
         vis_.set_mesh(mesh_.size());
         ++mesh_changes_;
         guard_->resettle();
@@ -924,7 +938,7 @@ void App::on_flip(int64_t t_us) {
         return;
     }
     const int grid = opt_.adaptive_mesh && front_.adaptable ? front_.mesh_width : 0;
-    switch (guard_->on_flip(dt, front_.measurable, grid)) {
+    switch (guard_->on_flip(dt, front_.measurable, grid, gpu_ms, front_.mesh_ms)) {
         case CostGuard::Verdict::StepDown:
             log_msg("%s: %.1f fps, stepping down to %s every %d vblanks", current_->file.c_str(),
                     guard_->last_fps(), rung_size().str().c_str(), guard_->current().interval);

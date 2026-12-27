@@ -626,3 +626,175 @@ the renderer returned to 704×396 at 120 FPS after 960×540 at 60 FPS.
 A separate 1080p60 simulated KMS check on the same Pi used one vblank
 per frame throughout both switches and settled at 960×540 in both
 modes. This checks selection and pacing without a physical 60 Hz TV.
+
+### Predictive resolution selection on Pi 4
+
+The opt-in `--predictive-selection` trial uses per-frame GPU timer
+queries to bypass unlikely sizes during fast selection. It pairs each
+presented frame with a query ticket so unavailable, disjoint or reused
+queries cannot supply another frame's timing. The selector still needs
+sustained missed flips and measures the destination before accepting it.
+See the [renderer options](../../c_src/milkdrop_renderer/README.md#performance-and-quality)
+for the estimator and fallback. All timing history stays in RAM.
+
+The [29-preset comparison](11_milkdrop_pi4_predictive_summary.csv) used
+Performance, physical 1920×1080 at 120 Hz, feedback mask 63, seed 1 and
+live audio. Each run started a fresh renderer with the same binary and
+a locked preset. Only the prediction flag changed. The first variant
+alternated by preset. Time runs from the presenting event to the final
+step-down event, including changes of frame interval. Zero means the
+starting size held. The path columns list the internal sizes after each
+step. These times exclude loading, shader compilation and the final
+cadence confirmation.
+
+The [HDMI samples](11_milkdrop_pi4_predictive_hdmi.csv) exclude the first
+two-second window ending after the last step from settled measurements.
+The next three windows determine steady performance. Reproduce the
+cadence check with the following command from the repository root.
+
+```sh
+python3 tools/milkdrop_pack/presentation_summary.py docs/plans/11_milkdrop_pi4_predictive_hdmi.csv original predict
+```
+
+| Metric | Sequential | Predictive |
+| --- | ---: | ---: |
+| Mean seconds to last change | 3.66 | 2.86 |
+| Mean seconds for 18 presets targeting 60 FPS | 4.76 | 3.51 |
+| Total level changes | 81 | 50 |
+| Presets taking over five seconds | 8 | 5 |
+| Mean settled FPS across presets | 82.67 | 82.67 |
+| Presets meeting the suite's cadence threshold | 27 | 29 |
+
+Twelve presets saved over half a second and one took over half a
+second longer. The median paired saving was only 0.06 seconds. All
+11 presets targeting 120 FPS held that cadence in both runs. Gone
+Wrong followed the same path to 704×396 with a 32×24 mesh and no late
+settled flips. The new selector reached that size in 5.24 seconds
+versus 5.60. The full suite peaked at 67.7 °C with no silent audio
+samples.
+
+A [six-preset repeat](11_milkdrop_pi4_predictive_repeat.csv) reversed
+the variant order after limiting extra query checks to initial trials.
+The mean time to the last change fell from 6.14 to 3.95 seconds in
+this deliberately selected subset. Strange Attractor again saved
+about two seconds and 007 saved about three. Gone Wrong again held
+120 FPS at 704×396. Each variant missed the cadence threshold once
+in the repeat, sequential on 007 and predictive on Pulsecube.
+
+Final sizes matched on 26 of 29 presets in the full run. Prediction
+chose a smaller size on Pulsecube and Squeakers and a larger one on
+Fickle Will. In the repeat, Squeakers and Fickle Will matched, while
+Pulsecube reversed the difference. Both selectors tried 960×540 at
+60 FPS on Pulsecube each time. Prediction kept it on the repeat with
+2.24% late flips. Live audio varied between runs, so these differences
+cannot be attributed to prediction alone. Keep the option experimental.
+Only Performance on Pi 4 has physical HDMI results here.
+
+### Reusing frame-invariant warp equations on Pi 4
+
+The [mesh invariants patch](../../c_src/milkdrop_renderer/mesh-invariants.patch)
+evaluates supported operations shared by all vertices once per mesh.
+The benchmark uses bit 64 together with arithmetic bit 32. No programs,
+results or preset settings are persisted by the renderer.
+
+The [controlled Pi 4 test](11_milkdrop_pi4_invariants_cpu.csv) used the
+standing roster's per-pixel programs. For each preset, compare all ten
+warp outputs bit-for-bit with the original interpreter over 16 frames
+of 49×37 vertices with controlled time, Q variables and audio inputs.
+All 841,232 vertex comparisons matched, including fallback programs.
+This checks equations, not visual equivalence between different grids.
+
+For timings, compare the current arithmetic evaluator with and without
+reuse at a fixed 48×36 grid. Precompute radius and angle, alternate
+order, discard a warm-up batch and take the median of 15 batches of six
+grids per variant. This includes vertex setup and excludes GL work.
+The mean across the 29 per-preset medians fell from 0.681 to 0.616 ms
+per grid (9.6%). Gone Wrong fell from 1.636 to 0.953 ms, Airhandler
+from 1.635 to 1.127 ms and Fickle Will from 2.681 to 1.836 ms.
+Squeakers took 5.9% longer in this sample. Most presets saved little.
+
+In the initial live trial, Gone Wrong stayed on 48×36 and dropped to
+60 FPS because mesh cost fell below the 30% threshold for testing a
+smaller grid. The experimental Performance path now allows a first
+grid trial at 15% of the budget at high refresh. It still requires
+measured improvement. The first two pairs were rerun on this build.
+
+The [HDMI summary](11_milkdrop_pi4_invariants_summary.csv) and
+[raw windows](11_milkdrop_pi4_invariants_hdmi.csv) compare masks 63 and
+127 on physical 1080p120 HDMI with live audio, Performance, seed 1,
+adaptive mesh and sequential resolution selection. Alternate variant
+order, discard the first window after the final step and measure the
+next three two-second windows. Reproduce the summary with the following
+command.
+
+```sh
+python3 tools/milkdrop_pack/presentation_summary.py docs/plans/11_milkdrop_pi4_invariants_hdmi.csv original invariants
+```
+
+Both paths held 120 FPS on 11 presets. Mean settled FPS was 82.67
+versus 82.73. Only the control missed the suite threshold on 007,
+whose mesh cost barely changed. The paired run peaked at 69.6 °C and
+recorded no silent PCM. Live audio varied across runs.
+
+Gone Wrong held 120.03 FPS with a 32×24 grid and zero late flips on
+both paths. The new path used 768×432 instead of 704×396. Airhandler
+went from 768×432 to 960×540 with a smaller grid. Squeakers used a
+finer grid at 704×396 versus 768×432. Inf Fin Bnd and Bass With Flover
+used smaller grids at unchanged resolution and cadence.
+
+The [reverse-order repeat](11_milkdrop_pi4_invariants_repeat.csv)
+reproduced both resolution gains on Gone Wrong and Airhandler at
+120 FPS without late flips. Gone Wrong's settled mesh time fell
+from 1.101 to 0.654 ms. Keep this opt-in pending wider evaluation
+of the grid tradeoffs. Physical testing covered Pi 4 Performance only.
+
+### Retrying a finer mesh on Pi 4
+
+A smaller grid selected during a slow 120 FPS trial can outlive that
+trial even after a change to 60 FPS or a smaller render target.
+The opt-in [mesh refinement](../../c_src/milkdrop_renderer/README.md#retrying-a-finer-mesh)
+checks for spare GPU time and tries one step finer. It uses existing
+per-frame query tickets and retains the RAM-only cache.
+
+The [paired summary](11_milkdrop_pi4_refine_summary.csv) compares
+feedback mask 127 with and without `--refine-mesh`. Both use Performance,
+sequential resolution selection, physical 1080p120 HDMI, live audio and
+seed 1. Alternate order across presets. Discard the two-second window
+containing the last mesh change or resolution step, then measure three
+settled windows. No silent PCM was reported. Peak temperature was 69.1 °C.
+To check the [raw samples](11_milkdrop_pi4_refine_hdmi.csv), run the
+following command from the repository root.
+
+```sh
+python3 tools/milkdrop_pack/presentation_summary.py docs/plans/11_milkdrop_pi4_refine_hdmi.csv original refine
+```
+
+Both variants met the cadence threshold on 28 of 29 presets and held
+all 11 full-refresh targets. Mean settled FPS was 82.68 without and
+82.67 with refinement. Gone Wrong kept 768×432, a 32×24 mesh and
+120 FPS with no late flips. Three presets finished with 48×36 instead
+of 32×24 at identical resolution and target cadence.
+
+| Preset | Internal size | Original FPS | Refined FPS | Late flips with refinement |
+| --- | --- | ---: | ---: | ---: |
+| Fickle Will | 768×432 | 60.00 | 59.87 | 0.83% |
+| Inf Fin Bnd | 768×432 | 60.00 | 60.10 | 0% |
+| Bass With Flover | 960×540 | 119.97 | 119.97 | 0% |
+
+Pulsecube and Start From a Cat Head finished one size lower with the
+option enabled. Pulsecube missed the cadence threshold in the control
+and 007 missed it with refinement. None of these three recorded a grid
+change in either run. Live audio and system load varied between runs.
+
+The [seven-preset repeat](11_milkdrop_pi4_refine_repeat.csv) reversed
+the order after limiting cache lookups to possible refinement trials
+and starting the timing window on the next flip. All three finer grid
+results repeated with no late flips. Fickle Will and Bass With Flover
+recorded grid changes consistent with refinement. Inf Fin Bnd stayed
+on the full grid throughout its second experimental run, so that pair
+does not isolate the effect of refinement. Pulsecube's resolution
+difference reversed, Start From a Cat Head matched and 007 missed
+cadence only in the control. Gone Wrong again held 120 FPS at 768×432
+with a 32×24 grid. These short runs measure grid density and timing.
+They do not establish perceptual improvement on every preset or cover
+other boards. The option remains experimental.

@@ -1,0 +1,3 @@
+group,preset,before_variant,before_fps,before_rung,before_mesh,before_target,before_late_pct,before_held,before_mesh_ms,before_gpu_ms,after_variant,after_fps,after_rung,after_mesh,after_target,after_late_pct,after_held,after_mesh_ms,after_gpu_ms
+reference,flexi - gone wrong [visitation 39].milk,original,120.0,704x396,32x24,120.0,0.0,1,1.101,7.83,invariants,120.03,768x432,32x24,120.0,0.0,1,0.654,8.1
+composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,original,120.0,768x432,48x36,120.0,0.0,1,2.39,7.7,invariants,120.03,960x540,32x24,120.0,0.0,1,0.972,8.0

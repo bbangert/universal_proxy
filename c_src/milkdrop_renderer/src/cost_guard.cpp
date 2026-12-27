@@ -79,6 +79,7 @@ int CostGuard::cached_mesh_width() const {
 }
 
 void CostGuard::resettle() {
+    pixel_times_.clear();
     settle_left_ = config_.settle_frames;
     window_.clear();
     elapsed_us_ = 0;
@@ -109,7 +110,37 @@ bool CostGuard::overloaded(int64_t period_us) const {
     return true;
 }
 
-CostGuard::Verdict CostGuard::on_flip(int64_t interval_us, bool measurable, int mesh_width) {
+bool CostGuard::wants_gpu_sample() const {
+    return !config_.pixels.empty() && config_.fast_selection && config_.refresh_aware &&
+           !file_.empty() && !settle_left_ && !streak_ &&
+           window_.size() < (current().interval == 1 ? 30u : 90u) && !has_choice();
+}
+
+// Only bypass levels that look too expensive even under optimistic scaling.
+// Discount CPU mesh time, use the lower quartile to resist stalls, and
+// assume all remaining work scales with pixels (no extra cost for upsizing).
+size_t CostGuard::predict_next() {
+    size_t next = reachable_from(level_ + 1);
+    if (config_.pixels.size() != config_.rungs || pixel_times_.size() < 24 ||
+        pixel_times_.size() * 5 < window_.size() * 4) return next;
+    auto& times = pixel_times_;
+    auto q = times.begin() + times.size() / 4;
+    std::nth_element(times.begin(), q, times.end());
+    const double pixels = config_.pixels[current().rung];
+    while (next < levels_.size()) {
+        const auto& candidate = levels_[next];
+        const double scale = std::min(1.0, config_.pixels[candidate.rung] / pixels);
+        const double budget = 1000.0 * candidate.interval / config_.refresh_hz;
+        if (*q * scale <= 1.10 * budget) break;
+        const size_t following = reachable_from(next + 1);
+        if (following == levels_.size()) break;  // always measure the last playable level
+        next = following;
+    }
+    return next;
+}
+
+CostGuard::Verdict CostGuard::on_flip(int64_t interval_us, bool measurable, int mesh_width,
+                                      double gpu_ms, double mesh_ms) {
     if (file_.empty()) return Verdict::None;
     if (!measurable) {
         // A blend in progress: the clean measurement restarts after it.
@@ -128,9 +159,12 @@ CostGuard::Verdict CostGuard::on_flip(int64_t interval_us, bool measurable, int 
         elapsed_us_ += interval_us;
         const auto period = std::llround(1e6 / config_.refresh_hz);
         if (FramePacer::late_flip(interval_us, period, interval)) ++late_;
+        if (!config_.pixels.empty() && !streak_ && window_.size() <= 90 &&
+            gpu_ms > 0 && std::isfinite(gpu_ms) && mesh_ms >= 0 && std::isfinite(mesh_ms))
+            pixel_times_.push_back(std::max(0.0, gpu_ms - mesh_ms));
         if (config_.fast_selection && overloaded(period)) {
             last_fps_ = 1e6 * window_.size() / elapsed_us_;
-            return decide(false);
+            return decide(false, 0, !config_.pixels.empty());
         }
         // Preserve the quick full-rate rejection for grossly overloaded
         // presets. Drop one hitch for this shortcut only.
@@ -177,13 +211,13 @@ CostGuard::Verdict CostGuard::on_flip(int64_t interval_us, bool measurable, int 
     return decide(fps >= current().min_fps, mesh_width);
 }
 
-CostGuard::Verdict CostGuard::decide(bool pass, int mesh_width) {
+CostGuard::Verdict CostGuard::decide(bool pass, int mesh_width, bool predict) {
     if (!detached_) fps_[file_] = last_fps_;
     if (pass) {
         if (!detached_) settled_[file_] = {level_, mesh_width};
         return Verdict::Accept;
     }
-    const size_t next = reachable_from(level_ + 1);
+    const size_t next = predict ? predict_next() : reachable_from(level_ + 1);
     if (next >= levels_.size()) {
         if (!detached_) settled_.erase(file_);
         file_.clear();
