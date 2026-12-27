@@ -153,7 +153,13 @@ int main() {
     REQUIRE(run(false, 0, CLIP_PRESET) == clipped);
     REQUIRE(run(true, 31, CLIP_PRESET) == clipped);
     REQUIRE(run(true, 31, CLIP_PRESET, true) == clipped);
-    for (const char* fixture : {FEEDBACK_PRESET, VECTOR_PRESET, DEFAULT_WARP_PRESET, POINT_PRESET}) {
+    const auto point = run(false, 0, POINT_PRESET);
+    REQUIRE(run(true, 15, POINT_PRESET, true) == point);
+    REQUIRE(run(true, 31, POINT_PRESET, true) == point);
+#ifdef PROJECTM_HAS_MESH_ARITHMETIC
+    REQUIRE(run(true, 63, POINT_PRESET, true) == point);
+#endif
+    for (const char* fixture : {FEEDBACK_PRESET, VECTOR_PRESET, DEFAULT_WARP_PRESET}) {
         const auto reference = run(true, 15, fixture);
         REQUIRE(run(true, 31, fixture) == reference);
         REQUIRE(run(false, 31, fixture, true) == run(false, 15, fixture, true));

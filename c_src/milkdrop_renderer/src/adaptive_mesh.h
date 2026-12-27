@@ -20,6 +20,15 @@ public:
     Resolution size() const { return sizes_[level_]; }
     void reset_window() { samples_ = 0; elapsed_ = mesh_ = 0; }
 
+    // Keep the selected grid, but only compare trials at the same size and cadence.
+    void apply_level(bool changed) {
+        reset_window();
+        if (changed) {
+            previous_ = 0;
+            done_ = false;
+        }
+    }
+
     bool sample(double dt_ms, double mesh_ms, double budget_ms) {
         if (done_ || dt_ms <= 0 || budget_ms <= 0) return false;
         elapsed_ += std::min(dt_ms, 3 * budget_ms);

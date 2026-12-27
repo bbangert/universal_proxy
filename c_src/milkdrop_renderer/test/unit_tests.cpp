@@ -100,6 +100,20 @@ static void test_adaptive_mesh() {
     CHECK(window(stalled, 20, 9));
     CHECK(window(stalled, 20, 4) && stalled.size() == (Resolution{48, 36}));
     CHECK(!window(stalled, 20, 9));
+    // A thermal clamp between trials invalidates both the old baseline
+    // and a partial window, even if the selected grid stays the same.
+    AdaptiveMesh thermal;
+    CHECK(window(thermal, 20, 9));
+    CHECK(!thermal.sample(20, 9, 10));
+    thermal.apply_level(true);
+    CHECK(thermal.size() == (Resolution{32, 24}));
+    CHECK(!window(thermal, 20, 1));
+    CHECK(thermal.size() == (Resolution{32, 24}));
+    thermal.apply_level(false);
+    CHECK(!window(thermal, 20, 9));  // same level retains the completed decision
+    thermal.apply_level(true);
+    CHECK(window(thermal, 20, 9) && thermal.size() == (Resolution{24, 18}));
+
     auto restored = AdaptiveMesh::start(32);
     CHECK(restored.size() == (Resolution{32, 24}));
     CHECK(!window(restored, 10, 3) && restored.size() == (Resolution{32, 24}));

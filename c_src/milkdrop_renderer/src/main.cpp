@@ -435,15 +435,21 @@ void App::set_profile(const std::string& profile) {
 }
 
 bool App::apply_level() {
-    mesh_.reset_window();
     const int interval = guard_->current().interval;
+    const Resolution size = rung_size();
+    const bool changed = interval != pacer_->interval() || gl_.internal_size() != size;
+    mesh_.apply_level(changed);
+    if (changed) {
+        // Neither frame was rendered at the new size and cadence.
+        pending_.measurable = false;
+        queued_.measurable = false;
+    }
     pacer_->set_interval(interval);
     const int fps = static_cast<int>(kms_.refresh_hz() / interval + 0.5);
     if (fps != fps_) {
         fps_ = fps;
         vis_.set_fps(fps);
     }
-    const Resolution size = rung_size();
     if (gl_.internal_size() != size) {
         if (!gl_.set_internal_size(size)) {
             fail("gl", "internal framebuffer incomplete at " + size.str());

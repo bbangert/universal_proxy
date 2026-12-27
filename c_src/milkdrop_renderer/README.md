@@ -846,7 +846,9 @@ Caller-owned direct FBOs and GLES2 direct output skip invalidation.
 Shaders containing GLSL `discard`, including translated HLSL `clip`,
 retain their destination. These composites always render offscreen so
 discarded pixels retain the internal framebuffer contents even when
-direct output is requested. Compare mask 31 with 15, or `:tile_discard`
+direct output is requested. Composites using nearest filtering also stay
+offscreen because a viewport offset can change which texel wins a tie.
+Compare mask 31 with 15, or `:tile_discard`
 with `:folded_flips` in the application benchmark setting. Firmware includes tile discard.
 
 ### Per-vertex arithmetic trial

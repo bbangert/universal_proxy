@@ -38,7 +38,7 @@
 -    m_direct = trial && trial->y >= 0 && m_finalComposite.HasCompositeShader();
 +    // Discarded pixels must retain the internal target's previous contents.
 +    // A recycled scanout buffer cannot provide that history.
-+    m_direct = trial && trial->y >= 0 && composite && composite->WritesAllPixels();
++    m_direct = trial && trial->y >= 0 && composite && composite->SupportsDirectOutput();
      if (trial)
      {
          trial->direct = m_direct;
@@ -67,30 +67,40 @@
      if (!nativeComposite && !m_finalComposite.HasCompositeShader())
 --- a/src/libprojectM/MilkdropPreset/MilkdropShader.cpp
 +++ b/src/libprojectM/MilkdropPreset/MilkdropShader.cpp
-@@ -484,6 +484,9 @@
+@@ -484,6 +484,17 @@
      const auto vertex = m_type == ShaderType::WarpShader
                              ? MilkdropStaticShaders::Get()->GetPresetWarpVertexShader()
                              : MilkdropStaticShaders::Get()->GetPresetCompVertexShader();
 +    // The translator also emits discard for HLSL clip(). Keep the destination
 +    // intact if any path might leave pixels unwritten, including cached GLSL.
 +    m_writesAllPixels = glsl.find("discard") == std::string::npos;
++    // An offset scanout viewport can round UVs across nearest-texel ties.
++    const auto pointSampled = [](const auto& descriptor) {
++        const auto sampler = descriptor.Sampler();
++        return sampler && sampler->FilterMode() == GL_NEAREST;
++    };
++    m_supportsDirectOutput = m_writesAllPixels &&
++        std::none_of(m_mainTextureDescriptors.begin(), m_mainTextureDescriptors.end(), pointSampled) &&
++        std::none_of(m_textureSamplerDescriptors.begin(), m_textureSamplerDescriptors.end(), pointSampled);
      m_samplesNative = false;
      if (presetState.renderContext.foldFlips)
      {
 --- a/src/libprojectM/MilkdropPreset/MilkdropShader.hpp
 +++ b/src/libprojectM/MilkdropPreset/MilkdropShader.hpp
-@@ -95,6 +95,7 @@
+@@ -95,6 +95,8 @@
       * @brief Returns whether the GLSL code was read from the pre-translated shader cache.
       * @return True if LoadTexturesAndCompile() used a cached GLSL file instead of translating.
       */
++    bool SupportsDirectOutput() const { return m_supportsDirectOutput; }
 +    bool WritesAllPixels() const { return m_writesAllPixels; }
      bool SamplesNative() const { return m_samplesNative; }
      auto LoadedFromCache() const -> bool;
  
-@@ -138,6 +139,7 @@
+@@ -138,6 +140,8 @@
      ShaderType m_type{ShaderType::WarpShader}; //!< Type of this shader.
      std::string m_fragmentShaderCode;          //!< The original preset fragment shader code.
      std::string m_preprocessedCode;            //!< The preprocessed preset shader code.
++    bool m_supportsDirectOutput{false};
 +    bool m_writesAllPixels{false};
      bool m_samplesNative{false};
      bool m_loadedFromCache{false};             //!< True if the GLSL code came from the shader cache.
