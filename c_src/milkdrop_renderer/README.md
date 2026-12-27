@@ -482,13 +482,14 @@ GLES3-only attachment and framebuffer operations remain guarded in projectM.
 Use the `:baseline` benchmark setting to compare the original path and
 delete the setting to restore the board default.
 
-The manual patch instructions below are for standalone development
-builds with `MILKDROP_OPTIMIZED=OFF`. A firmware source override
-must contain the unpatched fork with the bundled evaluator initialized.
+For a normal firmware build, leave `MILKDROP_PROJECTM_SOURCE_DIR` unset.
+To use a local fork, supply an **unpatched** checkout with the bundled
+evaluator initialized. CMake applies the patch series to a build-directory
+copy even when a local checkout is supplied. Manually applying a patch from this
+series to the checkout would make CMake apply it twice.
 
-To build against a local fork checkout instead of the pin:
-
-```
+```sh
+git -C /workspaces/projectm submodule update --init vendor/projectm-eval
 MILKDROP_PROJECTM_SOURCE_DIR=/workspaces/projectm mise run firmware -- rpi3
 ```
 
@@ -532,34 +533,30 @@ stream.
 
 ## HDMI baseline and output-copy experiment
 
-Both paths use the normal display handover and existing cost guard. Firmware enables the full pipeline described above. The baseline works with the pinned
-fork. The experiment needs [borrow-output.patch](borrow-output.patch)
-against that same revision. Apply it to a **separate** checkout with
-`vendor/projectm-eval` initialized. From the proxy repository root run
+Use the same firmware binary for both trials. The build already includes
+[borrowed output](borrow-output.patch) and the later optimizations.
+Select the paths at runtime using the benchmark settings below.
+Both use the normal display handover and existing cost guard.
 
-```sh
-git -C "$MILKDROP_PROJECTM_SOURCE_DIR" apply --check "$PWD/c_src/milkdrop_renderer/borrow-output.patch"
-git -C "$MILKDROP_PROJECTM_SOURCE_DIR" apply "$PWD/c_src/milkdrop_renderer/borrow-output.patch"
-```
-
-Export `MILKDROP_PROJECTM_SOURCE_DIR` as the absolute path to that checkout
-for the firmware build described above. Use the same patched binary for
-both trials. The experiment skips the final projectM copy by sampling its
+The experiment skips the final projectM copy by sampling its
 output immediately in the existing GL upscaler. The preset keeps ownership.
 Transitions, active user sprites and sentinel checks still use the internal
 FBO. Requesting the experiment on an unpatched build fails at startup.
 
-For an off-device correctness check with Mesa, run the following twice,
-once with `gles2=ON` and once with `gles2=OFF`.
+For an off-device correctness check with Mesa, run this from the repository
+root. Set `MILKDROP_PROJECTM_SOURCE_DIR` to the absolute path of the same
+unpatched checkout described above. The standalone build needs
+`MILKDROP_OPTIMIZED=ON` to apply the firmware patch series.
 
 ```sh
-gles2=ON
-build=$(mktemp -d)
-cmake -S c_src/milkdrop_renderer -B "$build" -DMILKDROP_GLES2="$gles2" \
-  -DFETCHCONTENT_SOURCE_DIR_PROJECTM="$MILKDROP_PROJECTM_SOURCE_DIR" \
-  -DMILKDROP_BORROW_TEST=ON
-cmake --build "$build" --target milkdrop_borrow_test -j4
-EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 "$build/milkdrop_borrow_test"
+for gles2 in ON OFF; do
+  build=$(mktemp -d)
+  cmake -S c_src/milkdrop_renderer -B "$build" -DMILKDROP_GLES2="$gles2" \
+    -DFETCHCONTENT_SOURCE_DIR_PROJECTM="${MILKDROP_PROJECTM_SOURCE_DIR:?Set the unpatched projectM checkout path}" \
+    -DMILKDROP_OPTIMIZED=ON -DMILKDROP_BORROW_TEST=ON -DCMAKE_BUILD_TYPE=Release
+  cmake --build "$build" --target milkdrop_borrow_test -j4
+  EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 "$build/milkdrop_borrow_test"
+done
 ```
 
 For HDMI trials on a test device, set the variant in IEx before entering
@@ -593,14 +590,7 @@ upscaling and checks transition fallback. It cannot measure HDMI performance.
 
 ### Feedback and display scaling trials
 
-Apply [feedback.patch](feedback.patch) **after** the borrowed output patch
-in the same local projectM checkout, then rebuild the renderer.
-
-```sh
-git -C "$MILKDROP_PROJECTM_SOURCE_DIR" apply --check "$PWD/c_src/milkdrop_renderer/feedback.patch"
-git -C "$MILKDROP_PROJECTM_SOURCE_DIR" apply "$PWD/c_src/milkdrop_renderer/feedback.patch"
-```
-
+[Feedback optimizations](feedback.patch) are selected by a bit mask.
 The renderer accepts `--feedback-options N` with the following additive bits.
 Zero keeps the original feedback passes. Any explicit value enables stats.
 
@@ -620,7 +610,7 @@ scaling for the rest of that take. The next full-size submission restores
 the whole source rectangle. Check `scaled_flips` against `frames` in stats
 to confirm hardware use. Each queued frame retains its own source size.
 
-On firmware with both patches, the `:milkdrop_benchmark` application setting
+The `:milkdrop_benchmark` application setting
 accepts `:feedback` for borrowed output plus all three bits and `:plane_scale`
 for the same configuration plus hardware scaling. Neither is a default.
 The optional EGL test now also compares feedback-dependent pixels and a
@@ -628,13 +618,7 @@ preset enabling motion vectors after startup, individually and combined.
 
 ### Direct composite and adaptive mesh trials
 
-Apply [direct-output.patch](direct-output.patch) after the two patches
-above in the local projectM checkout. Rebuild with the same source override.
-
-```sh
-git -C "$MILKDROP_PROJECTM_SOURCE_DIR" apply --check "$PWD/c_src/milkdrop_renderer/direct-output.patch"
-git -C "$MILKDROP_PROJECTM_SOURCE_DIR" apply "$PWD/c_src/milkdrop_renderer/direct-output.patch"
-```
+[Direct output](direct-output.patch) adds two runtime options.
 
 * `--direct-output` enables the plane scaling and borrowed output trials.
   When the internal size matches the screen or has passed the plane test,
@@ -670,7 +654,7 @@ that a blend falls back. Physical panel image quality still needs review.
 
 For a Pi 4 high-refresh session, set
 `Application.put_env(:universal_proxy, :milkdrop_benchmark, :high_refresh)`
-before entering MilkDrop on the patched firmware. This adds
+before entering MilkDrop. This adds
 `--high-refresh` to the adaptive configuration. When the active refresh
 is at least 99 Hz, the renderer uses GLES3, the ladder matches the Pi 4
 default and no interval was specified, it tries 960×540 and then 768×432
@@ -699,7 +683,7 @@ path remains available, with GL scaling if the plane cannot scale.
 
 ### Refresh-aware pacing trial
 
-On the patched build, set
+Set
 `Application.put_env(:universal_proxy, :milkdrop_benchmark, :refresh_aware)`
 before starting MilkDrop. Compare with `:high_refresh` using the same
 preset and HDMI timing. Both include the adaptive mesh, direct output
@@ -798,14 +782,7 @@ cache and existing preset settings.
 
 ### Fold texture flips into sampling
 
-Apply [folded-flips.patch](folded-flips.patch) after the borrowed output,
-feedback and direct output patches. Use a clean build so that both
-embedded default warp shaders are regenerated.
-
-```sh
-git -C "$MILKDROP_PROJECTM_SOURCE_DIR" apply --check "$PWD/c_src/milkdrop_renderer/folded-flips.patch"
-git -C "$MILKDROP_PROJECTM_SOURCE_DIR" apply "$PWD/c_src/milkdrop_renderer/folded-flips.patch"
-```
+The [folded flips patch](folded-flips.patch) also modifies the embedded default warp shaders.
 
 Feedback bit 8 enables this trial. Compare mask 15 with mask 7, or
 `:folded_flips` with `:fast_selection` in the application benchmark
@@ -829,15 +806,7 @@ shader error during warm-up.
 
 ### Skip tile loads before full overwrites
 
-Apply [tile-discard.patch](tile-discard.patch) after folded flips and
-rebuild projectM and the renderer with the same source override.
-
-```sh
-git -C "$MILKDROP_PROJECTM_SOURCE_DIR" apply --check "$PWD/c_src/milkdrop_renderer/tile-discard.patch"
-git -C "$MILKDROP_PROJECTM_SOURCE_DIR" apply "$PWD/c_src/milkdrop_renderer/tile-discard.patch"
-```
-
-Feedback bit 16 clears the internal destination before full warp and
+[Feedback bit 16](tile-discard.patch) clears the internal destination before full warp and
 composite draws so tile GPUs can skip loading its previous contents.
 The feedback source is a separate texture. On GLES3 the direct path
 invalidates the default framebuffer before drawing the scanout crop.
@@ -853,14 +822,8 @@ with `:folded_flips` in the application benchmark setting. Firmware includes til
 
 ### Per-vertex arithmetic trial
 
-Apply [mesh-arithmetic.patch](mesh-arithmetic.patch) after tile discard.
-This uses the internal tree representation of the pinned, bundled
-projectM-eval. The renderer build already selects that dependency.
-
-```sh
-git -C "$MILKDROP_PROJECTM_SOURCE_DIR" apply --check "$PWD/c_src/milkdrop_renderer/mesh-arithmetic.patch"
-git -C "$MILKDROP_PROJECTM_SOURCE_DIR" apply "$PWD/c_src/milkdrop_renderer/mesh-arithmetic.patch"
-```
+[Mesh arithmetic](mesh-arithmetic.patch) uses the internal tree representation
+of the pinned, bundled projectM-eval.
 
 Feedback bit 32 lowers straight-line per-vertex assignments to a list of
 operations once at preset load. Variables stay live. Each vertex still
