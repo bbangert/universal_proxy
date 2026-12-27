@@ -750,7 +750,10 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
       # once, as the last frame before the close (`connection.md` "Multiple
       # servers").
       {frames, {1000, _reason}, _peer} = Peer.await_close!(peer)
-      assert List.last(frames) == {:json, "pair/abort", %{"reason" => "concurrent_attempt"}}
+
+      assert List.last(frames) ==
+               {:json, "pair/abort", %{"reason" => "concurrent_attempt", "pairing_index" => 1}}
+
       assert pair_abort_reasons(frames) == ["concurrent_attempt"]
       assert Enum.all?(Enum.drop(frames, -1), &(time?(&1) or pending?(&1)))
 
@@ -833,7 +836,10 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
       # abort is followed by `concurrent_attempt` as the last frame before the
       # close. Anything else it heard is the liveness probe's `client/time`.
       {frames, {1000, _reason}, _peer} = Peer.await_close!(peer)
-      assert List.last(frames) == {:json, "pair/abort", %{"reason" => "concurrent_attempt"}}
+
+      assert List.last(frames) ==
+               {:json, "pair/abort", %{"reason" => "concurrent_attempt", "pairing_index" => 1}}
+
       assert pair_abort_reasons(frames) == ["attempt_timeout", "concurrent_attempt"]
       assert frames |> Enum.reject(&time?/1) |> length() == 2
 
@@ -962,7 +968,10 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
       assert_receive {:source_event, @key, :connected}, 2_000
 
       {frames, {1000, _reason}, _peer} = Peer.await_close!(peer)
-      assert List.last(frames) == {:json, "pair/abort", %{"reason" => "concurrent_attempt"}}
+
+      assert List.last(frames) ==
+               {:json, "pair/abort", %{"reason" => "concurrent_attempt", "pairing_index" => 1}}
+
       assert pair_abort_reasons(frames) == ["user_cancelled", "concurrent_attempt"]
       assert frames |> Enum.reject(&(time?(&1) or pending?(&1))) |> length() == 2
     end
@@ -2395,6 +2404,23 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
       assert Enum.find(records, &(&1.server_id == Peer.default_server_id())).psk == long_term
       assert Enum.any?(records, &(&1.server_id == other))
       assert Source.status(source) == :awaiting_rehandshake
+    end
+
+    test "refused offers advance the index without claiming the pairing activity", ctx do
+      {source, port} = start_source!(ctx)
+      {_hello, peer} = connect_hello!(port)
+      peer = Peer.activate!(peer, roles: [], activities: [])
+
+      for index <- 1..2, reduce: peer do
+        peer ->
+          peer =
+            Peer.activate!(peer, roles: [], activities: ["pairing"], pairing: @psk_pairing_params)
+
+          {abort, peer} = Peer.await_json!(peer, "pair/abort")
+          assert abort == %{"reason" => "method_not_supported", "pairing_index" => index}
+          assert :sys.get_state(source).conn.activities == []
+          peer
+      end
     end
 
     test "pairing_psk on a Sentinel session is method_not_supported", ctx do

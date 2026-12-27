@@ -1397,7 +1397,7 @@ defmodule UniversalProxy.Audio.Input.Source do
   # or after our own abort, has no effect (`pairing.md` `pair/abort`).
   defp displace_incumbent(state, reason) do
     if displaced_pairing?(state.conn) do
-      case send_json(state, Wire.encode_pair_abort(:concurrent_attempt)) do
+      case send_json(state, Wire.encode_pair_abort(:concurrent_attempt, state.pairing_index)) do
         :ok ->
           :ok
 
@@ -2095,7 +2095,9 @@ defmodule UniversalProxy.Audio.Input.Source do
     roles = roles || []
     pairing? = :pairing in activities
     state = if pairing?, do: state, else: leave_pairing(state)
-    state = put_in(state.conn.activities, activities)
+    # A refused offer counts toward the index but leaves the last applied
+    # activation intact. It still supersedes any outstanding attempt.
+    state = if pairing?, do: state, else: put_in(state.conn.activities, activities)
 
     cond do
       # Not an allowed activity set for any key we hold: one we don't know, or
@@ -2113,7 +2115,7 @@ defmodule UniversalProxy.Audio.Input.Source do
         goodbye(state, :pairing_required)
 
       pairing? ->
-        pairing_offer(state, payload.pairing)
+        pairing_offer(state, payload.pairing, activities)
 
       # An idle `server/activate`: no role, no pairing. This is MA's steady
       # state before the operator acts (it dials every discovered source and
@@ -2215,9 +2217,9 @@ defmodule UniversalProxy.Audio.Input.Source do
   # handshake), whether or not we open the attempt. The method must be one we
   # offer, and `pairing_psk` exactly when the session is keyed by our pairing
   # PSK; anything else is answered with `pair/abort` `method_not_supported`.
-  defp pairing_offer(state, params) do
+  defp pairing_offer(state, params, activities) do
     state = %{
-      discard_pairing(state)
+      cancel_consent_wait_timer(discard_pairing(state))
       | fsm: :pairing_required,
         last_pairing_params: params,
         pairing_index: state.pairing_index + 1
@@ -2226,11 +2228,11 @@ defmodule UniversalProxy.Audio.Input.Source do
     case offered_method(state, params) do
       :pairing_psk ->
         # Holding the token is the operator's authorization: no consent hold.
-        start_pairing(state, params)
+        start_pairing(put_in(state.conn.activities, activities), params)
 
       :dynamic_pairing_code ->
         notify(state, {:pairing_required, params})
-        maybe_start_pairing(state, params)
+        maybe_start_pairing(put_in(state.conn.activities, activities), params)
 
       :unsupported ->
         refuse_method(state, params)
@@ -2335,7 +2337,7 @@ defmodule UniversalProxy.Audio.Input.Source do
     Logger.info("Audio.Input.Source #{inspect(state.key)} pairing offer expired without consent")
 
     state = cancel_consent_wait_timer(state)
-    _ = send_json(state, Wire.encode_pair_abort(:user_cancelled))
+    _ = send_json(state, Wire.encode_pair_abort(:user_cancelled, state.pairing_index))
     state = %{note_own_abort(state) | fsm: :awaiting_activate, last_pairing_params: nil}
     notify(state, :pairing_declined)
     state
@@ -2502,7 +2504,7 @@ defmodule UniversalProxy.Audio.Input.Source do
   defp end_attempt_by_operator(state), do: state
 
   defp abort_held_offer(state) do
-    case send_json(state, Wire.encode_pair_abort(:user_cancelled)) do
+    case send_json(state, Wire.encode_pair_abort(:user_cancelled, state.pairing_index)) do
       :ok ->
         state
         |> cancel_consent_wait_timer()
@@ -2538,7 +2540,7 @@ defmodule UniversalProxy.Audio.Input.Source do
   # PSK disallows: the spec's answer is `pair/abort` with
   # `method_not_supported`, leaving the connection open.
   defp refuse_method(state, params) do
-    case send_json(state, Wire.encode_pair_abort(:method_not_supported)) do
+    case send_json(state, Wire.encode_pair_abort(:method_not_supported, state.pairing_index)) do
       :ok ->
         reason = {:unsupported_method, pairing_method(params)}
         {:ok, state |> note_own_abort() |> pairing_failed(reason)}
@@ -2666,7 +2668,7 @@ defmodule UniversalProxy.Audio.Input.Source do
             "(#{inspect(reason)}); aborting to force a fresh handshake"
         )
 
-        _ = send_json(state, Wire.encode_pair_abort(:user_cancelled))
+        _ = send_json(state, Wire.encode_pair_abort(:user_cancelled, state.pairing_index))
         {:error, {:persist_failed, reason}, discard_pairing(state)}
     end
   end

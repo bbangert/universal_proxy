@@ -1575,10 +1575,14 @@ defmodule UniversalProxy.Sendspin.Wire do
           | :pairing_code_mismatch
           | :user_cancelled
 
-  @doc "Encode `pair/abort`. Either side may send this — it aborts a pairing attempt, started or not."
-  @spec encode_pair_abort(pair_abort_reason()) :: binary()
-  def encode_pair_abort(reason) when is_atom(reason) do
-    encode_message("pair/abort", %{"reason" => encode_pair_abort_reason(reason)})
+  @doc "Encode a client abort with the index of the offer it answers."
+  @spec encode_pair_abort(pair_abort_reason(), non_neg_integer()) :: binary()
+  def encode_pair_abort(reason, index)
+      when is_atom(reason) and is_integer(index) and index >= 0 do
+    encode_message("pair/abort", %{
+      "reason" => encode_pair_abort_reason(reason),
+      "pairing_index" => index
+    })
   end
 
   @doc """

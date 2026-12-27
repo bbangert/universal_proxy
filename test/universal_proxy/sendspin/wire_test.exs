@@ -1294,7 +1294,8 @@ defmodule UniversalProxy.Sendspin.WireTest do
             :pairing_code_mismatch,
             :user_cancelled
           ] do
-        text = Wire.encode_pair_abort(reason)
+        text = Wire.encode_pair_abort(reason, 3)
+        assert Jason.decode!(text)["payload"]["pairing_index"] == 3
         assert {:ok, %{reason: ^reason}} = Wire.decode_pair_abort(text)
       end
     end
