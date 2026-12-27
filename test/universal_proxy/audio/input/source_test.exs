@@ -2307,6 +2307,17 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
   end
 
   describe "activities" do
+    test "repeating an advertised role is valid on activation and reaffirmation", ctx do
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx)
+      peer = port |> Peer.connect!(psk: psk) |> Peer.handshake!() |> Peer.hello!()
+      {_hello, peer} = Peer.await_json!(peer, "client/hello")
+      roles = ["source@v1", "source@v1"]
+      {_state, peer} = peer |> Peer.activate!(roles: roles) |> Peer.await_client_state!()
+      _peer = peer |> Peer.activate!(roles: roles) |> Peer.barrier!(source)
+      assert Source.status(source) == :ready
+    end
+
     test "a mixed activation containing an unadvertised role is unauthorized", ctx do
       psk = pair!(ctx)
       {_source, port} = start_source!(ctx)

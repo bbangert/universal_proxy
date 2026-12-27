@@ -974,6 +974,7 @@ defmodule UniversalProxy.Sendspin.Wire do
          {:ok, active_roles} <- parse_optional_string_list(payload, "active_roles"),
          :ok <- unique_activities(activities),
          {:ok, pairing} <- activation_pairing(payload, activities) do
+      active_roles = if active_roles, do: Enum.uniq(active_roles)
       {:ok, %{activities: activities, active_roles: active_roles, pairing: pairing}}
     end
   end
