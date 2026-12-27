@@ -66,7 +66,10 @@ jobs:
       # serving plain http on port 80 with no TLS terminator (no certificate
       # it could present for universal_proxy.local / a bare IP); force_ssl
       # would redirect the web UI to a listener that doesn't exist.
-      - run: mix sobelow --private --skip --exit --threshold medium --ignore Config.HTTPS
+      # `--exit medium` (not bare `--exit`): since Sobelow 0.20 `--threshold`
+      # only filters the display and bare `--exit` means `low`, so the exit
+      # level must be explicit to keep failing on medium/high findings only.
+      - run: mix sobelow --private --skip --exit medium --threshold medium --ignore Config.HTTPS
 
   credo:
     name: Credo
