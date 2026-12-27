@@ -24,6 +24,10 @@ class FramePacer {
 public:
     FramePacer(double refresh_hz, int interval);
 
+    static bool late_flip(int64_t dt, int64_t period, int interval) {
+        return dt > interval * period + period / 2;
+    }
+
     int64_t period_us() const { return period_us_; }
     int interval() const { return interval_; }
     void set_interval(int interval) { interval_ = interval < 1 ? 1 : interval; }

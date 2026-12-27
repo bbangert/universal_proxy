@@ -1,0 +1,366 @@
+--- a/src/api/include/projectM-4/render_opengl.h
++++ b/src/api/include/projectM-4/render_opengl.h
+@@ -54,9 +54,12 @@
+ PROJECTM_EXPORT uint32_t projectm_render_trial(projectm_handle instance, uint32_t fallback,
+     uint32_t destination, int y, int* direct, double* mesh_ms, int* adaptable);
+ 
++#define PROJECTM_HAS_FOLDED_FLIPS 1
++PROJECTM_EXPORT uint32_t projectm_flip_draws(projectm_handle instance);
++
+ #define PROJECTM_HAS_FEEDBACK_OPTIONS 1
+ /** Set before loading presets. Bits: 1 cache flip, 2 omit unused vector map,
+- * 4 retain static mesh data. Zero preserves the original pipeline. */
++ * 4 retain static mesh data, 8 fold Y flips into sampling. Zero preserves the original pipeline. */
+ PROJECTM_EXPORT void projectm_set_feedback_options(projectm_handle instance, uint32_t options);
+ 
+ #define PROJECTM_HAS_BORROWED_OUTPUT 1
+--- a/src/libprojectM/MilkdropPreset/CustomShape.cpp
++++ b/src/libprojectM/MilkdropPreset/CustomShape.cpp
+@@ -155,6 +155,7 @@
+             shader->SetUniformInt("texture_sampler", 0);
+ 
+             // Textured shape, either main texture or texture from "image" key
++            bool mainImage = true;
+             auto textureAspectY = m_presetState.renderContext.aspectY;
+             if (m_image.empty())
+             {
+@@ -166,6 +167,7 @@
+                 auto desc = m_presetState.renderContext.textureManager->GetTexture(m_image);
+                 if (!desc.Empty())
+                 {
++                    mainImage = false;
+                     desc.Bind(0, *shader);
+                     textureAspectY = 1.0f;
+                 }
+@@ -193,6 +195,8 @@
+                                              1.0f - (0.5f - 0.5f * sinf(angle) / static_cast<float>(*m_perFrameContext.tex_zoom))); // Vertical flip required!
+             }
+ 
++            if (mainImage && m_presetState.nativeWarp)
++                for (int i = 1; i <= sides; ++i) uvs[i].SetV(1.0f - uvs[i].V());
+             uvs[sides + 1] = uvs[1];
+         }
+         else
+--- a/src/libprojectM/MilkdropPreset/MilkdropPreset.cpp
++++ b/src/libprojectM/MilkdropPreset/MilkdropPreset.cpp
+@@ -210,14 +210,19 @@
+ #endif
+     }
+ 
+-    // y-flip the previous frame and assign the flipped texture as "main"
+-    // A visible vector draw modifies the feedback source before the warp.
+-    if (!m_flipValid || m_isFirstFrame || !(*m_perFrameContext.mv_a < 0.0001f))
+-    {
+-        m_flipTexture.Draw(*renderContext.shaderCache, m_framebuffer.GetColorAttachmentTexture(m_previousFrameBuffer, 0), nullptr, true, false);
++    // Motion vectors have already modified the feedback source.
++    const auto* warp = m_perPixelMesh.WarpShader();
++    m_state.nativeWarp = warp ? warp->SamplesNative() : renderContext.foldFlips;
++    if (!m_state.nativeWarp)
++    {
++        if (!m_flipValid || m_isFirstFrame || !(*m_perFrameContext.mv_a < 0.0001f))
++        {
++            if (renderContext.flipDraws) ++*renderContext.flipDraws;
++            m_flipTexture.Draw(*renderContext.shaderCache, m_framebuffer.GetColorAttachmentTexture(m_previousFrameBuffer, 0), nullptr, true, false);
++        }
++        m_state.mainTexture = m_flipTexture.Texture();
+     }
+     m_flipValid = false;
+-    m_state.mainTexture = m_flipTexture.Texture();
+ 
+     // We now draw to the current framebuffer.
+     m_framebuffer.Bind(m_currentFrameBuffer);
+@@ -262,9 +267,18 @@
+     }
+     m_border.Draw(m_perFrameContext);
+ 
+-    // y-flip the image for final compositing again
+-    m_flipTexture.Draw(*renderContext.shaderCache, m_framebuffer.GetColorAttachmentTexture(m_currentFrameBuffer, 0), nullptr, true, false);
+-    m_state.mainTexture = m_flipTexture.Texture();
++    const auto* composite = m_finalComposite.CompositeShader();
++    const bool nativeComposite = composite ? composite->SamplesNative() : renderContext.foldFlips;
++    if (nativeComposite)
++    {
++        m_state.mainTexture = m_framebuffer.GetColorAttachmentTexture(m_currentFrameBuffer, 0);
++    }
++    else
++    {
++        if (renderContext.flipDraws) ++*renderContext.flipDraws;
++        m_flipTexture.Draw(*renderContext.shaderCache, m_framebuffer.GetColorAttachmentTexture(m_currentFrameBuffer, 0), nullptr, true, false);
++        m_state.mainTexture = m_flipTexture.Texture();
++    }
+ 
+     // We no longer need the previous frame image, use it to render the final composite.
+     auto* trial = renderContext.trial;
+@@ -288,15 +302,16 @@
+ 
+     m_finalComposite.Draw(m_state, m_perFrameContext);
+ 
+-    if (!m_finalComposite.HasCompositeShader())
+-    {
++    if (!nativeComposite && !m_finalComposite.HasCompositeShader())
++    {
++        if (renderContext.flipDraws) ++*renderContext.flipDraws;
+         // Flip texture again in "previous" framebuffer as old-school effects are still upside down.
+         m_flipTexture.Draw(*renderContext.shaderCache, m_framebuffer.GetColorAttachmentTexture(m_previousFrameBuffer, 0), m_framebuffer, m_previousFrameBuffer, true, false);
+     }
+ 
+     // Classic compositing swaps out the scratch texture. A warm-up draw
+     // only covers a scissored pixel and must never seed the cache.
+-    m_flipValid = renderContext.cacheFlip && !m_state.warmUpFrame && m_finalComposite.HasCompositeShader();
++    m_flipValid = !nativeComposite && renderContext.cacheFlip && !m_state.warmUpFrame && m_finalComposite.HasCompositeShader();
+ 
+     // Swap framebuffer IDs for the next frame.
+     std::swap(m_currentFrameBuffer, m_previousFrameBuffer);
+--- a/src/libprojectM/MilkdropPreset/MilkdropShader.cpp
++++ b/src/libprojectM/MilkdropPreset/MilkdropShader.cpp
+@@ -398,6 +398,55 @@
+     return static_cast<BlurTexture::BlurLevel>(m_samplers.blurLevel);
+ }
+ 
++// Transform the final GLSL in memory, including cached translations.
++// Only change direct, filtered reads of main. Preserve arbitrary UV
++// arithmetic, other textures, blur and the motion-vector coordinates.
++static bool FoldMainSamples(std::string& source, const std::set<std::string>& names)
++{
++#ifdef USE_GLES2
++    const std::string sample = "texture2D";
++#else
++    const std::string sample = "texture";
++#endif
++    const std::string helper = "pmNativeMain";
++    if (source.find(helper) != std::string::npos) return false;
++    bool used = false;
++    for (const auto& name : names)
++    {
++        if (PresetShaderTranslator::ClassifySampler(name).kind != PresetShaderTranslator::SamplerKind::Main) continue;
++        const auto id = "sampler_" + name;
++        const std::string decl = "uniform sampler2D ";
++        const auto call = sample + "(";
++        size_t pos = 0;
++        while ((pos = source.find(id, pos)) != std::string::npos)
++        {
++            const auto end = pos + id.size();
++            if (pos >= decl.size() && source.compare(pos - decl.size(), decl.size(), decl) == 0 &&
++                source[end] == ';')
++            {
++                pos = end;
++                continue;
++            }
++            // Point sampling has different tie-breaking at texel edges.
++            const auto lower = Utils::ToLower(name);
++            if ((lower != "main" && lower != "fw_main" && lower != "fc_main") ||
++                pos < call.size() || source.compare(pos - call.size(), call.size(), call) != 0 ||
++                source[end] != ',') return false;
++            source.replace(pos - call.size(), sample.size(), helper);
++            pos = end + helper.size() - sample.size();
++            used = true;
++        }
++    }
++    if (used)
++    {
++        const auto at = source.find("uniform sampler2D ");
++        if (at == std::string::npos) return false;
++        source.insert(at, "vec4 " + helper + "(sampler2D s, vec2 uv) { return " + sample +
++                          "(s, vec2(uv.x, 1.0 - uv.y)); }\n");
++    }
++    return true;
++}
++
+ void MilkdropShader::TranspileHLSLShader(const PresetState& presetState, const std::string& program)
+ {
+     // Collect unique samplers and texsize uniforms
+@@ -432,16 +481,28 @@
+         glsl = PresetShaderTranslator::TranslateToGlsl(Stage(), target, program, declarations);
+     }
+ 
+-    // Now we have GLSL source for the preset shader program (hopefully it's valid!)
+-    // Compile the preset shader fragment shader with the standard vertex shader and cross our fingers.
+-    if (m_type == ShaderType::WarpShader)
+-    {
+-        m_shader.CompileProgram(MilkdropStaticShaders::Get()->GetPresetWarpVertexShader(), glsl);
+-    }
+-    else
+-    {
+-        m_shader.CompileProgram(MilkdropStaticShaders::Get()->GetPresetCompVertexShader(), glsl);
+-    }
++    const auto vertex = m_type == ShaderType::WarpShader
++                            ? MilkdropStaticShaders::Get()->GetPresetWarpVertexShader()
++                            : MilkdropStaticShaders::Get()->GetPresetCompVertexShader();
++    m_samplesNative = false;
++    if (presetState.renderContext.foldFlips)
++    {
++        auto native = glsl;
++        if (FoldMainSamples(native, m_samplers.names))
++        {
++            try
++            {
++                m_shader.CompileProgram(vertex, native);
++                m_samplesNative = true;
++                return;
++            }
++            catch (const Renderer::ShaderException&)
++            {
++                // The driver's compiler rejected the variant. Retry the original.
++            }
++        }
++    }
++    m_shader.CompileProgram(vertex, glsl);
+ }
+ 
+ void MilkdropShader::UpdateMaxBlurLevel(BlurTexture::BlurLevel requestedLevel)
+--- a/src/libprojectM/MilkdropPreset/MilkdropShader.hpp
++++ b/src/libprojectM/MilkdropPreset/MilkdropShader.hpp
+@@ -95,6 +95,7 @@
+      * @brief Returns whether the GLSL code was read from the pre-translated shader cache.
+      * @return True if LoadTexturesAndCompile() used a cached GLSL file instead of translating.
+      */
++    bool SamplesNative() const { return m_samplesNative; }
+     auto LoadedFromCache() const -> bool;
+ 
+ private:
+@@ -137,6 +138,7 @@
+     ShaderType m_type{ShaderType::WarpShader}; //!< Type of this shader.
+     std::string m_fragmentShaderCode;          //!< The original preset fragment shader code.
+     std::string m_preprocessedCode;            //!< The preprocessed preset shader code.
++    bool m_samplesNative{false};
+     bool m_loadedFromCache{false};             //!< True if the GLSL code came from the shader cache.
+ 
+     PresetShaderTranslator::SamplerReferences m_samplers;                      //!< All sampler names referenced in the shader code and the blur level.
+--- a/src/libprojectM/MilkdropPreset/PerPixelMesh.cpp
++++ b/src/libprojectM/MilkdropPreset/PerPixelMesh.cpp
+@@ -382,6 +382,7 @@
+         perPixelMeshShader->Bind();
+         perPixelMeshShader->SetUniformMat4x4("vertex_transformation", PresetState::orthogonalProjection);
+         perPixelMeshShader->SetUniformInt("texture_sampler", 0);
++        perPixelMeshShader->SetUniformInt("native_main", presetState.nativeWarp);
+         perPixelMeshShader->SetUniformFloat4("aspect", {presetState.renderContext.aspectX,
+                                                         presetState.renderContext.aspectY,
+                                                         presetState.renderContext.invAspectX,
+--- a/src/libprojectM/MilkdropPreset/PresetState.hpp
++++ b/src/libprojectM/MilkdropPreset/PresetState.hpp
+@@ -156,6 +156,7 @@
+     std::weak_ptr<Renderer::Shader> untexturedShader; //!< Shader used to draw untextured primitives, e.g. waveforms.
+     std::weak_ptr<Renderer::Shader> texturedShader;   //!< Shader used to draw textured primitives, e.g. textured shapes and the warp mesh.
+ 
++    bool nativeWarp{false};
+     std::weak_ptr<Renderer::Texture> mainTexture; //!< A weak reference to the main texture in the preset framebuffer.
+     BlurTexture blurTexture;                      //!< The blur textures used in this preset. Contents depend on the shader code using GetBlurX().
+ 
+--- a/src/libprojectM/MilkdropPreset/Shaders/PresetWarpFragmentShaderGlsl100.frag
++++ b/src/libprojectM/MilkdropPreset/Shaders/PresetWarpFragmentShaderGlsl100.frag
+@@ -5,9 +5,10 @@
+ varying vec2 frag_TEXCOORD1;
+ 
+ uniform sampler2D texture_sampler;
++uniform bool native_main;
+ 
+ void main() {
+     // Main image. The GLES 2 backend has a single color output, so the motion vector u/v coords
+     // are not written here.
+-    gl_FragColor = frag_COLOR * texture2D(texture_sampler, frag_TEXCOORD0.xy);
++    gl_FragColor = frag_COLOR * texture2D(texture_sampler, native_main ? vec2(frag_TEXCOORD0.x, 1.0 - frag_TEXCOORD0.y) : frag_TEXCOORD0.xy);
+ }
+--- a/src/libprojectM/MilkdropPreset/Shaders/PresetWarpFragmentShaderGlsl330.frag
++++ b/src/libprojectM/MilkdropPreset/Shaders/PresetWarpFragmentShaderGlsl330.frag
+@@ -5,13 +5,14 @@
+ in vec2 frag_TEXCOORD1;
+ 
+ uniform sampler2D texture_sampler;
++uniform bool native_main;
+ 
+ layout(location = 0) out vec4 color;
+ layout(location = 1) out vec2 texCoords;
+ 
+ void main() {
+     // Main image
+-    color = frag_COLOR * texture(texture_sampler, frag_TEXCOORD0.xy);
++    color = frag_COLOR * texture(texture_sampler, native_main ? vec2(frag_TEXCOORD0.x, 1.0 - frag_TEXCOORD0.y) : frag_TEXCOORD0.xy);
+     // Motion vector grid u/v coords for the next frame
+     texCoords = frag_TEXCOORD0.xy;
+ }
+--- a/src/libprojectM/MilkdropPreset/VideoEcho.cpp
++++ b/src/libprojectM/MilkdropPreset/VideoEcho.cpp
+@@ -28,6 +28,9 @@
+         aspectMultX = 1.0f / aspect;
+     }
+ 
++    // Reflect the output geometry as well as the source UVs. Keep corner
++    // colours attached to their original vertices, including echo redraws.
++    if (m_presetState.renderContext.foldFlips) aspectMultY = -aspectMultY;
+     float const fOnePlusInvWidth = 1.0f + 1.0f / static_cast<float>(m_presetState.renderContext.viewportSizeX);
+     float const fOnePlusInvHeight = 1.0f + 1.0f / static_cast<float>(m_presetState.renderContext.viewportSizeY);
+     m_echoMesh.Vertices().Set({{-fOnePlusInvWidth * aspectMultX, fOnePlusInvHeight * aspectMultY},
+@@ -126,6 +129,9 @@
+             }
+         }
+ 
++        if (m_presetState.renderContext.foldFlips)
++            for (int i = 0; i < 4; ++i) m_echoMesh.UVs()[i].SetV(1.0f - m_echoMesh.UVs()[i].V());
++
+         float const mix = (pass == 1) ? videoEchoAlpha : 1.0f - videoEchoAlpha;
+         for (int vertex = 0; vertex < 4; vertex++)
+         {
+@@ -185,6 +191,9 @@
+ 
+     Renderer::BlendMode::Set(true, Renderer::BlendMode::Function::One, Renderer::BlendMode::Function::Zero);
+ 
++    if (m_presetState.renderContext.foldFlips)
++        for (int i = 0; i < 4; ++i) m_echoMesh.UVs()[i].SetV(1.0f - m_echoMesh.UVs()[i].V());
++
+     auto const gammaAdj = m_presetState.gammaAdj;
+     int const redrawCount = static_cast<int>(gammaAdj - 0.0001f) + 1;
+ 
+--- a/src/libprojectM/ProjectM.cpp
++++ b/src/libprojectM/ProjectM.cpp
+@@ -920,6 +920,8 @@
+     ctx.progress = static_cast<float>(m_timeKeeper->PresetProgressA());
+     ctx.fps = static_cast<float>(m_targetFps);
+     ctx.frame = m_frameCount;
++    ctx.foldFlips = (m_feedbackOptions & 8) != 0;
++    ctx.flipDraws = &m_flipDraws;
+     ctx.cacheFlip = (m_feedbackOptions & 1) != 0;
+     ctx.omitUnusedVectors = (m_feedbackOptions & 2) != 0;
+     ctx.retainGeometry = (m_feedbackOptions & 4) != 0;
+--- a/src/libprojectM/ProjectM.hpp
++++ b/src/libprojectM/ProjectM.hpp
+@@ -171,6 +171,7 @@
+      */
+     void SetTextureLoadCallback(Renderer::TextureLoadCallback callback);
+ 
++    auto FlipDraws() const -> uint32_t { return m_flipDraws; }
+     void SetFeedbackOptions(uint32_t options) { m_feedbackOptions = options; }
+     void RenderFrame(uint32_t targetFramebufferObject = 0, uint32_t* borrowed = nullptr, Renderer::FrameTrial* trial = nullptr);
+ 
+@@ -442,6 +443,7 @@
+     Renderer::TextureLoadCallback m_textureLoadCallback; //!< Optional callback for loading textures from non-filesystem sources.
+ 
+     /** Timing information */
++    uint32_t m_flipDraws{0};
+     uint32_t m_feedbackOptions{0};
+     int m_frameCount{0}; //!< Rendered frame count since start
+ 
+--- a/src/libprojectM/ProjectMCWrapper.cpp
++++ b/src/libprojectM/ProjectMCWrapper.cpp
+@@ -399,6 +399,11 @@
+     return texture;
+ }
+ 
++uint32_t projectm_flip_draws(projectm_handle instance)
++{
++    return handle_to_instance(instance)->FlipDraws();
++}
++
+ void projectm_set_feedback_options(projectm_handle instance, uint32_t options)
+ {
+     handle_to_instance(instance)->SetFeedbackOptions(options);
+--- a/src/libprojectM/Renderer/RenderContext.hpp
++++ b/src/libprojectM/Renderer/RenderContext.hpp
+@@ -42,6 +42,8 @@
+     float invAspectY{1.0};     //!< Inverse Y aspect ratio.
+ 
+     FrameTrial* trial{nullptr};
++    bool foldFlips{false};
++    unsigned* flipDraws{nullptr};
+     bool cacheFlip{false};
+     bool omitUnusedVectors{false};
+     bool retainGeometry{false};

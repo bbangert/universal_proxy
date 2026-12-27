@@ -1,0 +1,281 @@
+--- a/src/api/include/projectM-4/render_opengl.h
++++ b/src/api/include/projectM-4/render_opengl.h
+@@ -48,6 +48,12 @@
+  */
+ PROJECTM_EXPORT void projectm_opengl_render_frame_fbo(projectm_handle instance, uint32_t framebuffer_object_id);
+ 
++#define PROJECTM_HAS_DIRECT_OUTPUT 1
++/** Render once. Negative y disables direct output. When direct is false,
++ * use the returned borrowed texture or the fallback FBO if zero. */
++PROJECTM_EXPORT uint32_t projectm_render_trial(projectm_handle instance, uint32_t fallback,
++    uint32_t destination, int y, int* direct, double* mesh_ms, int* adaptable);
++
+ #define PROJECTM_HAS_FEEDBACK_OPTIONS 1
+ /** Set before loading presets. Bits: 1 cache flip, 2 omit unused vector map,
+  * 4 retain static mesh data. Zero preserves the original pipeline. */
+--- a/src/libprojectM/MilkdropPreset/FinalComposite.cpp
++++ b/src/libprojectM/MilkdropPreset/FinalComposite.cpp
+@@ -149,6 +149,17 @@
+     Renderer::Shader::Unbind();
+ }
+ 
++// Reuse the last composite mesh and uniforms, including rand_frame.
++void FinalComposite::Replay(const PresetState& presetState)
++{
++    Renderer::BlendMode::SetBlendActive(false);
++    m_compositeShader->Shader().Bind();
++    m_compositeShader->BindTextures(presetState, nullptr);
++    m_compositeMesh.Draw();
++    Renderer::Mesh::Unbind();
++    Renderer::Shader::Unbind();
++}
++
+ auto FinalComposite::HasCompositeShader() const -> bool
+ {
+     return m_compositeShader != nullptr;
+--- a/src/libprojectM/MilkdropPreset/FinalComposite.hpp
++++ b/src/libprojectM/MilkdropPreset/FinalComposite.hpp
+@@ -53,6 +53,7 @@
+      * @brief Returns if the final composite is using a shader or classic filters.
+      * @return true if the final composite is done via a shader, false if not.
+      */
++    void Replay(const PresetState& presetState);
+     auto HasCompositeShader() const -> bool;
+ 
+ private:
+--- a/src/libprojectM/MilkdropPreset/MilkdropPreset.cpp
++++ b/src/libprojectM/MilkdropPreset/MilkdropPreset.cpp
+@@ -267,8 +267,24 @@
+     m_state.mainTexture = m_flipTexture.Texture();
+ 
+     // We no longer need the previous frame image, use it to render the final composite.
+-    m_framebuffer.BindRead(m_currentFrameBuffer);
+-    m_framebuffer.BindDraw(m_previousFrameBuffer);
++    auto* trial = renderContext.trial;
++    m_state.renderContext.trial = nullptr;
++    m_direct = trial && trial->y >= 0 && m_finalComposite.HasCompositeShader();
++    if (trial)
++    {
++        trial->direct = m_direct;
++        trial->adaptable = m_adaptable;
++    }
++    if (m_direct)
++    {
++        glBindFramebuffer(GL_FRAMEBUFFER, trial->destination);
++        glViewport(0, trial->y, renderContext.viewportSizeX, renderContext.viewportSizeY);
++    }
++    else
++    {
++        m_framebuffer.BindRead(m_currentFrameBuffer);
++        m_framebuffer.BindDraw(m_previousFrameBuffer);
++    }
+ 
+     m_finalComposite.Draw(m_state, m_perFrameContext);
+ 
+@@ -288,6 +304,16 @@
+     m_isFirstFrame = false;
+ }
+ 
++void MilkdropPreset::PrepareOutputTexture()
++{
++    if (!m_direct) return;
++    m_framebuffer.Bind(m_currentFrameBuffer);
++    glViewport(0, 0, m_framebuffer.Width(), m_framebuffer.Height());
++    m_finalComposite.Replay(m_state);
++    Renderer::Framebuffer::Unbind();
++    m_direct = false;
++}
++
+ auto MilkdropPreset::OutputTexture() const -> std::shared_ptr<Renderer::Texture>
+ {
+     // the composited image is always stored in the "current" framebuffer after a frame is rendered.
+@@ -379,6 +405,15 @@
+     // Load global init variables into the state
+     m_state.Initialize(parsedFile);
+ 
++    // Avoid changing the number of executions for shared/stateful expressions.
++    auto pixel = m_state.perPixelCode;
++    for (auto& c : pixel) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
++    auto frame = m_state.perFrameInitCode + "\n" + m_state.perFrameCode;
++    for (auto& c : frame) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
++    m_adaptable = frame.find("mesh") == std::string::npos && !pixel.empty() && pixel.find("reg") == std::string::npos &&
++                  pixel.find("megabuf") == std::string::npos && pixel.find("rand") == std::string::npos &&
++                  pixel.find("mesh") == std::string::npos && pixel.find('[') == std::string::npos;
++
+     // Register code context variables
+     m_perFrameContext.RegisterBuiltinVariables();
+     m_perPixelContext.RegisterBuiltinVariables();
+--- a/src/libprojectM/MilkdropPreset/MilkdropPreset.hpp
++++ b/src/libprojectM/MilkdropPreset/MilkdropPreset.hpp
+@@ -135,6 +135,9 @@
+ 
+     FinalComposite m_finalComposite; //!< Final composite shader or filters.
+ 
++    void PrepareOutputTexture() override;
++    bool m_direct{false};
++    bool m_adaptable{false};
+     bool m_flipValid{false};
+     bool m_isFirstFrame{true}; //!< Controls drawing the motion vectors starting with the second frame.
+ };
+--- a/src/libprojectM/MilkdropPreset/MilkdropShader.cpp
++++ b/src/libprojectM/MilkdropPreset/MilkdropShader.cpp
+@@ -286,6 +286,11 @@
+                                                     presetState.frameQVariables[i + 3]});
+     }
+ 
++    BindTextures(presetState, mainSamplerOverride);
++}
++
++void MilkdropShader::BindTextures(const PresetState& presetState, const Renderer::Sampler* mainSamplerOverride)
++{
+     // Bind all texture and sampler descriptors. This includes the main and blur textures.
+     for (auto& desc : m_mainTextureDescriptors)
+     {
+--- a/src/libprojectM/MilkdropPreset/MilkdropShader.hpp
++++ b/src/libprojectM/MilkdropPreset/MilkdropShader.hpp
+@@ -89,6 +89,7 @@
+      * @return The shader program wrapper.
+      */
+     auto Shader() -> Renderer::Shader&;
++    void BindTextures(const PresetState& presetState, const Renderer::Sampler* mainSamplerOverride);
+ 
+     /**
+      * @brief Returns whether the GLSL code was read from the pre-translated shader cache.
+--- a/src/libprojectM/MilkdropPreset/PerPixelMesh.cpp
++++ b/src/libprojectM/MilkdropPreset/PerPixelMesh.cpp
+@@ -13,6 +13,7 @@
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <chrono>
+ 
+ namespace libprojectM {
+ namespace MilkdropPreset {
+@@ -232,6 +233,9 @@
+ 
+ void PerPixelMesh::CalculateMesh(const PresetState& presetState, const PerFrameContext& perFrameContext, PerPixelContext& perPixelContext)
+ {
++    using Clock = std::chrono::steady_clock;
++    auto* trial = presetState.renderContext.trial;
++    const auto start = trial ? Clock::now() : Clock::time_point{};
+     // Cache some per-frame values as floats
+     WarpVertexParameters const frameValues{
+         static_cast<float>(*perFrameContext.zoom),
+@@ -325,6 +329,9 @@
+         }
+     }
+ 
++    // Stop before GL uploads so a busy driver cannot trigger a mesh downgrade.
++    if (trial) trial->meshMs = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
++
+ #ifdef USE_GLES2
+     m_warpUVBuffer.Update();
+     m_warpUVsValid = true;
+--- a/src/libprojectM/Preset.hpp
++++ b/src/libprojectM/Preset.hpp
+@@ -70,6 +70,8 @@
+      * across multiple frames. Instead, a new pointer should be requested whenever needed.
+      * @return A pointer to the current output texture of the preset.
+      */
++    // Materialize a directly presented frame before a new preset uses it.
++    virtual void PrepareOutputTexture() {}
+     virtual auto OutputTexture() const -> std::shared_ptr<Renderer::Texture> = 0;
+ 
+     /**
+--- a/src/libprojectM/ProjectM.cpp
++++ b/src/libprojectM/ProjectM.cpp
+@@ -345,7 +345,7 @@
+     }
+ }
+ 
+-void ProjectM::RenderFrame(uint32_t targetFramebufferObject, uint32_t* borrowed)
++void ProjectM::RenderFrame(uint32_t targetFramebufferObject, uint32_t* borrowed, Renderer::FrameTrial* trial)
+ {
+     // Don't render if window area is zero.
+     if (m_windowWidth == 0 || m_windowHeight == 0)
+@@ -418,7 +418,17 @@
+     }
+ 
+ 
++    if (trial && !m_transition && !m_transitioningPreset && m_spriteManager->ActiveSpriteCount() == 0)
++    {
++        renderContext.trial = trial;
++    }
+     m_activePreset->RenderFrame(audioData, renderContext);
++    if (trial && trial->direct)
++    {
++        ++m_frameCount;
++        m_previousFrameVolume = audioData.vol;
++        return;
++    }
+ 
+     if (borrowed && !m_transition && !m_transitioningPreset && m_spriteManager->ActiveSpriteCount() == 0)
+     {
+@@ -572,6 +582,7 @@
+     auto* const previousPreset = m_transitioningPreset != nullptr ? m_transitioningPreset.get() : m_activePreset.get();
+     if (previousPreset != nullptr && !m_presetStartClean)
+     {
++        previousPreset->PrepareOutputTexture();
+         preset->DrawInitialImage(previousPreset->OutputTexture(), GetRenderContext());
+     }
+ 
+--- a/src/libprojectM/ProjectM.hpp
++++ b/src/libprojectM/ProjectM.hpp
+@@ -172,7 +172,7 @@
+     void SetTextureLoadCallback(Renderer::TextureLoadCallback callback);
+ 
+     void SetFeedbackOptions(uint32_t options) { m_feedbackOptions = options; }
+-    void RenderFrame(uint32_t targetFramebufferObject = 0, uint32_t* borrowed = nullptr);
++    void RenderFrame(uint32_t targetFramebufferObject = 0, uint32_t* borrowed = nullptr, Renderer::FrameTrial* trial = nullptr);
+ 
+     /**
+      * @brief Sets a user-specified time for rendering the next frame
+--- a/src/libprojectM/ProjectMCWrapper.cpp
++++ b/src/libprojectM/ProjectMCWrapper.cpp
+@@ -385,6 +385,20 @@
+     projectMInstance->RenderFrame(framebuffer_object_id);
+ }
+ 
++uint32_t projectm_render_trial(projectm_handle instance, uint32_t fallback,
++    uint32_t destination, int y, int* direct, double* mesh_ms, int* adaptable)
++{
++    libprojectM::Renderer::FrameTrial trial{};
++    trial.destination = destination;
++    trial.y = y;
++    uint32_t texture = 0;
++    handle_to_instance(instance)->RenderFrame(fallback, &texture, &trial);
++    *direct = trial.direct;
++    *mesh_ms = trial.meshMs;
++    *adaptable = trial.adaptable;
++    return texture;
++}
++
+ void projectm_set_feedback_options(projectm_handle instance, uint32_t options)
+ {
+     handle_to_instance(instance)->SetFeedbackOptions(options);
+--- a/src/libprojectM/Renderer/RenderContext.hpp
++++ b/src/libprojectM/Renderer/RenderContext.hpp
+@@ -11,6 +11,15 @@
+ namespace libprojectM {
+ namespace Renderer {
+ 
++struct FrameTrial
++{
++    unsigned destination{};
++    int y{-1};
++    bool direct{};
++    double meshMs{};
++    bool adaptable{};
++};
++
+ class ShaderCache;
+ class TextureManager;
+ 
+@@ -32,6 +41,7 @@
+     float invAspectX{1.0};     //!< Inverse X aspect ratio.
+     float invAspectY{1.0};     //!< Inverse Y aspect ratio.
+ 
++    FrameTrial* trial{nullptr};
+     bool cacheFlip{false};
+     bool omitUnusedVectors{false};
+     bool retainGeometry{false};

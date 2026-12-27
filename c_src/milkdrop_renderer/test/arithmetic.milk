@@ -1,0 +1,23 @@
+MILKDROP_PRESET_VERSION=201
+PSVERSION=2
+PSVERSION_WARP=2
+PSVERSION_COMP=2
+[preset00]
+fDecay=1
+zoom=1.05
+warp=0
+fWaveAlpha=0
+mv_a=0
+per_pixel_1=a=x-0.5;b=y-0.5;angle=-time;tmp=angle;
+per_pixel_2=dx=(cos(tmp)*a-sin(tmp)*b)*0.2;
+per_pixel_3=dy=(sin(tmp)*a+cos(tmp)*b)*0.2;
+per_pixel_4=rot=0.1*abs(a)+0.02*above(a,b)-0.03*below(a,b)+0.01*equal(a,b);
+per_pixel_5=dx=dx+1/(x*0.000001)+a/15;
+warp_1=`shader_body
+warp_2=`{
+warp_3=`ret = tex2D(sampler_main, uv).xyz * 0.5 + float3(uv.x, uv.y, 0.25) * 0.4;
+warp_4=`}
+comp_1=`shader_body
+comp_2=`{
+comp_3=`ret = tex2D(sampler_main, uv).xyz;
+comp_4=`}

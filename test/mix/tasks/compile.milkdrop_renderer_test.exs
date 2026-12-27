@@ -30,6 +30,14 @@ defmodule Mix.Tasks.Compile.MilkdropRendererTest do
       refute Enum.any?(flags, &String.contains?(&1, "FETCHCONTENT"))
     end
 
+    test "all MilkDrop boards build the optimized pipeline" do
+      for target <- [:rpi3, :rpi4, :rpi5] do
+        assert "-DMILKDROP_OPTIMIZED=ON" in MilkdropRenderer.cmake_flags(target, %{})
+      end
+
+      assert "-DMILKDROP_OPTIMIZED=OFF" in MilkdropRenderer.cmake_flags(:host, %{})
+    end
+
     test "rpi3 builds GLES 2, rpi4 and rpi5 GLES 3" do
       assert "-DMILKDROP_GLES2=ON" in MilkdropRenderer.cmake_flags(:rpi3, %{})
       assert "-DMILKDROP_GLES2=OFF" in MilkdropRenderer.cmake_flags(:rpi4, %{})

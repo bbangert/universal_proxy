@@ -1,0 +1,191 @@
+--- a/src/libprojectM/ProjectM.cpp
++++ b/src/libprojectM/ProjectM.cpp
+@@ -909,6 +909,9 @@
+     ctx.progress = static_cast<float>(m_timeKeeper->PresetProgressA());
+     ctx.fps = static_cast<float>(m_targetFps);
+     ctx.frame = m_frameCount;
++    ctx.cacheFlip = (m_feedbackOptions & 1) != 0;
++    ctx.omitUnusedVectors = (m_feedbackOptions & 2) != 0;
++    ctx.retainGeometry = (m_feedbackOptions & 4) != 0;
+     ctx.aspectX = (m_windowHeight > m_windowWidth) ? static_cast<float>(m_windowWidth) / static_cast<float>(m_windowHeight) : 1.0f;
+     ctx.aspectY = (m_windowWidth > m_windowHeight) ? static_cast<float>(m_windowHeight) / static_cast<float>(m_windowWidth) : 1.0f;
+     ctx.invAspectX = 1.0f / ctx.aspectX;
+--- a/src/libprojectM/ProjectM.hpp
++++ b/src/libprojectM/ProjectM.hpp
+@@ -171,6 +171,7 @@
+      */
+     void SetTextureLoadCallback(Renderer::TextureLoadCallback callback);
+ 
++    void SetFeedbackOptions(uint32_t options) { m_feedbackOptions = options; }
+     void RenderFrame(uint32_t targetFramebufferObject = 0, uint32_t* borrowed = nullptr);
+ 
+     /**
+@@ -441,6 +442,7 @@
+     Renderer::TextureLoadCallback m_textureLoadCallback; //!< Optional callback for loading textures from non-filesystem sources.
+ 
+     /** Timing information */
++    uint32_t m_feedbackOptions{0};
+     int m_frameCount{0}; //!< Rendered frame count since start
+ 
+     bool m_presetLocked{false};         //!< If true, the preset change event will not be sent.
+--- a/src/libprojectM/ProjectMCWrapper.cpp
++++ b/src/libprojectM/ProjectMCWrapper.cpp
+@@ -385,6 +385,11 @@
+     projectMInstance->RenderFrame(framebuffer_object_id);
+ }
+ 
++void projectm_set_feedback_options(projectm_handle instance, uint32_t options)
++{
++    handle_to_instance(instance)->SetFeedbackOptions(options);
++}
++
+ uint32_t projectm_opengl_render_frame_borrow(projectm_handle instance, uint32_t fallback_fbo)
+ {
+     uint32_t texture = 0;
+--- a/src/libprojectM/Renderer/RenderContext.hpp
++++ b/src/libprojectM/Renderer/RenderContext.hpp
+@@ -32,6 +32,10 @@
+     float invAspectX{1.0};     //!< Inverse X aspect ratio.
+     float invAspectY{1.0};     //!< Inverse Y aspect ratio.
+ 
++    bool cacheFlip{false};
++    bool omitUnusedVectors{false};
++    bool retainGeometry{false};
++
+     int perPixelMeshX{64}; //!< Per-pixel/per-vertex mesh X resolution.
+     int perPixelMeshY{48}; //!< Per-pixel/per-vertex mesh Y resolution.
+ 
+--- a/src/libprojectM/MilkdropPreset/MilkdropPreset.cpp
++++ b/src/libprojectM/MilkdropPreset/MilkdropPreset.cpp
+@@ -28,6 +28,7 @@
+ #include <Logging.hpp>
+ 
+ #include <array>
++#include <cctype>
+ 
+ namespace libprojectM {
+ namespace MilkdropPreset {
+@@ -65,6 +66,23 @@
+     // Initialize variables and code now we have a proper render state.
+     CompileCodeAndRunInitExpressions();
+ 
++#ifndef USE_GLES2
++    // The next frame reads this frame's map. Only omit it if the preset
++    // cannot enable vectors, including through case-insensitive EEL code.
++    if (renderContext.omitUnusedVectors && m_state.mvA == 0.0f)
++    {
++        auto code = m_state.perFrameInitCode + "\n" + m_state.perFrameCode;
++        for (auto& c : code)
++        {
++            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
++        }
++        if (code.find("mv_a") == std::string::npos)
++        {
++            m_motionVectorUVMap.reset();
++        }
++    }
++#endif
++
+     // Update framebuffer and texture sizes if needed
+     m_framebuffer.SetSize(renderContext.viewportSizeX, renderContext.viewportSizeY);
+     if (m_motionVectorUVMap)
+@@ -193,7 +211,12 @@
+     }
+ 
+     // y-flip the previous frame and assign the flipped texture as "main"
+-    m_flipTexture.Draw(*renderContext.shaderCache, m_framebuffer.GetColorAttachmentTexture(m_previousFrameBuffer, 0), nullptr, true, false);
++    // A visible vector draw modifies the feedback source before the warp.
++    if (!m_flipValid || m_isFirstFrame || !(*m_perFrameContext.mv_a < 0.0001f))
++    {
++        m_flipTexture.Draw(*renderContext.shaderCache, m_framebuffer.GetColorAttachmentTexture(m_previousFrameBuffer, 0), nullptr, true, false);
++    }
++    m_flipValid = false;
+     m_state.mainTexture = m_flipTexture.Texture();
+ 
+     // We now draw to the current framebuffer.
+@@ -255,6 +278,10 @@
+         m_flipTexture.Draw(*renderContext.shaderCache, m_framebuffer.GetColorAttachmentTexture(m_previousFrameBuffer, 0), m_framebuffer, m_previousFrameBuffer, true, false);
+     }
+ 
++    // Classic compositing swaps out the scratch texture. A warm-up draw
++    // only covers a scissored pixel and must never seed the cache.
++    m_flipValid = renderContext.cacheFlip && !m_state.warmUpFrame && m_finalComposite.HasCompositeShader();
++
+     // Swap framebuffer IDs for the next frame.
+     std::swap(m_currentFrameBuffer, m_previousFrameBuffer);
+ 
+@@ -271,12 +298,15 @@
+ {
+     m_framebuffer.SetSize(renderContext.viewportSizeX, renderContext.viewportSizeY);
+ 
++    m_flipValid = false;
+     // Render to previous framebuffer, as this is the image used to draw the next frame on.
+     m_flipTexture.Draw(*renderContext.shaderCache, image, m_framebuffer, m_previousFrameBuffer);
+ }
+ 
+ void MilkdropPreset::BindFramebuffer()
+ {
++    // External sprite or burn-in writes can modify feedback.
++    m_flipValid = false;
+     if (m_framebuffer.Width() > 0 && m_framebuffer.Height() > 0)
+     {
+         m_framebuffer.BindDraw(m_previousFrameBuffer);
+--- a/src/libprojectM/MilkdropPreset/MilkdropPreset.hpp
++++ b/src/libprojectM/MilkdropPreset/MilkdropPreset.hpp
+@@ -135,6 +135,7 @@
+ 
+     FinalComposite m_finalComposite; //!< Final composite shader or filters.
+ 
++    bool m_flipValid{false};
+     bool m_isFirstFrame{true}; //!< Controls drawing the motion vectors starting with the second frame.
+ };
+ 
+--- a/src/libprojectM/MilkdropPreset/PerPixelMesh.cpp
++++ b/src/libprojectM/MilkdropPreset/PerPixelMesh.cpp
+@@ -220,11 +220,14 @@
+     // Generate triangle lists for drawing the main warp mesh
+     WarpMeshTriangleIndices(m_gridSizeX, m_gridSizeY, m_warpMesh.Indices());
+ 
+-#ifdef USE_GLES2
+-    // Positions, rad/ang and indices only change here, so they're uploaded once instead of per frame.
+-    m_warpMesh.Update();
+-    m_radiusAngleBuffer.Update();
++    // Grid, viewport and aspect changes all pass through this point.
++#ifndef USE_GLES2
++    if (presetState.renderContext.retainGeometry)
+ #endif
++    {
++        m_warpMesh.Update();
++        m_radiusAngleBuffer.Update();
++    }
+ }
+ 
+ void PerPixelMesh::CalculateMesh(const PresetState& presetState, const PerFrameContext& perFrameContext, PerPixelContext& perPixelContext)
+@@ -326,8 +329,11 @@
+     m_warpUVBuffer.Update();
+     m_warpUVsValid = true;
+ #else
+-    m_warpMesh.Update();
+-    m_radiusAngleBuffer.Update();
++    if (!presetState.renderContext.retainGeometry)
++    {
++        m_warpMesh.Update();
++        m_radiusAngleBuffer.Update();
++    }
+     m_zoomRotWarpBuffer.Update();
+     m_centerBuffer.Update();
+     m_distanceBuffer.Update();
+--- a/src/api/include/projectM-4/render_opengl.h
++++ b/src/api/include/projectM-4/render_opengl.h
+@@ -48,6 +48,11 @@
+  */
+ PROJECTM_EXPORT void projectm_opengl_render_frame_fbo(projectm_handle instance, uint32_t framebuffer_object_id);
+ 
++#define PROJECTM_HAS_FEEDBACK_OPTIONS 1
++/** Set before loading presets. Bits: 1 cache flip, 2 omit unused vector map,
++ * 4 retain static mesh data. Zero preserves the original pipeline. */
++PROJECTM_EXPORT void projectm_set_feedback_options(projectm_handle instance, uint32_t options);
++
+ #define PROJECTM_HAS_BORROWED_OUTPUT 1
+ /** Render once. A nonzero result is a borrowed GL_TEXTURE_2D for immediate
+  * sampling before the next projectM call. Never delete it. Zero selects the

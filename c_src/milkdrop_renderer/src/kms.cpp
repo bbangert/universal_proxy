@@ -3,6 +3,7 @@
 #include "pcm_feed.h"  // monotonic_us
 #include "stderr_capture.h"  // log_msg
 
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
@@ -273,7 +274,67 @@ bool Kms::take(gbm_bo* bo, int timeout_ms, TakeResult& out, std::string& err) {
     return true;
 }
 
-int Kms::page_flip(gbm_bo* bo) {
+// SetCrtc has already set the primary plane's destination to the whole
+// screen. Keep that timing and destination, varying only the source crop.
+// TEST_ONLY uses the actual scanout buffer (including its format/modifier).
+void Kms::probe_scaling(gbm_bo* bo, const std::vector<Resolution>& ladder) {
+    plane_ = {};
+    if (sim_timer_fd_ >= 0 || drmSetClientCap(fd_, DRM_CLIENT_CAP_ATOMIC, 1) != 0)
+        return;
+    auto* planes = drmModeGetPlaneResources(fd_);
+    if (!planes) return;
+    for (uint32_t i = 0; i < planes->count_planes; ++i) {
+        const auto id = planes->planes[i];
+        auto* props = drmModeObjectGetProperties(fd_, id, DRM_MODE_OBJECT_PLANE);
+        if (!props) continue;
+        bool primary = false, current = false;
+        Plane p{};
+        p.id = id;
+        for (uint32_t j = 0; j < props->count_props; ++j) {
+            auto* prop = drmModeGetProperty(fd_, props->props[j]);
+            if (!prop) continue;
+            const std::string_view name(prop->name);
+            if (name == "type") primary = props->prop_values[j] == DRM_PLANE_TYPE_PRIMARY;
+            if (name == "CRTC_ID") current = props->prop_values[j] == crtc_id_;
+            if (name == "FB_ID") p.fb = prop->prop_id;
+            if (name == "SRC_W") p.w = prop->prop_id;
+            if (name == "SRC_H") p.h = prop->prop_id;
+            drmModeFreeProperty(prop);
+        }
+        drmModeFreeObjectProperties(props);
+        if (primary && current && p.fb && p.w && p.h) {
+            plane_ = p;
+            for (auto size : ladder) {
+                if (size.width > width() || size.height > height() || size == Resolution{width(), height()})
+                    continue;
+                if (commit_crop(framebuffer(bo), size, DRM_MODE_ATOMIC_TEST_ONLY) == 0)
+                    plane_.sizes.push_back(size);
+            }
+            if (plane_.sizes.empty()) plane_ = {};
+            break;
+        }
+    }
+    drmModeFreePlaneResources(planes);
+}
+
+bool Kms::can_scale(Resolution size) const {
+    return std::find(plane_.sizes.begin(), plane_.sizes.end(), size) != plane_.sizes.end();
+}
+
+int Kms::commit_crop(uint32_t fb, Resolution size, uint32_t flags) {
+    auto* req = drmModeAtomicAlloc();
+    if (!req) return -ENOMEM;
+    int result = -EINVAL;
+    if (drmModeAtomicAddProperty(req, plane_.id, plane_.fb, fb) >= 0 &&
+        drmModeAtomicAddProperty(req, plane_.id, plane_.w, uint64_t(size.width) << 16) >= 0 &&
+        drmModeAtomicAddProperty(req, plane_.id, plane_.h, uint64_t(size.height) << 16) >= 0) {
+        result = drmModeAtomicCommit(fd_, req, flags, this) == 0 ? 0 : -errno;
+    }
+    drmModeAtomicFree(req);
+    return result;
+}
+
+int Kms::page_flip(gbm_bo* bo, Resolution crop) {
     if (sim_timer_fd_ >= 0) {
         if (!sim_master_) return -EACCES;
         if (sim_flip_pending_) return -EBUSY;
@@ -291,6 +352,20 @@ int Kms::page_flip(gbm_bo* bo) {
     uint32_t fb = framebuffer(bo);
     if (fb == 0) return -EINVAL;
     flip_done_ = false;
+    if (plane_.id) {
+        // The initial probe used a full-size BO. Check actual compact
+        // framebuffer dimensions and layout before the first real flip.
+        auto& tested = plane_.compact_sizes;
+        if (crop.width && (gbm_bo_get_width(bo) != unsigned(width()) ||
+                           gbm_bo_get_height(bo) != unsigned(height())) &&
+            std::find(tested.begin(), tested.end(), crop) == tested.end()) {
+            int result = commit_crop(fb, crop, DRM_MODE_ATOMIC_TEST_ONLY);
+            if (result) return result;
+            tested.push_back(crop);
+        }
+        return commit_crop(fb, crop.width ? crop : Resolution{width(), height()},
+                           DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT);
+    }
     if (drmModePageFlip(fd_, crtc_id_, fb, DRM_MODE_PAGE_FLIP_EVENT, this) != 0) return -errno;
     return 0;
 }
@@ -326,6 +401,7 @@ void Kms::close_fb_keep_scanout(gbm_bo* bo) {
 }
 
 void Kms::drop_master() {
+    plane_ = {};
     if (sim_timer_fd_ >= 0) {
         sim_master_ = false;
         return;

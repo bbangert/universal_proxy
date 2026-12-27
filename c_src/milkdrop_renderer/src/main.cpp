@@ -18,9 +18,11 @@
 //
 // Licensed under the Apache License, Version 2.0.
 
+#include "adaptive_mesh.h"
 #include "cost_guard.h"
 #include "exit_guard.h"
 #include "frame_pacer.h"
+#include "flip_samples.h"
 #include "gl_output.h"
 #include "json.h"
 #include "kmsg_watch.h"
@@ -78,7 +80,16 @@ constexpr int64_t FLIP_TIMEOUT_US = 1000000;
 constexpr int64_t RESET_BLAME_ATTEMPT_US = 1000000;
 
 struct InFlight {
+    double mesh_ms = 0;
+    int mesh_width = 0;
+    bool adaptable = false;
+    Resolution crop{};  // Retain the size used when rendering even if the guard steps down.
     gbm_bo* bo = nullptr;
+    gbm_surface* owner = nullptr;
+    void release() {
+        if (bo) gbm_surface_release_buffer(owner, bo);
+        *this = {};
+    }
     bool measurable = false;  // reflects the current preset alone
 };
 
@@ -94,6 +105,10 @@ private:
     enum class Phase { Prepared, Presenting, Released };
 
     Options opt_;
+    std::vector<Resolution> base_ladder_;
+    long thermal_max_area_ = 0;
+    void configure_guard();
+    void set_profile(const std::string& profile);
     ExitGuard exit_guard_{&g_signal};
     StderrCapture capture_;
     KmsgWatch kmsg_;
@@ -119,7 +134,7 @@ private:
     // Buffers left to the display by `release` (framebuffers closed): the
     // one on screen, and a flip that never landed. They stay locked until a
     // new frame replaces them, so they are never redrawn.
-    std::vector<gbm_bo*> scanout_left_;
+    std::vector<InFlight> scanout_left_;
     int64_t pending_since_us_ = 0;
 
     std::string exit_reason_;
@@ -149,6 +164,14 @@ private:
     int fps_ = 0;  // what projectM was told
 
     // Stats since the last `stats` event.
+    uint32_t last_flip_draws_ = 0;
+    AdaptiveMesh mesh_;
+    bool cache_hit_ = false;
+    bool mesh_after_blend_ = false;
+    double mesh_total_ = 0;
+    uint64_t direct_frames_ = 0, mesh_changes_ = 0;
+    FlipSamples samples_;
+    uint64_t borrowed_frames_ = 0, scaled_flips_ = 0, compact_flips_ = 0;
     int64_t stats_since_us_ = 0;
     uint64_t st_frames_ = 0, st_late_base_ = 0;
     double st_render_ms_ = 0, st_render_max_ = 0, st_flip_ms_ = 0;
@@ -244,6 +267,18 @@ bool App::expensive(const PresetEntry& e) const {
 // ------------------------------------------------------------- prepare
 
 bool App::prepare() {
+#ifndef PROJECTM_HAS_DIRECT_OUTPUT
+    if (opt_.direct_output || opt_.adaptive_mesh) {
+        fail("usage", "direct output and adaptive mesh require the projectM direct patch");
+        return false;
+    }
+#endif
+#ifndef PROJECTM_HAS_BORROWED_OUTPUT
+    if (opt_.borrow_output) {
+        fail("usage", "--borrow-output requires the projectM borrow-output patch");
+        return false;
+    }
+#endif
     std::string err, text;
     if (!read_file(opt_.pack_dir + "/manifest.json", text)) {
         fail("manifest", "cannot read " + opt_.pack_dir + "/manifest.json");
@@ -296,13 +331,9 @@ bool App::prepare() {
         return false;
     }
     const double refresh = kms_.refresh_hz();
-    CostGuard::Config gcfg;
-    gcfg.rungs = opt_.ladder.size();
-    gcfg.start_interval = opt_.interval > 0 ? opt_.interval : (GLES2 ? 2 : 1);
-    gcfg.refresh_hz = refresh;
-    gcfg.min_fps = opt_.min_fps;
-    guard_ = std::make_unique<CostGuard>(gcfg);
-    pacer_ = std::make_unique<FramePacer>(refresh, gcfg.start_interval);
+    base_ladder_ = opt_.ladder;
+    configure_guard();
+    pacer_ = std::make_unique<FramePacer>(refresh, guard_->current().interval);
 
     if (!gl_.init(kms_.gbm(), kms_.surface(), kms_.width(), kms_.height(), GLES2, err)) {
         fail("gl", err);
@@ -312,11 +343,11 @@ bool App::prepare() {
         fail("gl", "internal framebuffer incomplete");
         return false;
     }
-    if (!vis_.create(err)) {
+    if (!vis_.create(err, opt_.feedback_options)) {
         fail("projectm", err);
         return false;
     }
-    fps_ = static_cast<int>(refresh / gcfg.start_interval + 0.5);
+    fps_ = static_cast<int>(refresh / pacer_->interval() + 0.5);
     vis_.configure(opt_.ladder[0], opt_.mesh_width, opt_.mesh_height, fps_, opt_.blend_s);
     vis_.set_texture_dirs(texture_search_paths(opt_.pack_dir, opt_.user_dir));
     vis_.set_shader_cache_dir(opt_.pack_dir + "/shaders");
@@ -367,7 +398,44 @@ bool App::prepare() {
 
 // ------------------------------------------------------------- presets
 
+void App::configure_guard() {
+    const double refresh = kms_.refresh_hz();
+    opt_.ladder = base_ladder_;
+    CostGuard::Config gcfg;
+    gcfg.full_rate_rungs = opt_.configure_ladder(refresh, GLES2);
+    gcfg.rungs = opt_.ladder.size();
+    gcfg.start_interval = opt_.start_interval(refresh, GLES2);
+    gcfg.refresh_hz = refresh;
+    gcfg.refresh_aware = opt_.refresh_aware && opt_.interval == 0 && refresh > 1;
+    gcfg.fast_selection = opt_.fast_selection;
+    gcfg.min_fps = opt_.min_fps;
+    guard_ = std::make_unique<CostGuard>(gcfg);
+}
+
+void App::set_profile(const std::string& profile) {
+    if (opt_.profile.empty() || profile == opt_.profile || GLES2 || opt_.interval) return;
+    // A thermal limit must survive changes in ladder indices.
+    opt_.profile = profile;
+    configure_guard();  // cached choices belonged to the previous target
+    if (thermal_max_area_) {
+        size_t i = 0;
+        while (i + 1 < opt_.ladder.size() && opt_.ladder[i].area() > thermal_max_area_) ++i;
+        guard_->set_rung_floor(i);
+    }
+    if (current_) guard_->begin(current_->file, hint_rung(*current_));
+    cache_hit_ = false;
+    if (opt_.adaptive_mesh) {
+        mesh_ = AdaptiveMesh::start(0);
+        mesh_after_blend_ = false;
+        vis_.set_mesh(mesh_.size());
+    }
+    if (!apply_level()) return;
+    first_frame_ = true;
+    announce_preset("profile", false);
+}
+
 bool App::apply_level() {
+    mesh_.reset_window();
     const int interval = guard_->current().interval;
     pacer_->set_interval(interval);
     const int fps = static_cast<int>(kms_.refresh_hz() / interval + 0.5);
@@ -500,11 +568,18 @@ Selection App::switch_to(const PresetEntry* first, const char* cause, bool smoot
         // this to skip the preset after the reboot.
         emit_line(event_loading(entry.file));
         guard_->begin(entry.file, hint_rung(entry));
-        if (!apply_level()) return Attempt::Abort;
         const bool blend = smooth && !activated_failure && opt_.blend_s > 0 && !expensive(entry);
+        const auto next_mesh = AdaptiveMesh::start(guard_->cached_mesh_width());
+        // projectM shares the mesh across both presets during a blend.
+        // Never impose the incoming preset's smaller grid on its predecessor.
+        if (opt_.adaptive_mesh) vis_.set_mesh(blend ? Resolution{48, 36} : next_mesh.size());
+        if (!apply_level()) return Attempt::Abort;
         std::string reason, message;
         bool activated = false;
         if (warm_up(entry, blend, reason, message, activated)) {
+            mesh_ = next_mesh;
+            cache_hit_ = guard_->has_choice();
+            mesh_after_blend_ = blend && opt_.adaptive_mesh && mesh_.size().width != 48;
             current_ = &entry;
             presets_->on_shown(entry, blend);
             blend_until_ = blend ? vtime_ + opt_.blend_s : vtime_;
@@ -527,6 +602,7 @@ Selection App::switch_to(const PresetEntry* first, const char* cause, bool smoot
     if (sel == Selection::Deferred) {
         // Until the retry, the playing preset runs at its own level.
         if (current_ != nullptr) {
+            if (opt_.adaptive_mesh) vis_.set_mesh(mesh_after_blend_ ? Resolution{48, 36} : mesh_.size());
             if (playing.file == current_->file) guard_->resume(playing);
             else guard_->begin(current_->file, hint_rung(*current_));
             if (!apply_level()) return Selection::Aborted;
@@ -544,8 +620,7 @@ void App::skip_current(const char* reason, double fps) {
 
 // A frame rendered but not yet submitted is never shown.
 void App::drop_queued() {
-    if (queued_.bo != nullptr) gbm_surface_release_buffer(kms_.surface(), queued_.bo);
-    queued_ = {};
+    queued_.release();
 }
 
 // A GPU reset logged during `entry`'s warm-up, not yet reported.
@@ -748,23 +823,61 @@ bool App::render_frame(InFlight& out) {
     stall_us_ = 0;
     last_target_us_ = target;
     // projectM drops the outgoing preset once its clock passes the blend.
-    if (vtime_ >= blend_until_) presets_->on_blend_done();
+    if (vtime_ >= blend_until_) {
+        presets_->on_blend_done();
+        if (mesh_after_blend_) {
+            vis_.set_mesh(mesh_.size());
+            mesh_after_blend_ = false;
+            first_frame_ = true;
+        }
+    }
 
     if (pcm_.read(target, pcm_buf_.data()) == PcmFeed::Result::Silent && opt_.test_tone)
         tone_.fill(target, PcmFeed::FRAMES, pcm_buf_.data());
     vis_.add_pcm(pcm_buf_.data(), PcmFeed::FRAMES);
 
+    out.crop = kms_.can_scale(gl_.internal_size()) ? gl_.internal_size() : Resolution{};
+    const bool compact = opt_.compact_scanout && out.crop.width;
+    if (!gl_.select_scanout(compact)) {
+        if (!compact || !gl_.select_scanout(false)) {
+            fail("gl", "cannot bind scanout surface");
+            return false;
+        }
+        opt_.compact_scanout = false;
+        log_msg("compact scanout unavailable, using full-size buffers");
+    }
+    out.owner = gl_.active_surface();
     gl_.gpu_begin();
-    vis_.render(gl_.internal_fbo(), vtime_);
-    const bool swapped = gl_.present_internal();
+    Visualizer::Trial trial;
+    if (opt_.direct_output && (out.crop.width || gl_.internal_size() == Resolution{kms_.width(), kms_.height()}))
+        trial.y = gl_.crop_y();
+    const GLuint borrowed = vis_.render(gl_.internal_fbo(), vtime_, opt_.borrow_output,
+                                        opt_.adaptive_mesh || opt_.direct_output ? &trial : nullptr);
+    out.mesh_ms = trial.mesh_ms;
+    out.mesh_width = mesh_.size().width;
+    out.adaptable = trial.adaptable;
+    mesh_total_ += trial.mesh_ms;
+    if (trial.direct) ++direct_frames_;
+    const bool swapped = trial.direct ? gl_.swap_direct() : gl_.present_internal(borrowed, out.crop.width != 0);
+    if (borrowed) ++borrowed_frames_;
     gl_.gpu_end();
+    auto retry_full = [&]() {
+        if (out.owner == kms_.surface()) return false;
+        opt_.compact_scanout = false;
+        out = {};
+        log_msg("compact swap or framebuffer failed, retrying with full-size buffers");
+        if (!gl_.select_scanout(false)) fail("gl", "cannot restore full-size scanout");
+        return true;
+    };
     if (!swapped) {
+        if (retry_full()) return false;
         fail("gl", "eglSwapBuffers failed");
         return false;
     }
-    gbm_bo* bo = gbm_surface_lock_front_buffer(kms_.surface());
+    gbm_bo* bo = gbm_surface_lock_front_buffer(out.owner);
     if (bo == nullptr || (opt_.headless_frames == 0 && kms_.framebuffer(bo) == 0)) {
-        if (bo != nullptr) gbm_surface_release_buffer(kms_.surface(), bo);
+        if (bo != nullptr) gbm_surface_release_buffer(out.owner, bo);
+        if (retry_full()) return false;
         fail("kms", std::string("framebuffer for a frame: ") + std::strerror(errno));
         return false;
     }
@@ -782,16 +895,29 @@ bool App::render_frame(InFlight& out) {
 
 void App::on_flip(int64_t t_us) {
     const int64_t dt = pacer_->on_flip(t_us);
-    if (front_.bo != nullptr) gbm_surface_release_buffer(kms_.surface(), front_.bo);
+    front_.release();
     front_ = pending_;
     pending_ = {};
     if (dt > 0) {
         st_flip_ms_ += static_cast<double>(dt) / 1000.0;
+        if (opt_.benchmark && !opt_.simulate_kms && !opt_.headless_frames) samples_.add(dt);
+        if (front_.crop.width) ++scaled_flips_;
+        if (front_.owner != kms_.surface()) ++compact_flips_;
         st_flips_++;
     }
     // No verdicts on a preset that is being replaced.
     if (current_ == nullptr || sw_.holding_frames()) return;
-    switch (guard_->on_flip(dt, front_.measurable)) {
+    if (opt_.adaptive_mesh && front_.adaptable && front_.measurable &&
+        front_.mesh_width == mesh_.size().width && vtime_ >= blend_until_ &&
+        mesh_.sample(dt / 1000.0, front_.mesh_ms, pacer_->period_us() * pacer_->interval() / 1000.0)) {
+        vis_.set_mesh(mesh_.size());
+        ++mesh_changes_;
+        guard_->resettle();
+        first_frame_ = true;
+        return;
+    }
+    const int grid = opt_.adaptive_mesh && front_.adaptable ? front_.mesh_width : 0;
+    switch (guard_->on_flip(dt, front_.measurable, grid)) {
         case CostGuard::Verdict::StepDown:
             log_msg("%s: %.1f fps, stepping down to %s every %d vblanks", current_->file.c_str(),
                     guard_->last_fps(), rung_size().str().c_str(), guard_->current().interval);
@@ -825,17 +951,29 @@ void App::present_step() {
     }
     guard_high_frequency();
     if (pending_.bo == nullptr && queued_.bo != nullptr && now >= pacer_->earliest_submit()) {
-        int r = kms_.page_flip(queued_.bo);
+        int r = kms_.page_flip(queued_.bo, queued_.crop);
         if (r == 0) {
             pending_ = queued_;
             queued_ = {};
             pending_since_us_ = now;
         } else if (r != -EBUSY) {
+            if (queued_.crop.width && kms_.is_master()) {
+                // Never send a cropped frame to an unscaled plane.
+                if (queued_.owner != kms_.surface()) {
+                    opt_.compact_scanout = false;
+                    log_msg("compact flip failed (%d), retrying full-size buffers", r);
+                } else {
+                    kms_.disable_scaling();
+                    log_msg("plane scaling failed (%d), reverting to GL", r);
+                }
+                queued_.release();
+                return;
+            }
             fail("output_lost", std::string("page flip: ") + std::strerror(-r));
             return;
         }
     }
-    if (queued_.bo == nullptr && gbm_surface_has_free_buffers(kms_.surface())) {
+    if (queued_.bo == nullptr && gbm_surface_has_free_buffers(gl_.active_surface())) {
         if (!presets_->locked() && current_ != nullptr && !sw_.pending() &&
             now - shown_since_us_ >= int64_t{opt_.rotate_s} * 1000000)
             sw_.request(Switch::Rotate);
@@ -877,12 +1015,23 @@ void App::take() {
         emit_line(event_error(err.rfind("no DRM master", 0) == 0 ? "master_timeout" : "take_failed", err));
         return;
     }
+    if (opt_.plane_scale) {
+        // A live switch can add the top Quality size without another take.
+        auto probe = opt_;
+        if (probe.profile == "performance") {
+            probe.profile = "quality";
+            probe.ladder = base_ladder_;
+            probe.configure_ladder(kms_.refresh_hz(), GLES2);
+        }
+        kms_.probe_scaling(queued_.bo, probe.ladder);
+    }
     front_ = queued_;
     queued_ = {};
-    for (gbm_bo* bo : scanout_left_) gbm_surface_release_buffer(kms_.surface(), bo);
+    for (auto& frame : scanout_left_) frame.release();
     scanout_left_.clear();
     pacer_->reset(monotonic_us());
     guard_->resettle();
+    mesh_.reset_window();
     shown_since_us_ = monotonic_us();
     phase_ = Phase::Presenting;
     log_msg("presenting %s (%s, CRTC %s at take), internal %s, master after %.0f ms", kms_.mode_str().c_str(),
@@ -902,18 +1051,17 @@ void App::release(bool announce) {
             if (poll(&p, 1, 50) > 0) {
                 int64_t t = 0;
                 if (kms_.dispatch(t)) {
-                    if (front_.bo != nullptr) gbm_surface_release_buffer(kms_.surface(), front_.bo);
+                    front_.release();
                     front_ = pending_;
                     pending_ = {};
                 }
             }
         }
-        if (queued_.bo != nullptr) gbm_surface_release_buffer(kms_.surface(), queued_.bo);
-        queued_ = {};
+        queued_.release();
         for (InFlight* f : {&front_, &pending_}) {
             if (f->bo == nullptr) continue;
             kms_.close_fb_keep_scanout(f->bo);
-            scanout_left_.push_back(f->bo);
+            scanout_left_.push_back(*f);
             *f = {};
         }
         kms_.drop_master();
@@ -946,6 +1094,7 @@ void App::handle_command(const Command& c) {
         case Command::Type::SetHighFrequency:
             if (presets_->set_high_frequency(c.bool_value)) guard_high_frequency();
             break;
+        case Command::Type::SetProfile: set_profile(c.string_value); break;
         case Command::Type::SetMinFps: set_min_fps(c.number_value); break;
         case Command::Type::Play: request_play(c); break;
         case Command::Type::ReloadUser: reload_user(); break;
@@ -1010,6 +1159,36 @@ void App::emit_stats(int64_t now) {
     s.shader_stages = st_shader_stages_;
     s.cached_stages = st_cached_stages_;
     s.stderr_discarded = capture_.discarded_bytes();
+    if (opt_.benchmark) {
+        samples_.sort();
+        s.scaled_flips = scaled_flips_;
+        scaled_flips_ = 0;
+        s.compact_flips = compact_flips_;
+        compact_flips_ = 0;
+#ifdef PROJECTM_HAS_FOLDED_FLIPS
+        const auto draws = vis_.flip_draws();
+        s.flip_draws = draws - last_flip_draws_;
+        last_flip_draws_ = draws;
+#endif
+        s.feedback_options = opt_.feedback_options;
+        s.mode = kms_.mode_str();
+        s.cache_hit = cache_hit_;
+        s.mesh = opt_.adaptive_mesh ? (mesh_after_blend_ ? "48x36" : mesh_.size().str()) : Resolution{opt_.mesh_width, opt_.mesh_height}.str();
+        s.direct_frames = direct_frames_;
+        s.mesh_changes = mesh_changes_;
+        s.mesh_ms = st_frames_ ? mesh_total_ / st_frames_ : 0;
+        direct_frames_ = mesh_changes_ = 0;
+        mesh_total_ = 0;
+        s.refresh_hz = kms_.refresh_hz();
+        s.flip_samples = samples_.us.size();
+        s.p50 = samples_.percentile_ms(50);
+        s.p95 = samples_.percentile_ms(95);
+        s.p99 = samples_.percentile_ms(99);
+        s.borrowed_frames = borrowed_frames_;
+        s.rendered_frames = st_frames_;
+        samples_.us.clear();
+        borrowed_frames_ = 0;
+    }
     emit_line(event_stats(s));
 
     stats_since_us_ = now;
@@ -1028,14 +1207,17 @@ void App::housekeeping(int64_t now) {
         if (auto t = read_temp_c()) {
             last_temp_ = *t;
             switch (thermal_.update(static_cast<double>(now) / 1e6, *t)) {
-                case ThermalGuard::Action::DropRung:
-                    if (guard_->set_rung_floor(guard_->rung_floor() + 1)) {
+                case ThermalGuard::Action::DropRung: {
+                    const bool changed = guard_->set_rung_floor(guard_->rung_floor() + 1);
+                    thermal_max_area_ = opt_.ladder[guard_->rung_floor()].area();
+                    if (changed) {
                         if (!apply_level()) break;
                         first_frame_ = true;
                     }
                     log_msg("%.1f C for 10 s: rung floor %s", *t, rung_size().str().c_str());
                     emit_line(event_error("thermal_drop", rung_size().str()));
                     break;
+                }
                 case ThermalGuard::Action::Exit: decide_exit("thermal"); break;
                 case ThermalGuard::Action::None: break;
             }
@@ -1176,10 +1358,9 @@ int App::run() {
     finish();
     const int code = exit_code_;
     // Teardown order: projectM and GL before the surface and the card.
-    for (gbm_bo* bo : {queued_.bo, opt_.headless_frames > 0 ? front_.bo : nullptr})
-        if (bo != nullptr) gbm_surface_release_buffer(kms_.surface(), bo);
-    for (gbm_bo* bo : scanout_left_) gbm_surface_release_buffer(kms_.surface(), bo);
-    queued_ = {};
+    queued_.release();
+    if (opt_.headless_frames > 0) front_.release();
+    for (auto& frame : scanout_left_) frame.release();
     scanout_left_.clear();
     vis_.destroy();
     gl_.destroy();

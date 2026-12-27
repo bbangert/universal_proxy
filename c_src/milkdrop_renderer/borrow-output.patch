@@ -1,0 +1,84 @@
+--- a/src/libprojectM/ProjectM.cpp
++++ b/src/libprojectM/ProjectM.cpp
+@@ -32,6 +32,7 @@
+ #include <Renderer/OpenGL.h>
+ #include <Renderer/PresetTransition.hpp>
+ #include <Renderer/ShaderCache.hpp>
++#include <Renderer/Texture.hpp>
+ #include <Renderer/TextureManager.hpp>
+ #include <Renderer/TransitionShaderManager.hpp>
+ #include <Renderer/VertexIndexArray.hpp>
+@@ -344,7 +345,7 @@
+     }
+ }
+ 
+-void ProjectM::RenderFrame(uint32_t targetFramebufferObject /*= 0*/)
++void ProjectM::RenderFrame(uint32_t targetFramebufferObject, uint32_t* borrowed)
+ {
+     // Don't render if window area is zero.
+     if (m_windowWidth == 0 || m_windowHeight == 0)
+@@ -417,9 +418,21 @@
+     }
+ 
+ 
+-    // ToDo: Call the to-be-implemented render method in Renderer
+     m_activePreset->RenderFrame(audioData, renderContext);
+ 
++    if (borrowed && !m_transition && !m_transitioningPreset && m_spriteManager->ActiveSpriteCount() == 0)
++    {
++        auto output = m_activePreset->OutputTexture();
++        if (output && output->TextureID() != 0)
++        {
++            *borrowed = output->TextureID();
++            ++m_frameCount;
++            m_previousFrameVolume = audioData.vol;
++            return;
++        }
++    }
++
++
+ #ifdef USE_GLES2
+     glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(targetFramebufferObject));
+ #else
+--- a/src/libprojectM/ProjectM.hpp
++++ b/src/libprojectM/ProjectM.hpp
+@@ -171,7 +171,7 @@
+      */
+     void SetTextureLoadCallback(Renderer::TextureLoadCallback callback);
+ 
+-    void RenderFrame(uint32_t targetFramebufferObject = 0);
++    void RenderFrame(uint32_t targetFramebufferObject = 0, uint32_t* borrowed = nullptr);
+ 
+     /**
+      * @brief Sets a user-specified time for rendering the next frame
+--- a/src/libprojectM/ProjectMCWrapper.cpp
++++ b/src/libprojectM/ProjectMCWrapper.cpp
+@@ -385,6 +385,13 @@
+     projectMInstance->RenderFrame(framebuffer_object_id);
+ }
+ 
++uint32_t projectm_opengl_render_frame_borrow(projectm_handle instance, uint32_t fallback_fbo)
++{
++    uint32_t texture = 0;
++    handle_to_instance(instance)->RenderFrame(fallback_fbo, &texture);
++    return texture;
++}
++
+ void projectm_opengl_burn_texture(projectm_handle instance, uint32_t texture, int left, int top, int width, int height)
+ {
+     auto projectMInstance = handle_to_instance(instance);
+--- a/src/api/include/projectM-4/render_opengl.h
++++ b/src/api/include/projectM-4/render_opengl.h
+@@ -48,6 +48,12 @@
+  */
+ PROJECTM_EXPORT void projectm_opengl_render_frame_fbo(projectm_handle instance, uint32_t framebuffer_object_id);
+ 
++#define PROJECTM_HAS_BORROWED_OUTPUT 1
++/** Render once. A nonzero result is a borrowed GL_TEXTURE_2D for immediate
++ * sampling before the next projectM call. Never delete it. Zero selects the
++ * ordinary FBO path (including transitions and sprites). */
++PROJECTM_EXPORT uint32_t projectm_opengl_render_frame_borrow(projectm_handle instance, uint32_t fallback_fbo);
++
+ /**
+  * @brief Burn-in the provided texture into the active preset(s) main texture.
+  *

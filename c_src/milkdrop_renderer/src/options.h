@@ -83,7 +83,18 @@ struct Options {
     // render node is enough), with master, SetCrtc and flips simulated
     // (flip events from a vblank timer). Never touches a display.
     bool simulate_kms = false;
-    // Feed a synthetic beat whenever the ring has no audio.
+    bool high_refresh = false;
+    bool refresh_aware = false;
+    bool fast_selection = false;
+    std::string profile;  // empty for legacy and benchmark runs
+    int start_interval(double refresh, bool gles2) const;
+    std::size_t configure_ladder(double refresh, bool gles2);
+    bool adaptive_mesh = false, direct_output = false;
+    bool plane_scale = false;
+    bool compact_scanout = false;
+    unsigned feedback_options = 0;
+    bool benchmark = false;
+    bool borrow_output = false;
     bool test_tone = false;
 };
 

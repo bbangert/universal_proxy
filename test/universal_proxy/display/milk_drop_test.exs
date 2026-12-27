@@ -84,7 +84,107 @@ defmodule UniversalProxy.Display.MilkDropTest do
     end
   end
 
+  test "all supported boards default to the optimized pipeline" do
+    for target <- [:rpi3, :rpi4, :rpi5] do
+      assert MilkDrop.default_pipeline(target) == :mesh_arithmetic
+    end
+
+    for target <- [:host, :rpi0_2] do
+      assert MilkDrop.default_pipeline(target) == nil
+    end
+  end
+
   describe "args/1" do
+    test "benchmark variants use the same display arguments" do
+      config = %{mode: @mode, pack_dir: "/p", ladder: ["960x540"], skip_file: "/tmp/skip"}
+      args = MilkDrop.args(config)
+      assert MilkDrop.args(Map.put(config, :benchmark, :baseline)) == ["--benchmark" | args]
+
+      assert MilkDrop.args(Map.put(config, :benchmark, :borrow_output)) ==
+               ["--borrow-output" | args]
+
+      assert MilkDrop.args(Map.put(config, :benchmark, :feedback)) ==
+               ["--borrow-output", "--feedback-options", "7" | args]
+
+      assert MilkDrop.args(Map.put(config, :benchmark, :plane_scale)) ==
+               ["--borrow-output", "--feedback-options", "7", "--plane-scale" | args]
+
+      assert MilkDrop.args(Map.put(config, :benchmark, :direct)) ==
+               ["--feedback-options", "7", "--direct-output" | args]
+
+      assert MilkDrop.args(Map.put(config, :benchmark, :adaptive)) ==
+               ["--feedback-options", "7", "--direct-output", "--adaptive-mesh" | args]
+
+      assert MilkDrop.args(Map.put(config, :benchmark, :high_refresh)) ==
+               [
+                 "--feedback-options",
+                 "7",
+                 "--direct-output",
+                 "--adaptive-mesh",
+                 "--high-refresh" | args
+               ]
+
+      assert MilkDrop.args(Map.put(config, :benchmark, :refresh_aware)) ==
+               [
+                 "--feedback-options",
+                 "7",
+                 "--direct-output",
+                 "--adaptive-mesh",
+                 "--refresh-aware" | args
+               ]
+
+      for profile <- ["performance", "quality"] do
+        opts = Map.merge(config, %{profiles: true, settings: %{profile: profile}})
+        assert MilkDrop.args(opts) == ["--profile", profile | args]
+      end
+
+      assert MilkDrop.args(Map.put(config, :benchmark, :mesh_arithmetic)) ==
+               [
+                 "--feedback-options",
+                 "63",
+                 "--direct-output",
+                 "--adaptive-mesh",
+                 "--fast-selection" | args
+               ]
+
+      assert MilkDrop.args(Map.put(config, :benchmark, :tile_discard)) ==
+               [
+                 "--feedback-options",
+                 "31",
+                 "--direct-output",
+                 "--adaptive-mesh",
+                 "--fast-selection" | args
+               ]
+
+      assert MilkDrop.args(Map.put(config, :benchmark, :folded_flips)) ==
+               [
+                 "--feedback-options",
+                 "15",
+                 "--direct-output",
+                 "--adaptive-mesh",
+                 "--fast-selection" | args
+               ]
+
+      assert MilkDrop.args(Map.put(config, :benchmark, :fast_selection)) ==
+               [
+                 "--feedback-options",
+                 "7",
+                 "--direct-output",
+                 "--adaptive-mesh",
+                 "--fast-selection" | args
+               ]
+
+      assert MilkDrop.args(Map.put(config, :benchmark, :compact_scanout)) ==
+               [
+                 "--feedback-options",
+                 "7",
+                 "--direct-output",
+                 "--adaptive-mesh",
+                 "--high-refresh",
+                 "--compact-scanout" | args
+               ]
+    end
+
     test "minimal settings" do
       assert MilkDrop.args(%{
                mode: @mode,

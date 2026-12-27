@@ -16,6 +16,7 @@ const char* const USAGE =
     "          [--av-offset-ms N] [--master-timeout-ms N] [--mesh WxH] [--stats-s N]\n"
     "  check:  [--headless-frames N]  (off-screen on --card, e.g. /dev/dri/renderD128)\n"
     "          [--simulate-kms]       (take/flips/release simulated on --card, a render node)\n"
+    "          [--benchmark] [--borrow-output] [--feedback-options N] [--plane-scale] [--compact-scanout] [--direct-output] [--adaptive-mesh] [--high-refresh] [--refresh-aware] [--fast-selection] [--profile performance|quality]\n"
     "          [--test-tone]          (a synthetic beat while the ring has no audio)\n";
 
 namespace {
@@ -109,7 +110,7 @@ std::optional<std::vector<Resolution>> parse_ladder(std::string_view s) {
 
 bool parse_options(const std::vector<std::string>& args, Options& out, std::string& error) {
     bool have_mode = false, have_pack = false, have_ladder = false, have_rotate = false,
-         have_skip = false;
+         have_skip = false, have_mesh = false;
     for (size_t i = 0; i < args.size(); i++) {
         const std::string& a = args[i];
         auto value = [&](std::string& v) -> bool {
@@ -124,6 +125,28 @@ bool parse_options(const std::vector<std::string>& args, Options& out, std::stri
         long long n = 0;
         if (a == "--high-frequency") {
             out.high_frequency = true;
+            continue;
+        }
+        if (a == "--high-refresh" || a == "--refresh-aware" || a == "--fast-selection") {
+            if (a == "--fast-selection") out.fast_selection = true;
+            if (a != "--high-refresh") out.refresh_aware = true;
+            out.high_refresh = true;
+            continue;
+        }
+        if (a == "--adaptive-mesh" || a == "--direct-output") {
+            out.borrow_output = out.benchmark = true;
+            if (a == "--adaptive-mesh") out.adaptive_mesh = true;
+            else out.direct_output = out.plane_scale = true;
+            continue;
+        }
+        if (a == "--plane-scale" || a == "--compact-scanout") {
+            if (a == "--compact-scanout") out.compact_scanout = true;
+            out.plane_scale = out.benchmark = true;
+            continue;
+        }
+        if (a == "--benchmark" || a == "--borrow-output") {
+            out.benchmark = true;
+            if (a == "--borrow-output") out.borrow_output = true;
             continue;
         }
         if (a == "--test-tone") {
@@ -202,6 +225,20 @@ bool parse_options(const std::vector<std::string>& args, Options& out, std::stri
                 error = "bad --min-fps";
                 return false;
             }
+        } else if (a == "--feedback-options") {
+            if (!parse_int(v, 0, 63, n)) {
+                error = "bad --feedback-options";
+                return false;
+            }
+            out.feedback_options = static_cast<unsigned>(n);
+            out.benchmark = true;
+        } else if (a == "--profile") {
+            if (v != "performance" && v != "quality") {
+                error = "bad --profile";
+                return false;
+            }
+            out.profile = v;
+            out.fast_selection = out.refresh_aware = out.high_refresh = true;
         } else if (a == "--interval") {
             if (!parse_int(v, 1, 4, n)) {
                 error = "bad --interval";
@@ -232,6 +269,7 @@ bool parse_options(const std::vector<std::string>& args, Options& out, std::stri
                 error = "bad --mesh";
                 return false;
             }
+            have_mesh = true;
             out.mesh_width = r->width;
             out.mesh_height = r->height;
         } else if (a == "--headless-frames") {
@@ -255,11 +293,41 @@ bool parse_options(const std::vector<std::string>& args, Options& out, std::stri
         error = "missing required option";
         return false;
     }
+    if (out.adaptive_mesh && have_mesh) {
+        error = "--adaptive-mesh and --mesh are exclusive";
+        return false;
+    }
     if (out.simulate_kms && out.headless_frames > 0) {
         error = "--simulate-kms and --headless-frames are exclusive";
         return false;
     }
     return true;
+}
+
+int Options::start_interval(double refresh, bool gles2) const {
+    if (interval > 0) return interval;
+    if (gles2) return 2;
+    // Keep presentation synchronized to whole vblanks, including 59.94/119.88 Hz.
+    if (profile == "quality" && refresh >= 99) return static_cast<int>(std::round(refresh / 60));
+    return 1;
+}
+
+std::size_t Options::configure_ladder(double refresh, bool gles2) {
+    if (!high_refresh || gles2 || interval != 0) return 1;
+    const bool pi4 = ladder == std::vector<Resolution>{{960, 540}, {640, 360}, {480, 270}};
+    if (profile.empty()) {
+        if (!pi4 || refresh < 99) return 1;
+        ladder.insert(ladder.begin() + 1, Resolution{768, 432});
+        return 2;
+    }
+    const bool pi5 = ladder == std::vector<Resolution>{{1280, 720}, {960, 540}, {640, 360}};
+    if (pi4 || pi5) {
+        ladder.insert(ladder.begin() + (pi4 ? 1 : 2), {{768, 432}, {704, 396}});
+        if (pi4 && profile == "quality") ladder.insert(ladder.begin(), Resolution{1280, 720});
+    }
+    // At TV refresh rates try all sizes before halving the frame rate.
+    if (refresh < 99 || profile == "quality") return ladder.size();
+    return pi4 ? 3 : pi5 ? 4 : 1;
 }
 
 }  // namespace md

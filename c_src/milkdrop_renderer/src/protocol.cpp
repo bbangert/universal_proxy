@@ -70,6 +70,14 @@ std::optional<Command> parse_command(std::string_view line, std::string& error) 
         }
         c.type = Command::Type::SetHighFrequency;
         c.bool_value = val->boolean;
+    } else if (name == "set_profile") {
+        const JsonValue* val = v.get("value");
+        if (!val || !val->is_string() || (val->string != "performance" && val->string != "quality")) {
+            error = "bad set_profile value";
+            return std::nullopt;
+        }
+        c.type = Command::Type::SetProfile;
+        c.string_value = val->string;
     } else if (name == "set_min_fps") {
         const JsonValue* val = v.get("value");
         if (val == nullptr || !val->is_number() || !std::isfinite(val->number) || val->number < 1 ||
@@ -174,6 +182,27 @@ std::string event_exiting(std::string_view reason) {
 
 std::string event_stats(const StatsSnapshot& s) {
     std::string out = open("stats");
+    if (s.refresh_hz > 0) {
+        out += str_field("mode", s.mode, 64);
+        out += str_field("mesh", s.mesh, 32);
+        out += bool_field("cache_hit", s.cache_hit);
+        out += int_field("scaled_flips", s.scaled_flips);
+        out += int_field("compact_flips", s.compact_flips);
+        out += int_field("direct_frames", s.direct_frames);
+        out += int_field("mesh_changes", s.mesh_changes);
+        out += num_field("mesh_ms", s.mesh_ms, 3);
+        if (s.flip_draws >= 0) out += int_field("flip_draws", s.flip_draws);
+        out += int_field("feedback_options", s.feedback_options);
+        out += num_field("refresh_hz", s.refresh_hz, 3);
+        out += int_field("rendered_frames", s.rendered_frames);
+        out += int_field("borrowed_frames", s.borrowed_frames);
+        out += int_field("flip_samples", s.flip_samples);
+        if (s.flip_samples) {
+            out += num_field("flip_p50_ms", s.p50, 3);
+            out += num_field("flip_p95_ms", s.p95, 3);
+            out += num_field("flip_p99_ms", s.p99, 3);
+        }
+    }
     out += num_field("fps", s.fps);
     out += num_field("frame_ms", s.frame_ms);
     out += num_field("frame_ms_max", s.frame_ms_max);

@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include <gbm.h>
 #include <xf86drm.h>
@@ -84,7 +85,10 @@ public:
 
     // Queues a flip to `bo` with a completion event. EBUSY means a flip is
     // still pending (try later).
-    int page_flip(gbm_bo* bo);
+    int page_flip(gbm_bo* bo, Resolution crop);
+    void probe_scaling(gbm_bo* bo, const std::vector<Resolution>& ladder);
+    bool can_scale(Resolution size) const;
+    void disable_scaling() { plane_.sizes.clear(); }
 
     // Dispatches pending DRM events without blocking (the card fd is
     // O_NONBLOCK). Returns true if a flip completed; `t_us` is its
@@ -103,6 +107,11 @@ public:
     void close();
 
 private:
+    struct Plane {
+        uint32_t id = 0, fb = 0, w = 0, h = 0;
+        std::vector<Resolution> sizes, compact_sizes;
+    } plane_;
+    int commit_crop(uint32_t fb, Resolution size, uint32_t flags);
     int fd_ = -1;
     gbm_device* gbm_ = nullptr;
     gbm_surface* surface_ = nullptr;

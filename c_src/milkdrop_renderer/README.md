@@ -28,6 +28,7 @@ milkdrop_renderer --mode 1280x720 --pack-dir DIR --ladder 640x360,480x270
 | `--pack-dir DIR` | The extracted preset pack (layout below). |
 | `--ladder WxH,...` | Internal render resolutions, highest first, each smaller than the last. The renderer steps down per preset and skips a preset past the last rung. |
 | `--rotate-s N` | Auto-rotation interval, seconds. |
+| `--profile performance` or `--profile quality` | Enable [live rendering modes](#performance-and-quality) on GLES3. |
 | `--min-fps F` | The frame rate a preset must hold (default 20; 1..240); see "Cost guard". The BEAM passes the user's setting (20..30 on rpi3, 20..60 on rpi4/5, in steps of 5). |
 | `--skip-file PATH` | Presets never to load: one preset id per line (`user/` ids included). A missing file is an empty list. |
 | `--high-frequency` | Include `high_frequency/` presets (photosensitivity; off by default; see "Photosensitivity filter"). |
@@ -64,6 +65,7 @@ detection"). stdin EOF means exit, in every state.
 | `{"cmd":"lock"}` / `{"cmd":"unlock"}` | Hold / resume rotation on the current preset. |
 | `{"cmd":"set_rotate","value":N}` | Rotation interval in seconds (1..3600). |
 | `{"cmd":"set_high_frequency","value":B}` | Include `high_frequency/` presets; turning it off while one is rendered (playing or blending out) cuts away at once (see "Photosensitivity filter"). |
+| `{"cmd":"set_profile","value":"quality"}` | Change a profiled renderer to `quality` or `performance` without reloading the preset. |
 | `{"cmd":"set_min_fps","value":F}` | The minimum frame rate (1..240), as `--min-fps`; the current value changes nothing. Otherwise levels settled this session are forgotten, and the current preset's next window is judged against the new floor; one whose level's interval can't present it at all is skipped at once (`skip` `budget`). |
 | `{"cmd":"play","preset":ID,"lock":B}` | Load preset `ID` now, through the same warm-up as `next` (`loading`, then `preset` with `cause` `play`, or `skip`), then rotate on, or stay locked on it when `lock` is true (optional, default false). Any eligible preset may be played, hidden, off the playlist or skipped included (asked for by name, a skipped one gets another try: it leaves the skip set as it loads, and a failure skips it again). Refused at once, and again if that changed by the time it runs, with `play_refused`: `unknown` (not in the catalogue, or removed by `reload_user`), `high_frequency` (while they are off), `rpi3_skip` (GLES2 builds). A failed warm-up gives the usual `skip` and `play_refused` `load_failed`; the playing preset carries on (a failure after activation cuts to a rotation pick instead, as for any candidate) and no other candidate is tried. It goes into history like a `next` pick. A pending eject (skip, filter) waits for it and follows if it fails. While not presenting (prepared, released) it loads in the next loop round, or first thing in a `take` that follows it, so the take shows the played preset; other switches (`next`, `prev`) still wait for presenting. `ID` must be a valid preset id (below), else `bad_command`. |
 | `{"cmd":"reload_user"}` | Re-read `--user-dir`'s manifest (see "User presets") → `user_reloaded`. A bad manifest keeps the user presets loaded and gives `error` `user_manifest`. |
@@ -81,7 +83,7 @@ with every byte escaped) fits.
 | `prepared` | `mode` (the chosen mode, e.g. `1280x720@60`), `connector` (e.g. `HDMI-A-1`; with `--simulate-kms` the `--connector` given, if any), `mode_source` (how `mode` was chosen: `crtc` — the CRTC's at open, no modeset; `closest` — `WxH@Hz`'s nearest offered; `preferred` / `highest` — `WxH` without a fitting CRTC mode; absent in the check modes), `gl_renderer`, `gl_version`, `gles2`, `presets` (eligible count), `crtc_mode_valid` and `crtc_mode` (only when valid): what the CRTC scanned out when the card was opened. GL is up, the first preset warmed and a frame rendered; not master. |
 | `presenting` | `modeset` (true = the mode set differs from the last one scanned out before the handover: the CRTC's at take if it still had one, else the one in `prepared`), `master_ms`, `crtc_lit` (the CRTC still had a mode at take; Emerge's stop detaches it, so this is normally false and SetCrtc re-enables the CRTC, at the same timing when `modeset` is false). |
 | `released` | Ack for `release`. |
-| `loading` | `preset` (preset id): about to load and warm up this preset; written before any GPU work for it (its level, preload, warm-up frame), for every candidate tried (a failed one is followed by `skip`). A vc4 GPU hang can reset the whole device (the kernel logs `[drm] Resetting GPU.` and the Pi reboots within seconds); the BEAM persists this so the preset is skipped after the reboot. A `preset` event that keeps the same preset (`lock`, `unlock`, `step_down`) has no `loading` before it. |
+| `loading` | `preset` (preset id): about to load and warm up this preset; written before any GPU work for it (its level, preload, warm-up frame), for every candidate tried (a failed one is followed by `skip`). A vc4 GPU hang can reset the whole device (the kernel logs `[drm] Resetting GPU.` and the Pi reboots within seconds); the BEAM persists this so the preset is skipped after the reboot. A `preset` event that keeps the same preset (`lock`, `unlock`, `profile`, `step_down`) has no `loading` before it. |
 | `preset` | `file` (preset id), `locked`, `rung` (internal WxH), `cause` (`start`, `take`, `rotate`, `next`, `prev`, `play`, `eject`, `lock`, `unlock`, `step_down`), `cut` (true = no blend). `eject` is also the cut away from a `high_frequency` preset (it can name the preset already playing: its blend in was completed). Sent whenever the showing preset, its lock or its rung changes. |
 | `skip` | `preset`, `reason`, optional `message` (the first line of the error), `fps` (with `budget`, when a window was measured: the preset's last measured frame rate rounded down to one decimal, which the BEAM keeps so a lower minimum can bring it back): the preset can't be drawn here (persist it for this pack version). Reasons: `register_allocate` (vc4 register allocation failed), `translate_error` / `compile_error` / `link_error` (a warp or composite shader failed and projectM fell back to its default), `shader_error` (another error-level projectM log during the warm-up), `load_failed` (unreadable or unparsable preset), `draw_dropped` (sentinel pixel untouched), `budget` (below the floor at the last rung), `gpu_hang` (the kernel reset the GPU while it was loading or showing; `message` is the kernel's line; see "Failure detection"). |
 | `stats` | Every `--stats-s`, in every phase (the BEAM's liveness signal, see "Failure detection"): `fps` (presented), `frames`, `flip_ms` (mean flip-to-flip), `frame_ms` / `frame_ms_max` (CPU render + submit), `late` (flips past their slot), `rung`, `interval`, `temp_c`, `arm_mhz`, `gpu_ms` (only with `GL_EXT_disjoint_timer_query`, which vc4 lacks), `preset`, `pcm_ok` / `pcm_silent` (frames with ring audio / silence), `warmups`, `warmup_ms_max`, `shader_stages` / `cached_stages` (translated shader stages warmed up, and those read from the pack's shader cache), `stderr_discarded` (driver stderr bytes dropped). |
@@ -462,6 +464,28 @@ built static at -O2 with the playlist library off. The renderer needs the
 fork's APIs (shader cache, preload, load results) and, on rpi4/rpi5, its
 direct-render blur passes.
 
+### Firmware defaults
+
+The `rpi3`, `rpi4` and `rpi5` builds set `MILKDROP_OPTIMIZED=ON`.
+CMake copies the pinned checkout into the target build directory and
+applies the six patches in [build order](OptimizedProjectM.cmake).
+The app launches the renderer with
+`--feedback-options 63 --direct-output --adaptive-mesh --fast-selection`.
+The flags enable refresh-aware pacing and RAM-only performance history.
+Hardware scaling requires a successful DRM plane test for the chosen
+size. Unsupported sizes use GL.
+
+Pi 4 and Pi 5 also receive the saved [rendering mode](#performance-and-quality).
+Pi 3 keeps the GLES2 backend, preset exclusions and starting size hints,
+the 640×360 and 480×270 ladder, and one frame every two vblanks.
+GLES3-only attachment and framebuffer operations remain guarded in projectM.
+Use the `:baseline` benchmark setting to compare the original path and
+delete the setting to restore the board default.
+
+The manual patch instructions below are for standalone development
+builds with `MILKDROP_OPTIMIZED=OFF`. A firmware source override
+must contain the unpatched fork with the bundled evaluator initialized.
+
 To build against a local fork checkout instead of the pin:
 
 ```
@@ -505,3 +529,343 @@ Emerge.
 `--test-tone` feeds a synthetic beat (120 BPM kick, hi-hat, sine sweep)
 whenever the ring gives silence, for visual checks without a playing
 stream.
+
+## HDMI baseline and output-copy experiment
+
+Both paths use the normal display handover and existing cost guard. Firmware enables the full pipeline described above. The baseline works with the pinned
+fork. The experiment needs [borrow-output.patch](borrow-output.patch)
+against that same revision. Apply it to a **separate** checkout with
+`vendor/projectm-eval` initialized. From the proxy repository root run
+
+```sh
+git -C "$MILKDROP_PROJECTM_SOURCE_DIR" apply --check "$PWD/c_src/milkdrop_renderer/borrow-output.patch"
+git -C "$MILKDROP_PROJECTM_SOURCE_DIR" apply "$PWD/c_src/milkdrop_renderer/borrow-output.patch"
+```
+
+Export `MILKDROP_PROJECTM_SOURCE_DIR` as the absolute path to that checkout
+for the firmware build described above. Use the same patched binary for
+both trials. The experiment skips the final projectM copy by sampling its
+output immediately in the existing GL upscaler. The preset keeps ownership.
+Transitions, active user sprites and sentinel checks still use the internal
+FBO. Requesting the experiment on an unpatched build fails at startup.
+
+For an off-device correctness check with Mesa, run the following twice,
+once with `gles2=ON` and once with `gles2=OFF`.
+
+```sh
+gles2=ON
+build=$(mktemp -d)
+cmake -S c_src/milkdrop_renderer -B "$build" -DMILKDROP_GLES2="$gles2" \
+  -DFETCHCONTENT_SOURCE_DIR_PROJECTM="$MILKDROP_PROJECTM_SOURCE_DIR" \
+  -DMILKDROP_BORROW_TEST=ON
+cmake --build "$build" --target milkdrop_borrow_test -j4
+EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 "$build/milkdrop_borrow_test"
+```
+
+For HDMI trials on a test device, set the variant in IEx before entering
+MilkDrop. Leave and re-enter MilkDrop after changing the variant. Use a
+test profile since the normal session still persists skips and selections.
+
+```elixir
+Application.put_env(:universal_proxy, :milkdrop_benchmark, :baseline)
+# While presenting, after the first full reporting period
+UniversalProxy.Display.status().milkdrop.stats
+# Repeat on the same locked preset with the same audio
+Application.put_env(:universal_proxy, :milkdrop_benchmark, :borrow_output)
+# Restore ordinary operation for future sessions
+Application.delete_env(:universal_proxy, :milkdrop_benchmark)
+```
+
+The equivalent renderer flags are `--benchmark` and `--borrow-output`.
+The latter enables both telemetry and the optimization. Each stats event
+adds the mode, refresh_hz, configured mesh, rendered_frames, borrowed_frames
+and flip_samples. Only real DRM flip intervals contribute to flip_p50_ms,
+flip_p95_ms and flip_p99_ms. These are nearest-rank percentiles over the
+first 32,768 positive intervals per report. No samples means no percentiles.
+Rendered counts can differ from presented counts due to pipelining.
+
+Compare complete reporting periods after warm-up at matching mode, preset,
+rung and interval. Check that borrowed_frames is positive on steady trial
+frames and zero on the baseline. Discard periods spanning a switch or
+step-down. Compare FPS, late flips and tail intervals alongside temperature
+and CPU clocks. The software test compares four deterministic frames before
+upscaling and checks transition fallback. It cannot measure HDMI performance.
+
+### Feedback and display scaling trials
+
+Apply [feedback.patch](feedback.patch) **after** the borrowed output patch
+in the same local projectM checkout, then rebuild the renderer.
+
+```sh
+git -C "$MILKDROP_PROJECTM_SOURCE_DIR" apply --check "$PWD/c_src/milkdrop_renderer/feedback.patch"
+git -C "$MILKDROP_PROJECTM_SOURCE_DIR" apply "$PWD/c_src/milkdrop_renderer/feedback.patch"
+```
+
+The renderer accepts `--feedback-options N` with the following additive bits.
+Zero keeps the original feedback passes. Any explicit value enables stats.
+
+| Bit | Change |
+| --- | --- |
+| 1 | Reuse the previous composite input for the warp if the scratch image is intact and vectors have not modified feedback. Classic effects that swap the scratch texture still flip. |
+| 2 | On GLES3, omit the RG16F vector attachment for zero-alpha presets with no reference to mv_a in init or per-frame code. |
+| 4 | Upload mesh positions, radius/angle and indices only on geometry changes. GLES2 already does this. |
+
+The separate `--plane-scale` trial keeps full-size GBM buffers. It draws
+only the internal-size image in the top left and has the primary DRM plane
+scale that rectangle to the HDMI mode. This reduces fragment work while
+retaining a presentation draw. After the initial full-size frame, each
+ladder size is checked with an atomic test-only commit. Unsupported sizes
+use GL. A failed scaled submission discards the cropped frame and disables
+scaling for the rest of that take. The next full-size submission restores
+the whole source rectangle. Check `scaled_flips` against `frames` in stats
+to confirm hardware use. Each queued frame retains its own source size.
+
+On firmware with both patches, the `:milkdrop_benchmark` application setting
+accepts `:feedback` for borrowed output plus all three bits and `:plane_scale`
+for the same configuration plus hardware scaling. Neither is a default.
+The optional EGL test now also compares feedback-dependent pixels and a
+preset enabling motion vectors after startup, individually and combined.
+
+### Direct composite and adaptive mesh trials
+
+Apply [direct-output.patch](direct-output.patch) after the two patches
+above in the local projectM checkout. Rebuild with the same source override.
+
+```sh
+git -C "$MILKDROP_PROJECTM_SOURCE_DIR" apply --check "$PWD/c_src/milkdrop_renderer/direct-output.patch"
+git -C "$MILKDROP_PROJECTM_SOURCE_DIR" apply "$PWD/c_src/milkdrop_renderer/direct-output.patch"
+```
+
+* `--direct-output` enables the plane scaling and borrowed output trials.
+  When the internal size matches the screen or has passed the plane test,
+  projectM can draw a programmable composite directly into the scanout
+  surface. This removes the last textured quad. No framebuffer readback
+  is required. At a preset switch the previous shader, uniforms and mesh
+  can replay just that composite into a texture to seed the incoming
+  preset. Warm-up checks, blends, sprites, classic effects and unsupported
+  scaling retain the existing paths.
+* `--adaptive-mesh` enables timing and borrowed output. It can be combined
+  with either scaler and excludes `--mesh`. An uncached activation starts at
+  48×36. After 30 presented samples, a mean interval over 110% of budget
+  with mesh evaluation consuming at least 30% of budget triggers a trial
+  of 32×24, then potentially 24×18. A trial saving less than 5% of mean
+  frame interval reverts one step. The normal guard resettles after each
+  change. This changes warp detail and the number of expression evaluations.
+  The heuristic excludes empty vertex programs, explicit mesh references,
+  and common random, shared-register and buffer expressions. It cannot
+  prove visual equivalence for arbitrary preset code.
+* `direct_frames` counts frames drawn directly during the reporting period.
+  Compare it to `rendered_frames` and check `scaled_flips` for presentation.
+  `mesh_ms` measures elapsed CPU-side mesh calculation before buffer uploads,
+  averaged across rendered frames. It includes zero on unmeasured frames
+  such as blends. `mesh_changes` includes reversions. `mesh` reports the
+  current grid. Exclude mixed windows from comparisons.
+
+The `:milkdrop_benchmark` setting accepts `:direct` or `:adaptive` (direct
+plus adaptive mesh). Both include all three feedback options. Keep the
+same HDMI mode, ladder and preset when comparing with `:plane_scale`.
+The EGL test exercises an offset destination, compares feedback and
+dynamic vector frames, compares the first frame after a cut and checks
+that a blend falls back. Physical panel image quality still needs review.
+
+For a Pi 4 high-refresh session, set
+`Application.put_env(:universal_proxy, :milkdrop_benchmark, :high_refresh)`
+before entering MilkDrop on the patched firmware. This adds
+`--high-refresh` to the adaptive configuration. When the active refresh
+is at least 99 Hz, the renderer uses GLES3, the ladder matches the Pi 4
+default and no interval was specified, it tries 960×540 and then 768×432
+at full refresh. At half refresh it starts again at 960×540 and can step
+down through 768×432, 640×360 and 480×270. Thermal limits still apply.
+The timing stays fixed throughout. Delete the application setting before
+restarting MilkDrop to return to normal operation.
+
+### Internal-size scanout trial
+
+Use `:compact_scanout` in place of `:high_refresh` to add
+`--compact-scanout`. The flag also works alone with the normal compositor.
+It enables benchmark stats and plane scaling. The first frame and each
+new DRM takeover still use the full HDMI-size window. After the normal
+plane probe, the renderer lazily creates an XRGB8888 GBM/EGL window at
+each supported internal size. It validates the actual smaller framebuffer
+with an atomic test commit before submitting a flip. Compare
+`compact_flips` with `scaled_flips` and `frames` in settled windows.
+
+Each frame stays associated with its own window until released. The
+renderer retains up to four smaller windows across size changes, plus
+the full-size window. Smaller active buffers do not guarantee lower
+total memory use. Failure to allocate, swap, register or present a
+smaller buffer disables the trial for that process. The full-size crop
+path remains available, with GL scaling if the plane cannot scale.
+
+### Refresh-aware pacing trial
+
+On the patched build, set
+`Application.put_env(:universal_proxy, :milkdrop_benchmark, :refresh_aware)`
+before starting MilkDrop. Compare with `:high_refresh` using the same
+preset and HDMI timing. Both include the adaptive mesh, direct output
+and feedback options. The standalone `--refresh-aware` flag enables
+the high-refresh ladder and cadence checks independently of projectM
+patches. Explicit `--interval` keeps the original pacing policy.
+
+The guard measures DRM presentation timestamps after settling. Each
+window spans at least two seconds. At 120 Hz, interval 1 targets 120 FPS
+and interval 2 targets 60 FPS. Each window must reach 98% of its target
+with at most 2% of flips more than half a vblank late. Two consecutive
+misses move to the next eligible level. Two consecutive passes cache
+the level for the session. Blends, mesh changes, takeovers and level
+changes restart measurement. A gross overload at full refresh still
+steps down after 60 flips below 90% of refresh, ignoring the worst flip
+for that quick check.
+
+Once no eligible lower level remains, only the configured minimum FPS
+with its usual 1 FPS slack determines whether to skip. The GLES2 path
+still starts at interval 2 and respects preset hints. The policy changes
+the internal render size and presentation interval without changing
+HDMI timing. Short presets can rotate before the search completes.
+
+### Faster resolution selection
+
+Use `:fast_selection` in place of `:refresh_aware` for the patched
+renderer trial. The standalone `--fast-selection` flag includes
+`--refresh-aware` and its ladder. Explicit `--interval` still takes
+precedence. Firmware enables fast selection.
+
+After the usual settling period, the guard can reject an overloaded
+level early if another eligible level exists. It looks for misses
+throughout the sample to avoid reducing detail after one brief stall.
+
+| Presentation interval | Sample | Required late flips |
+| --- | --- | --- |
+| Every vblank | 30 flips | At least 5 in each group of 10 |
+| Every second vblank | 30 flips | At least 2 in each group of 10 |
+| Every second vblank | 90 flips | At least 5 overall and at least 1 in each group of 30 |
+
+These checks only run during the first two-second measurement window
+after settling and only on uncached trials. The 90-flip check applies
+only if that many frames fit before the window closes. Misses during
+blends or before a mesh change do not carry over. Each rejection moves
+one level at a time. Acceptance, sustained borderline misses and the
+final minimum-FPS decision still use the refresh-aware policy, including
+its existing 60-flip full-rate check. No shortcut skips a preset.
+
+### Performance and Quality
+
+Use **Audio → MilkDrop → Rendering mode** on Pi 4 and Pi 5. Only the
+preference is saved. A live `{"cmd":"set_profile","value":"quality"}` or
+`"performance"` change keeps the preset and HDMI mode, clears the RAM
+timing history and restarts selection subject to any thermal limit.
+The separate minimum frame rate still controls skipping.
+
+* **Performance** (default) tries 960×540, 768×432 and 704×396 at
+  120 FPS on a Pi 4 driving a 120 Hz display. Pi 5 first tries 1280×720.
+  If these miss cadence, selection restarts at the largest Performance
+  size at half refresh. The extra 704×396 attempt can increase startup
+  time for presets that need half refresh.
+* **Quality** starts at 1280×720 on both boards and tries 960×540,
+  768×432, 704×396 and 640×360 in order. Pi 4 also has 480×270.
+  On 120 Hz HDMI it presents every second vblank to target 60 FPS.
+  On 100 Hz HDMI it targets 50 FPS for even frame spacing.
+* At 60 Hz both profiles try every available size at 60 FPS before
+  considering 30 FPS. At 50 Hz they follow the same rule at 50 FPS.
+
+`--profile performance` and `--profile quality` imply `--fast-selection`.
+Only standard board ladders get new sizes. An explicit `--interval`
+overrides automatic pacing. The app omits profiles during benchmark
+overrides so previous experiments retain their original selection rules.
+
+### Renderer-local performance cache
+
+The cost guard remembers each preset's level (internal size and vblank
+interval) in RAM. With adaptive mesh enabled, an accepted level also
+records the grid used by the presented frame. The renderer reuses that
+grid on the next activation, with fresh timing samples. A blend keeps
+the shared grid at 48×36 until the outgoing preset has finished.
+Fixed mesh settings are unaffected. No additional option is needed.
+
+Benchmark stats include `cache_hit` for the current activation. It
+indicates whether the renderer started with a remembered level. It
+does not change when that activation subsequently earns a cache entry.
+The guard continues to measure performance and can step down again.
+A change to the minimum FPS clears the choices. Replacing or removing
+a user preset forgets its entry. A thermal clamp cannot reuse a grid
+from a different level. HDMI timing and the ladder belong to a single
+renderer instance, so a new instance always starts empty.
+
+There is no file, database, pack update or background save for these
+choices. The lifetime is one renderer process, including any release
+and retake within that process. This is separate from the pack's shader
+cache and existing preset settings.
+
+### Fold texture flips into sampling
+
+Apply [folded-flips.patch](folded-flips.patch) after the borrowed output,
+feedback and direct output patches. Use a clean build so that both
+embedded default warp shaders are regenerated.
+
+```sh
+git -C "$MILKDROP_PROJECTM_SOURCE_DIR" apply --check "$PWD/c_src/milkdrop_renderer/folded-flips.patch"
+git -C "$MILKDROP_PROJECTM_SOURCE_DIR" apply "$PWD/c_src/milkdrop_renderer/folded-flips.patch"
+```
+
+Feedback bit 8 enables this trial. Compare mask 15 with mask 7, or
+`:folded_flips` with `:fast_selection` in the application benchmark
+setting. Firmware includes folded flips. In benchmark
+stats, `flip_draws` counts actual full-frame orientation passes in
+MilkDrop since the last report. It includes warm-ups and both sides
+of a blend, and excludes copies for other purposes. Compare against
+`rendered_frames` after settling.
+
+For supported translated GLSL, flip only the coordinates at direct
+filtered reads of the main image. The transformation happens after
+reading the shader cache and never writes it back. The default warp
+keeps motion-vector UVs unchanged. Textured shapes adjust their UVs
+only when reading the native feedback image. Classic echo and gamma
+draws reflect the geometry and texture coordinates together so the
+final image needs no correction pass. Unsupported sampler uses,
+including point reads, retain the original copy for that stage.
+A shader compiler rejecting the variant retries the original GLSL.
+
+### Skip tile loads before full overwrites
+
+Apply [tile-discard.patch](tile-discard.patch) after folded flips and
+rebuild projectM and the renderer with the same source override.
+
+```sh
+git -C "$MILKDROP_PROJECTM_SOURCE_DIR" apply --check "$PWD/c_src/milkdrop_renderer/tile-discard.patch"
+git -C "$MILKDROP_PROJECTM_SOURCE_DIR" apply "$PWD/c_src/milkdrop_renderer/tile-discard.patch"
+```
+
+Feedback bit 16 clears the internal destination before full warp and
+composite draws so tile GPUs can skip loading its previous contents.
+The feedback source is a separate texture. On GLES3 the direct path
+invalidates the default framebuffer before drawing the scanout crop.
+Only use this option when pixels outside that crop are disposable.
+Caller-owned direct FBOs and GLES2 direct output skip invalidation.
+Shaders containing GLSL `discard`, including translated HLSL `clip`,
+retain their destination. Compare mask 31 with 15, or `:tile_discard`
+with `:folded_flips` in the application benchmark setting. Firmware includes tile discard.
+
+### Per-vertex arithmetic trial
+
+Apply [mesh-arithmetic.patch](mesh-arithmetic.patch) after tile discard.
+This uses the internal tree representation of the pinned, bundled
+projectM-eval. The renderer build already selects that dependency.
+
+```sh
+git -C "$MILKDROP_PROJECTM_SOURCE_DIR" apply --check "$PWD/c_src/milkdrop_renderer/mesh-arithmetic.patch"
+git -C "$MILKDROP_PROJECTM_SOURCE_DIR" apply "$PWD/c_src/milkdrop_renderer/mesh-arithmetic.patch"
+```
+
+Feedback bit 32 lowers straight-line per-vertex assignments to a list of
+operations once at preset load. Variables stay live. Each vertex still
+executes the original statements in order using the original grid.
+Arithmetic, sine, cosine, absolute value and simple comparisons are
+supported. Unsupported programs, including branches, loops and buffer
+operations, use the original evaluator throughout. The list is owned by
+the preset in RAM and is released with it.
+
+Compare masks 31 and 63 with the same mesh and interval to isolate
+`mesh_ms`. Compare `:tile_discard` and `:mesh_arithmetic` for adaptive
+selection. Firmware defaults to `:mesh_arithmetic`. For Pi 4 performance sweeps,
+always include `flexi - gone wrong [visitation 39].milk` in every
+variant and report its resolution, mesh, FPS and late frames separately.

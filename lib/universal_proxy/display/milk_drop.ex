@@ -105,6 +105,7 @@ defmodule UniversalProxy.Display.MilkDrop do
     * `--ladder` — comma-separated internal-resolution rungs, highest
       first; the renderer steps down per preset and skips past the last;
     * `--rotate-s` — auto-rotation interval in seconds (10..120);
+    * `--profile` — performance or quality on Pi 4 and Pi 5;
     * `--min-fps` — the frame rate a preset must hold (the Store's
       `min_fps`); presets that can't hold it at the last rung are skipped;
     * `--skip-file` — UTF-8 text, one preset id (a pack-relative file or
@@ -140,6 +141,7 @@ defmodule UniversalProxy.Display.MilkDrop do
       current preset;
     * `{"cmd":"set_rotate","value":N}` — rotation interval in seconds;
     * `{"cmd":"set_high_frequency","value":B}` — include `high_frequency/`;
+    * `{"cmd":"set_profile","value":S}` — switch rendering mode live;
     * `{"cmd":"set_min_fps","value":N}` — the minimum frame rate;
     * `{"cmd":"reload_user"}` — re-read `--user-dir`'s manifest: new
       uploads join the rotation, deleted ones leave it (one showing keeps
@@ -291,6 +293,9 @@ defmodule UniversalProxy.Display.MilkDrop do
   # Time the reaper's supervisor allows it to SIGKILL the renderer on shutdown.
   @reaper_shutdown_ms 5_000
   @target Mix.target()
+  @doc false
+  def default_pipeline(target) when target in [:rpi3, :rpi4, :rpi5], do: :mesh_arithmetic
+  def default_pipeline(_), do: nil
 
   @events %{
     "prepared" => :prepared,
@@ -391,6 +396,10 @@ defmodule UniversalProxy.Display.MilkDrop do
   def set_high_frequency(server, enabled?) when is_boolean(enabled?),
     do: command(server, %{cmd: "set_high_frequency", value: enabled?})
 
+  @doc "Change the running renderer's resolution and frame rate policy."
+  def set_profile(server, profile) when profile in ["performance", "quality"],
+    do: command(server, %{cmd: "set_profile", value: profile})
+
   @doc "Set the minimum frame rate a preset must hold."
   @spec set_min_fps(GenServer.server(), pos_integer()) :: :ok
   def set_min_fps(server, fps) when is_integer(fps) and fps > 0,
@@ -450,6 +459,25 @@ defmodule UniversalProxy.Display.MilkDrop do
     ])
   end
 
+  @direct ~w(--feedback-options 7 --direct-output)
+  @adaptive @direct ++ ["--adaptive-mesh"]
+  @fast ~w(--direct-output --adaptive-mesh --fast-selection)
+  @pipeline_args %{
+    baseline: ["--benchmark"],
+    borrow_output: ["--borrow-output"],
+    feedback: ~w(--borrow-output --feedback-options 7),
+    plane_scale: ~w(--borrow-output --feedback-options 7 --plane-scale),
+    direct: @direct,
+    adaptive: @adaptive,
+    high_refresh: @adaptive ++ ["--high-refresh"],
+    compact_scanout: @adaptive ++ ~w(--high-refresh --compact-scanout),
+    refresh_aware: @adaptive ++ ["--refresh-aware"],
+    fast_selection: ["--feedback-options", "7" | @fast],
+    folded_flips: ["--feedback-options", "15" | @fast],
+    tile_discard: ["--feedback-options", "31" | @fast],
+    mesh_arithmetic: ["--feedback-options", "63" | @fast]
+  }
+
   @doc """
   The renderer's argv (see "Renderer CLI contract") for `config`: `:mode`,
   `:pack_dir`, `:ladder`, `:skip_file`, `:settings` and the optional
@@ -460,6 +488,8 @@ defmodule UniversalProxy.Display.MilkDrop do
     settings = Map.merge(Store.defaults(), config[:settings] || %{})
 
     [
+      Map.get(@pipeline_args, config[:benchmark], []),
+      if(config[:profiles], do: ["--profile", settings.profile], else: []),
       ["--mode", format_mode(mode)],
       ["--pack-dir", pack_dir],
       if(config[:user_dir], do: ["--user-dir", config.user_dir], else: []),
@@ -490,6 +520,11 @@ defmodule UniversalProxy.Display.MilkDrop do
     n = System.unique_integer([:positive])
 
     config = %{
+      profiles:
+        @target in [:rpi4, :rpi5] and
+          is_nil(Application.get_env(:universal_proxy, :milkdrop_benchmark)),
+      benchmark:
+        Application.get_env(:universal_proxy, :milkdrop_benchmark, default_pipeline(@target)),
       mode: Keyword.fetch!(opts, :mode),
       pack_dir: Keyword.fetch!(opts, :pack_dir),
       user_dir: Keyword.get_lazy(opts, :user_dir, &default_user_dir/0),

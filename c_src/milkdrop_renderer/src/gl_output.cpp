@@ -104,7 +104,10 @@ bool GlOutput::init(gbm_device* gbm, gbm_surface* surface, int width, int height
         err = "eglCreateContext failed";
         return false;
     }
-    surface_ = eglCreateWindowSurface(display_, config, reinterpret_cast<EGLNativeWindowType>(surface), nullptr);
+    full_ = active_ = surface;
+    device_ = gbm;
+    config_ = config;
+    full_surface_ = surface_ = eglCreateWindowSurface(display_, config, reinterpret_cast<EGLNativeWindowType>(surface), nullptr);
     if (surface_ == EGL_NO_SURFACE || !eglMakeCurrent(display_, surface_, surface_, context_)) {
         err = "EGL surface creation failed";
         return false;
@@ -216,18 +219,30 @@ bool GlOutput::sentinel_untouched() {
     return px[0] == 255 && px[1] == 0 && px[2] == 255 && px[3] == 0;
 }
 
-bool GlOutput::present_internal() {
+bool GlOutput::present_internal(GLuint borrowed, bool scaled) {
     if (bind_vertex_array_ != nullptr) bind_vertex_array_(0);
     if (bind_sampler_ != nullptr) bind_sampler_(0, 0);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glViewport(0, 0, width_, height_);
+    // The DRM source starts at the top left. GL viewport Y starts at the bottom.
+    if (scaled)
+        glViewport(0, crop_y(), internal_.width, internal_.height);
+    else
+        glViewport(0, 0, width_, height_);
     glDisable(GL_BLEND);
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_CULL_FACE);
     glUseProgram(program_);
     glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, texture_);
+    glBindTexture(GL_TEXTURE_2D, borrowed ? borrowed : texture_);
+    if (borrowed) {
+        // projectM normally supplies a sampler. Match the internal target even
+        // on GLES2 without sampler objects (NPOT textures must clamp).
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
     glUniform1i(image_uniform_, 0);
     glBindBuffer(GL_ARRAY_BUFFER, quad_);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
@@ -280,6 +295,35 @@ double GlOutput::take_gpu_ms() {
     return ms;
 }
 
+// Keep the original window for take, modesets and fallback. A queued
+// or scanned-out BO can outlive a rung change, so retain its window too.
+bool GlOutput::select_scanout(bool compact) {
+    auto bind = [&](gbm_surface* native, EGLSurface egl) {
+        if (active_ == native) return true;
+        if (!eglMakeCurrent(display_, egl, egl, context_)) return false;
+        active_ = native;
+        surface_ = egl;
+        return true;
+    };
+    if (!compact) return bind(full_, full_surface_);
+    for (const auto& window : windows_)
+        if (window.size == internal_) return bind(window.native, window.egl);
+
+    // Bound allocations even for custom ladders.
+    if (windows_.size() >= 4) return false;
+    auto* native = gbm_surface_create(device_, internal_.width, internal_.height, GBM_FORMAT_XRGB8888,
+                                      GBM_BO_USE_RENDERING | GBM_BO_USE_SCANOUT);
+    if (!native) return false;
+    auto egl = eglCreateWindowSurface(display_, config_, reinterpret_cast<EGLNativeWindowType>(native), nullptr);
+    if (egl == EGL_NO_SURFACE || !bind(native, egl)) {
+        if (egl != EGL_NO_SURFACE) eglDestroySurface(display_, egl);
+        gbm_surface_destroy(native);
+        return false;
+    }
+    windows_.push_back({internal_, native, egl});
+    return true;
+}
+
 void GlOutput::destroy() {
     if (display_ == EGL_NO_DISPLAY) return;
     if (context_ != EGL_NO_CONTEXT) {
@@ -290,7 +334,12 @@ void GlOutput::destroy() {
         if (texture_ != 0) glDeleteTextures(1, &texture_);
     }
     eglMakeCurrent(display_, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-    if (surface_ != EGL_NO_SURFACE) eglDestroySurface(display_, surface_);
+    for (const auto& window : windows_) {
+        eglDestroySurface(display_, window.egl);
+        gbm_surface_destroy(window.native);
+    }
+    windows_.clear();
+    if (full_surface_ != EGL_NO_SURFACE) eglDestroySurface(display_, full_surface_);
     if (context_ != EGL_NO_CONTEXT) eglDestroyContext(display_, context_);
     eglTerminate(display_);
     display_ = EGL_NO_DISPLAY;

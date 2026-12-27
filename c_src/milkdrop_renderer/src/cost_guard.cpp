@@ -1,15 +1,21 @@
 #include "cost_guard.h"
+#include "frame_pacer.h"
 
 #include <algorithm>
+#include <cmath>
 
 namespace md {
 
 CostGuard::CostGuard(Config config) : config_(config) {
     if (config_.rungs == 0) config_.rungs = 1;
     if (config_.start_interval < 1) config_.start_interval = 1;
+    if (config_.refresh_hz <= 1) config_.refresh_aware = false;
     if (config_.window_frames < 2) config_.window_frames = 2;
     const int i0 = config_.start_interval;
-    if (i0 == 1) levels_.push_back({0, 1, 0});
+    if (i0 == 1) {
+        auto count = std::clamp(config_.full_rate_rungs, size_t{1}, config_.rungs);
+        for (size_t r = 0; r < count; ++r) levels_.push_back({r, 1, 0});
+    }
     for (size_t r = 0; r < config_.rungs; r++) levels_.push_back({r, i0 == 1 ? 2 : i0, 0});
     apply_floors();
 }
@@ -21,7 +27,7 @@ void CostGuard::apply_floors() {
     const double floor = target - MIN_FPS_SLACK;
     const bool half_rate_holds = config_.refresh_hz / 2 >= floor;
     for (GuardLevel& l : levels_) {
-        if (l.interval == 1)
+        if (l.interval == 1 && !config_.refresh_aware)
             l.min_fps = half_rate_holds ? std::max(0.9 * config_.refresh_hz, floor) : floor;
         else
             l.min_fps = floor;
@@ -30,7 +36,8 @@ void CostGuard::apply_floors() {
 
 bool CostGuard::reachable(size_t level) const {
     const GuardLevel& l = levels_[level];
-    return l.interval == 1 || config_.refresh_hz <= 0 || config_.refresh_hz / l.interval >= l.min_fps;
+    return l.rung >= rung_floor_ &&
+           (l.interval == 1 || config_.refresh_hz <= 0 || config_.refresh_hz / l.interval >= l.min_fps);
 }
 
 size_t CostGuard::reachable_from(size_t level) const {
@@ -46,13 +53,12 @@ size_t CostGuard::clamp_to_floor(size_t level) const {
 size_t CostGuard::begin(const std::string& file, size_t hint_rung) {
     file_ = file;
     detached_ = false;
-    window_.clear();
-    settle_left_ = config_.settle_frames;
+    resettle();
     last_fps_ = -1;
     auto it = settled_.find(file);
     size_t level = 0;
     if (it != settled_.end()) {
-        level = it->second;
+        level = it->second.level;
     } else {
         while (level + 1 < levels_.size() && levels_[level].rung < hint_rung) level++;
     }
@@ -63,12 +69,51 @@ size_t CostGuard::begin(const std::string& file, size_t hint_rung) {
     return level_;
 }
 
-CostGuard::Verdict CostGuard::on_flip(int64_t interval_us, bool measurable) {
+bool CostGuard::has_choice() const {
+    auto it = settled_.find(file_);
+    return !detached_ && it != settled_.end() && it->second.level == level_;
+}
+
+int CostGuard::cached_mesh_width() const {
+    return has_choice() ? settled_.at(file_).mesh_width : 0;
+}
+
+void CostGuard::resettle() {
+    settle_left_ = config_.settle_frames;
+    window_.clear();
+    elapsed_us_ = 0;
+    late_ = 0;
+    streak_ = 0;
+}
+
+// Only shorten an initial trial. Keep the normal confirmation windows
+// for a cached choice, after a pass, and at the last playable level.
+bool CostGuard::overloaded(int64_t period_us) const {
+    const size_t n = window_.size();
+    const int interval = current().interval;
+    if (streak_ != 0 || (n != 30 && !(n == 90 && interval == 2))) return false;
+    if (has_choice() || reachable_from(level_ + 1) == levels_.size()) return false;
+
+    // Reject gross overload after 30 flips. At half refresh also check
+    // for less severe but sustained misses after 90. A single burst
+    // around a sample boundary must not force a smaller render target.
+    const size_t per_third = interval == 1 ? 5 : (n == 30 ? 2 : 1);
+    if (late_ < std::max(3 * per_third, size_t{5})) return false;
+    const size_t third = n / 3;
+    for (size_t start = 0; start < n; start += third) {
+        size_t misses = 0;
+        for (size_t i = start; i < start + third; ++i)
+            if (FramePacer::late_flip(window_[i], period_us, interval)) ++misses;
+        if (misses < per_third) return false;
+    }
+    return true;
+}
+
+CostGuard::Verdict CostGuard::on_flip(int64_t interval_us, bool measurable, int mesh_width) {
     if (file_.empty()) return Verdict::None;
     if (!measurable) {
         // A blend in progress: the clean measurement restarts after it.
-        settle_left_ = config_.settle_frames;
-        window_.clear();
+        resettle();
         return Verdict::None;
     }
     if (settle_left_ > 0) {
@@ -77,6 +122,44 @@ CostGuard::Verdict CostGuard::on_flip(int64_t interval_us, bool measurable) {
     }
     if (interval_us <= 0) return Verdict::None;
     window_.push_back(interval_us);
+    if (config_.refresh_aware) {
+        const int interval = current().interval;
+        const double target = config_.refresh_hz / interval;
+        elapsed_us_ += interval_us;
+        const auto period = std::llround(1e6 / config_.refresh_hz);
+        if (FramePacer::late_flip(interval_us, period, interval)) ++late_;
+        if (config_.fast_selection && overloaded(period)) {
+            last_fps_ = 1e6 * window_.size() / elapsed_us_;
+            return decide(false);
+        }
+        // Preserve the quick full-rate rejection for grossly overloaded
+        // presets. Drop one hitch for this shortcut only.
+        if (interval == 1 && window_.size() == static_cast<size_t>(config_.window_frames) &&
+            reachable_from(level_ + 1) < levels_.size()) {
+            const auto worst = *std::max_element(window_.begin(), window_.end());
+            const double fps = 1e6 * (window_.size() - 1) / (elapsed_us_ - worst);
+            if (fps < 0.90 * target) {
+                last_fps_ = fps;
+                return decide(false);
+            }
+        }
+        if (elapsed_us_ < 2000000) return Verdict::None;
+        last_fps_ = 1e6 * window_.size() / elapsed_us_;
+        const bool cadence = last_fps_ >= 0.98 * target && 50 * late_ <= window_.size();
+        // Irregular presentation alone must never eject the last
+        // playable size, including when the user's floor rules out half rate.
+        const bool last = reachable_from(level_ + 1) == levels_.size();
+        const bool pass = last_fps_ >= current().min_fps && (last || cadence);
+        window_.clear();
+        elapsed_us_ = 0;
+        late_ = 0;
+        const int sign = pass ? 1 : -1;
+        if (streak_ != sign) {
+            streak_ = sign;
+            return Verdict::None;
+        }
+        return decide(pass, mesh_width);
+    }
     if (window_.size() < static_cast<size_t>(config_.window_frames)) return Verdict::None;
 
     // Mean interval with the single worst one dropped (one hitch is not a
@@ -91,10 +174,13 @@ CostGuard::Verdict CostGuard::on_flip(int64_t interval_us, bool measurable) {
     window_.clear();
     const double fps = mean_us > 0 ? 1e6 / mean_us : 0;
     last_fps_ = fps;
-    if (!detached_) fps_[file_] = fps;
+    return decide(fps >= current().min_fps, mesh_width);
+}
 
-    if (fps >= levels_[level_].min_fps) {
-        if (!detached_) settled_[file_] = level_;
+CostGuard::Verdict CostGuard::decide(bool pass, int mesh_width) {
+    if (!detached_) fps_[file_] = last_fps_;
+    if (pass) {
+        if (!detached_) settled_[file_] = {level_, mesh_width};
         return Verdict::Accept;
     }
     const size_t next = reachable_from(level_ + 1);
@@ -104,8 +190,11 @@ CostGuard::Verdict CostGuard::on_flip(int64_t interval_us, bool measurable) {
         return Verdict::Skip;
     }
     level_ = next;
-    if (!detached_) settled_[file_] = level_;
-    settle_left_ = config_.settle_frames;
+    if (!detached_) {
+        if (config_.refresh_aware) settled_.erase(file_);
+        else settled_[file_] = {level_, 0};
+    }
+    resettle();
     return Verdict::StepDown;
 }
 
@@ -115,8 +204,7 @@ CostGuard::Verdict CostGuard::set_min_fps(double min_fps) {
     apply_floors();
     settled_.clear();
     if (file_.empty()) return Verdict::None;
-    settle_left_ = config_.settle_frames;
-    window_.clear();
+    resettle();
     if (reachable(level_)) return Verdict::None;
     // The levels below share its interval: none of them can either.
     file_.clear();
@@ -128,9 +216,8 @@ bool CostGuard::set_rung_floor(size_t rung) {
     size_t clamped = clamp_to_floor(level_);
     if (clamped == level_) return false;
     level_ = clamped;
-    if (!file_.empty() && !detached_) settled_[file_] = level_;
-    settle_left_ = config_.settle_frames;
-    window_.clear();
+    if (!config_.refresh_aware && !file_.empty() && !detached_) settled_[file_] = {level_, 0};
+    resettle();
     return true;
 }
 
@@ -138,8 +225,7 @@ void CostGuard::resume(const Run& run) {
     file_ = run.file;
     detached_ = run.detached;
     level_ = clamp_to_floor(std::min(run.level, levels_.size() - 1));
-    window_.clear();
-    settle_left_ = config_.settle_frames;
+    resettle();
     last_fps_ = -1;
 }
 

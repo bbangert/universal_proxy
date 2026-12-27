@@ -445,10 +445,11 @@ defmodule UniversalProxy.Display.StateMilkDropTest do
   test "a settings change reaches the presenting renderer at once", ctx do
     ctx = ctx |> start_ui() |> presenting()
 
-    settings_changed(ctx, %{rotate_s: 45, include_high_frequency: true})
+    settings_changed(ctx, %{rotate_s: 45, include_high_frequency: true, profile: "quality"})
 
     wait_until(fn ->
-      Enum.take(cmds(ctx.skip_file), -3) == [
+      Enum.take(cmds(ctx.skip_file), -4) == [
+        %{"cmd" => "set_profile", "value" => "quality"},
         %{"cmd" => "set_rotate", "value" => 45},
         %{"cmd" => "set_high_frequency", "value" => true},
         %{"cmd" => "set_min_fps", "value" => 20}

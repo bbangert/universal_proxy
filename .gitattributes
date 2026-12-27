@@ -1,1 +1,4 @@
 rootfs_overlay/etc/firmware_signing.pub binary
+
+# Unified diff context uses a single space for empty source lines.
+c_src/milkdrop_renderer/*.patch whitespace=-blank-at-eol

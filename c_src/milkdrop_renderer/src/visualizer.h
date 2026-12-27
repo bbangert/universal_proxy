@@ -23,8 +23,9 @@ public:
     Visualizer(const Visualizer&) = delete;
     Visualizer& operator=(const Visualizer&) = delete;
 
-    bool create(std::string& err);
+    bool create(std::string& err, unsigned feedback_options = 0);
     void destroy();
+    uint32_t flip_draws() const;
 
     // Fixed settings: projectM never switches presets on its own (the
     // renderer drives rotation), and time comes from set_frame_time.
@@ -65,8 +66,15 @@ public:
 
     void add_pcm(const int16_t* stereo, uint32_t frames);
     // Renders one frame at `time_s` (seconds on the renderer's clock) into
-    // `fbo`.
-    void render(uint32_t fbo, double time_s);
+    // `fbo`, or returns a borrowed texture for immediate presentation.
+    struct Trial {
+        int y = -1;   // negative requests offscreen rendering and mesh timing
+        uint32_t destination = 0;
+        int direct = 0, adaptable = 0;
+        double mesh_ms = 0;
+    };
+    void set_mesh(Resolution size);
+    uint32_t render(uint32_t fbo, double time_s, bool borrow = false, Trial* trial = nullptr);
 
     // Error-level log messages, compared before and after a warm-up.
     uint64_t error_logs() const { return error_logs_; }

@@ -14,7 +14,7 @@ int64_t FramePacer::on_flip(int64_t t_us) {
     int64_t dt = last_flip_us_ > 0 ? t_us - last_flip_us_ : 0;
     last_flip_us_ = t_us;
     // Late: at least half a vblank past the slot.
-    if (dt > 0 && dt > interval_ * period_us_ + period_us_ / 2) late_++;
+    if (late_flip(dt, period_us_, interval_)) late_++;
     return dt;
 }
 

@@ -9,6 +9,7 @@ defmodule UniversalProxy.MilkDrop.Store do
           %{
             include_high_frequency: boolean(),  # default false
             rotate_s: 10..120,                  # default 20
+            profile: "performance" | "quality", # default performance
             min_fps: 20..max, step 5,           # default 20
             locked: String.t() | nil            # a preset id
           }
@@ -191,7 +192,13 @@ defmodule UniversalProxy.MilkDrop.Store do
   # "Cost guard").
   @min_fps_slack 1
 
-  @defaults %{include_high_frequency: false, rotate_s: 20, min_fps: @min_fps_min, locked: nil}
+  @defaults %{
+    profile: "performance",
+    include_high_frequency: false,
+    rotate_s: 20,
+    min_fps: @min_fps_min,
+    locked: nil
+  }
 
   @keys Map.keys(@defaults)
 
@@ -207,6 +214,7 @@ defmodule UniversalProxy.MilkDrop.Store do
   @type settings :: %{
           include_high_frequency: boolean(),
           rotate_s: 10..120,
+          profile: String.t(),
           min_fps: pos_integer(),
           locked: String.t() | nil
         }
@@ -1417,6 +1425,8 @@ defmodule UniversalProxy.MilkDrop.Store do
 
   defp sanitize_field(:rotate_s, v, _fallback) when is_integer(v),
     do: v |> max(@rotate_min) |> min(@rotate_max)
+
+  defp sanitize_field(:profile, v, _fallback) when v in ["performance", "quality"], do: v
 
   defp sanitize_field(:min_fps, v, _fallback) when is_number(v) do
     steps = round((min(max(v, @min_fps_min), max_min_fps()) - @min_fps_min) / @min_fps_step)
