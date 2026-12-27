@@ -21,7 +21,7 @@ set(CMAKE_CXX_FLAGS_RELEASE "-O3 -DNDEBUG" CACHE STRING "" FORCE)
 # build dirs. This also means `-DSENDSPIN_CPP_REF=...` cannot override;
 # for scratch experiments against another ref use
 # `-DFETCHCONTENT_SOURCE_DIR_SENDSPIN-CPP=<local-checkout>` instead.
-set(SENDSPIN_CPP_REF "aaf82f90133f5b03efd4342299c740e92f0f0652" # post-v0.10.0 (main @ #334)
+set(SENDSPIN_CPP_REF "c54293b2a069764f95c891d8bd13176f824b1c48" # post-v0.10.0 (main @ #356)
     CACHE STRING "sendspin-cpp commit SHA to pin" FORCE)
 
 # The player role, plus the display roles (controller, metadata, color,
