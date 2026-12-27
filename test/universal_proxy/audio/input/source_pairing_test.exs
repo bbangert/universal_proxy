@@ -684,6 +684,43 @@ defmodule UniversalProxy.Audio.Input.SourcePairingTest do
       assert_receive {:source_event, @key, {:pairing_required, _}}, 2_000
     end
 
+    for slot <- [:initial, :challenger] do
+      test "refusal opens transport sequencing but leaves #{slot} provisional", ctx do
+        {source, port} = start_source!(ctx)
+
+        if unquote(slot) == :challenger do
+          {_hello, incumbent} = connect_hello!(port)
+          _incumbent = incumbent |> Peer.leave_pairing!() |> Peer.serve_time!(1)
+        end
+
+        {_hello, peer} = connect_hello!(port)
+
+        socket = fn ->
+          state = :sys.get_state(source)
+          if unquote(slot) == :initial, do: state, else: state.challenger
+        end
+
+        %{conn: %{bring_up: {_, _} = deadline}} = socket.()
+
+        peer =
+          Peer.activate!(peer, roles: [], activities: ["pairing"], pairing: @psk_pairing_params)
+
+        {"method_not_supported", peer} = Peer.await_pair_abort!(peer)
+
+        peer =
+          peer
+          |> Peer.send_message!("future/thing", %{})
+          |> Peer.send_plaintext!(<<200, 1, 2, 3>>)
+          |> Peer.send_message!("server/command", %{})
+          |> Peer.activate!(roles: [], activities: ["pairing"], pairing: @psk_pairing_params)
+
+        assert {%{"pairing_index" => 2}, peer} = Peer.await_json!(peer, "pair/abort")
+        assert %{conn: %{activated: false, activities: [], bring_up: ^deadline}} = socket.()
+        _peer = peer |> Peer.leave_pairing!() |> Peer.serve_time!(1)
+        assert %{conn: %{activated: true, bring_up: nil}} = :sys.get_state(source)
+      end
+    end
+
     test "a refused offer cannot evict an incumbent and still counts for arbitration", ctx do
       {source, port} = start_source!(ctx)
       {_hello, first} = connect_hello!(port)

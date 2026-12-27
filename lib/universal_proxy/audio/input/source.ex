@@ -508,6 +508,7 @@ defmodule UniversalProxy.Audio.Input.Source do
     stream_end_pending: false,
     activities: [],
     source_codecs: nil,
+    activation_seen: false,
     activated: false,
     bring_up: nil,
     pairing_discard: false,
@@ -568,10 +569,9 @@ defmodule UniversalProxy.Audio.Input.Source do
     # the session, `nil` under the Sentinel; `activities` are the latest
     # `server/activate`'s; `source_codecs` is `server/hello`'s
     # `source@v1_support.supported_codecs` (`nil` when it sent no such
-    # object, i.e. the server does not support the role); `activated` is set
-    # by the first `server/activate`, before which the server may send
-    # nothing else; `bring_up` is the `{timer, gen}` that drops the connection
-    # if that activation does not arrive in time; `pairing_discard` holds from
+    # object, i.e. the server does not support the role); `activation_seen`
+    # opens transport sequencing even on refusal. Only an admissible offer
+    # sets `activated` and cancels the `bring_up` deadline; `pairing_discard` holds from
     # our own `pair/abort` to the next `server/activate` or re-handshake,
     # while server pairing messages still in flight are dropped instead of
     # closing the connection; `degraded_by` is why the FSM is `:degraded`
@@ -1755,11 +1755,11 @@ defmodule UniversalProxy.Audio.Input.Source do
   # aiosendspin's own client does when the message after `server/hello` is not
   # a `server/activate`.
   defp handle_transport_frame(state, {:json, body}) do
-    activated = state.conn.activated
+    activation_seen = state.conn.activation_seen
 
     case Wire.decode_message(body, inactive_roles: inactive_roles(state)) do
       {:ok, {tag, payload}} -> dispatch_in_sequence(state, tag, payload)
-      {:unknown, type, _payload} when activated -> {:ok, log_unknown(state, type)}
+      {:unknown, type, _payload} when activation_seen -> {:ok, log_unknown(state, type)}
       {:unknown, type, _payload} -> {:error, {:unexpected_message, type, state.fsm}, state}
       {:error, reason} -> {:error, reason, state}
     end
@@ -1770,8 +1770,11 @@ defmodule UniversalProxy.Audio.Input.Source do
   defp handle_transport_frame(state, {:audio, _timestamp_us, _payload}),
     do: {:error, {:unexpected_binary, :source_audio, state.fsm}, state}
 
-  defp handle_transport_frame(%{conn: %{activated: false}} = state, {:binary, type, _payload}),
-    do: {:error, {:unexpected_binary, type, state.fsm}, state}
+  defp handle_transport_frame(
+         %{conn: %{activation_seen: false}} = state,
+         {:binary, type, _payload}
+       ),
+       do: {:error, {:unexpected_binary, type, state.fsm}, state}
 
   # Every other binary type (player, artwork, visualizer, reserved, ...) is one
   # this client does not implement.
@@ -1796,15 +1799,13 @@ defmodule UniversalProxy.Audio.Input.Source do
   defp in_sequence?(%{fsm: :awaiting_server_hello}, tag), do: tag == :server_hello
   defp in_sequence?(_state, :server_hello), do: false
 
-  defp in_sequence?(%{conn: %{pairing_discard: true}}, tag)
-       when tag in @server_pairing_tags or tag == :pair_abort, do: true
-
-  defp in_sequence?(%{conn: %{activated: true}}, _tag), do: true
+  defp in_sequence?(%{conn: %{activation_seen: true}}, _tag), do: true
   defp in_sequence?(_state, tag), do: tag in [:server_activate, :noise_handshake]
 
   # Reject invalid offers before arbitration. Refusing a method advances
   # the index but does not admit a provisional socket or stop its timeout.
   defp dispatch_message(state, :server_activate, payload) do
+    state = put_in(state.conn.activation_seen, true)
     activities = payload.activities
     roles = payload.active_roles || []
 
