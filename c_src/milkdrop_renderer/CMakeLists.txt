@@ -168,6 +168,7 @@ if(MILKDROP_BORROW_TEST)
         ARITHMETIC_PRESET="${CMAKE_CURRENT_SOURCE_DIR}/test/arithmetic.milk"
         ARITHMETIC_FALLBACK_PRESET="${CMAKE_CURRENT_SOURCE_DIR}/test/arithmetic_fallback.milk"
         CLIP_PRESET="${CMAKE_CURRENT_SOURCE_DIR}/test/clip.milk"
+        WARP_CLIP_PRESET="${CMAKE_CURRENT_SOURCE_DIR}/test/warp_clip.milk"
         CLASSIC_PRESET="${CMAKE_CURRENT_SOURCE_DIR}/test/classic.milk"
         ECHO_PRESET="${CMAKE_CURRENT_SOURCE_DIR}/test/echo.milk"
         DEFAULT_WARP_PRESET="${CMAKE_CURRENT_SOURCE_DIR}/test/default_warp.milk"

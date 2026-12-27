@@ -153,6 +153,13 @@ int main() {
     REQUIRE(run(false, 0, CLIP_PRESET) == clipped);
     REQUIRE(run(true, 31, CLIP_PRESET) == clipped);
     REQUIRE(run(true, 31, CLIP_PRESET, true) == clipped);
+    // Even a full-writing composite must be retained for the next warp.
+    // The red bias accumulates where the warp discards after the swap.
+    const auto warp_clip = run(false, 0, WARP_CLIP_PRESET);
+    REQUIRE(run(true, 31, WARP_CLIP_PRESET, true) == warp_clip);
+#ifdef PROJECTM_HAS_MESH_ARITHMETIC
+    REQUIRE(run(true, 63, WARP_CLIP_PRESET, true) == warp_clip);
+#endif
     const auto point = run(false, 0, POINT_PRESET);
     REQUIRE(run(true, 15, POINT_PRESET, true) == point);
     REQUIRE(run(true, 31, POINT_PRESET, true) == point);

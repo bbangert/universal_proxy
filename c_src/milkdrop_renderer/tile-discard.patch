@@ -31,18 +31,19 @@
      // Draw previous frame image warped via per-pixel mesh and warp shader
      m_perPixelMesh.Draw(m_state, m_perFrameContext, m_perPixelContext);
  
-@@ -283,7 +290,9 @@
+@@ -283,7 +290,10 @@
      // We no longer need the previous frame image, use it to render the final composite.
      auto* trial = renderContext.trial;
      m_state.renderContext.trial = nullptr;
 -    m_direct = trial && trial->y >= 0 && m_finalComposite.HasCompositeShader();
-+    // Discarded pixels must retain the internal target's previous contents.
-+    // A recycled scanout buffer cannot provide that history.
-+    m_direct = trial && trial->y >= 0 && composite && composite->SupportsDirectOutput();
++    // The composite target becomes the next warp destination after the swap.
++    // Both stages need its history if they can discard pixels.
++    m_direct = trial && trial->y >= 0 && composite && composite->SupportsDirectOutput() &&
++               (!warp || warp->WritesAllPixels());
      if (trial)
      {
          trial->direct = m_direct;
-@@ -300,6 +309,22 @@
+@@ -300,6 +310,22 @@
          m_framebuffer.BindDraw(m_previousFrameBuffer);
      }
  

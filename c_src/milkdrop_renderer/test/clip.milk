@@ -10,7 +10,7 @@ fWaveAlpha=0
 mv_a=0
 warp_1=`shader_body
 warp_2=`{
-warp_3=`clip(uv.y - 0.25); ret = tex2D(sampler_main, uv).xyz * 0.5 + float3(uv.x, uv.y, 0.25) * 0.4;
+warp_3=`ret = tex2D(sampler_main, uv).xyz * 0.5 + float3(uv.x, uv.y, 0.25) * 0.4;
 warp_4=`}
 comp_1=`shader_body
 comp_2=`{
