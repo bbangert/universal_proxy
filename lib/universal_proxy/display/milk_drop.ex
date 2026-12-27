@@ -293,6 +293,8 @@ defmodule UniversalProxy.Display.MilkDrop do
   # Time the reaper's supervisor allows it to SIGKILL the renderer on shutdown.
   @reaper_shutdown_ms 5_000
   @target Mix.target()
+  @supports_profiles @target in [:rpi4, :rpi5]
+
   @doc false
   def default_pipeline(target) when target in [:rpi3, :rpi4, :rpi5], do: :mesh_arithmetic
   def default_pipeline(_), do: nil
@@ -521,8 +523,7 @@ defmodule UniversalProxy.Display.MilkDrop do
 
     config = %{
       profiles:
-        @target in [:rpi4, :rpi5] and
-          is_nil(Application.get_env(:universal_proxy, :milkdrop_benchmark)),
+        is_nil(Application.get_env(:universal_proxy, :milkdrop_benchmark)) and @supports_profiles,
       benchmark:
         Application.get_env(:universal_proxy, :milkdrop_benchmark, default_pipeline(@target)),
       mode: Keyword.fetch!(opts, :mode),
