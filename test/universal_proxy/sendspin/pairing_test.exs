@@ -485,7 +485,11 @@ defmodule UniversalProxy.Sendspin.PairingTest do
       assert {:abort, :pairing_code_mismatch, [{"pair/abort", payload}], client} =
                Pairing.handle(client, "server/pair-confirm", confirm)
 
-      assert payload == %{"reason" => "pairing_code_mismatch"}
+      assert payload == %{
+               "reason" => "pairing_code_mismatch",
+               "pairing_index" => client.pairing_index
+             }
+
       assert Pairing.stage(client) == {:failed, :pairing_code_mismatch}
     end
 
@@ -632,7 +636,7 @@ defmodule UniversalProxy.Sendspin.PairingTest do
       assert {:abort, :attempt_timeout, [{"pair/abort", payload}], client} =
                Pairing.abort(client, :attempt_timeout)
 
-      assert payload == %{"reason" => "attempt_timeout"}
+      assert payload == %{"reason" => "attempt_timeout", "pairing_index" => client.pairing_index}
       assert Pairing.stage(client) == {:failed, :attempt_timeout}
       assert Pairing.attempt_timeout_ms() == 120_000
       assert Pairing.round_limit() == 20

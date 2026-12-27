@@ -354,7 +354,10 @@ defmodule UniversalProxy.Sendspin.Pairing do
   """
   @spec abort(t(), abort_reason()) :: {:abort, abort_reason(), [message()], t()}
   def abort(%__MODULE__{} = state, reason) when is_map_key(@abort_reasons, reason) do
-    message = {"pair/abort", %{"reason" => Map.fetch!(@abort_reasons, reason)}}
+    message =
+      {"pair/abort",
+       %{"reason" => Map.fetch!(@abort_reasons, reason), "pairing_index" => state.pairing_index}}
+
     {:abort, reason, [message], fail(state, reason)}
   end
 
