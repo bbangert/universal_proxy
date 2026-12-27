@@ -116,6 +116,7 @@ defmodule UniversalProxy.Audio.Input.Store do
   @type keypair :: {pub :: <<_::256>>, priv :: binary()}
 
   @type config :: %{
+          optional(:last_playback_server) => String.t(),
           friendly_name: String.t(),
           client_keypair: keypair() | nil,
           pairing_psk: <<_::256>> | nil,
@@ -417,6 +418,12 @@ defmodule UniversalProxy.Audio.Input.Store do
     end
   end
 
+  @doc "Remember the last admitted playback server for idle connection ties."
+  @spec remember_playback(GenServer.server(), input_key(), String.t()) :: :ok
+  def remember_playback(server, key, id) when is_binary(id) do
+    GenServer.cast(server, {:remember_playback, key, id})
+  end
+
   # -- Server Callbacks --
 
   @impl true
@@ -568,6 +575,17 @@ defmodule UniversalProxy.Audio.Input.Store do
   end
 
   @impl true
+  def handle_cast({:remember_playback, key, id}, state) do
+    existing = lookup(state.table, key)
+
+    if Map.get(existing, :last_playback_server) != id do
+      row = Map.put(existing, :last_playback_server, id)
+      _ = write(state.table, key, merge_defaults(row, %{}, key))
+    end
+
+    {:noreply, state}
+  end
+
   def handle_cast({:touch_pairing, key, psk_id}, state) do
     existing = lookup(state.table, key)
     now = DateTime.utc_now()
@@ -737,10 +755,7 @@ defmodule UniversalProxy.Audio.Input.Store do
       pairings: pick(params, existing, :pairings, [])
     }
 
-    case Map.fetch(existing, :line_sense) do
-      {:ok, stored} -> Map.put(row, :line_sense, stored)
-      :error -> row
-    end
+    Map.merge(row, Map.take(existing, [:line_sense, :last_playback_server]))
   end
 
   # Uses presence checks (via `Params.has_key?/2`) rather than `||`

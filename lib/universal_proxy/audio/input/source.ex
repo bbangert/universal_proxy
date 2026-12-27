@@ -297,23 +297,12 @@ defmodule UniversalProxy.Audio.Input.Source do
 
   PubSub is the owner's job (P4-T2); this module only messages a pid.
 
-  ## Protocol decisions where the ground truth is silent
+  ## Protocol decisions
 
-    * **Second inbound connection: replace only an un-authenticated incumbent.**
-      Neither the spec nor aiosendspin says what a client listener does with a
-      second server connection. Rejecting outright risks a permanent lockout: a
-      half-open TCP connection (Pi sleeps, MA container restarts) would keep the
-      old socket "alive" from our side forever while MA redials into a refusal.
-      So an incumbent that has *not* authenticated (trust `none`, still
-      handshaking) is replaced — self-healing. But a trust-`user` incumbent
-      (paired, possibly streaming) is **not** evicted for a peer that has proven
-      nothing: the challenger is parked, the incumbent is probed for liveness
-      (a `client/time` round trip), and the challenger is promoted only if the
-      incumbent fails that probe. Accepts are also rate-limited per source.
-      A displaced incumbent whose activities include `pairing` is sent
-      `pair/abort` `concurrent_attempt` before the close; a pairing attempt in
-      progress is never displaced. A parked or refused challenger is closed
-      without a message: it has no Noise session to carry one.
+    * **One admitted server and one provisional challenger.** A new socket
+      completes the handshake and declares admissible activities before it
+      can take over. A returning server replaces its own connection. Otherwise
+      a live pairing attempt is protected and playback outranks pairing.
     * **No outbound fragmentation.** Every message we send is far below the
       65535-byte Noise transport limit (a 20 ms PCM frame is 3,849 bytes), so
       we only *decode* fragments (type 1, via `Wire.Reassembler`), never emit
@@ -485,12 +474,6 @@ defmodule UniversalProxy.Audio.Input.Source do
   @max_accepts 30
   @accept_window_ms 60_000
 
-  # How long the incumbent has to prove liveness before a parked challenger is
-  # promoted. A live trust-`user` or actively-pairing session answers a
-  # `client/time` (or sends a pairing frame) inside this. Overridable per source
-  # (`:incumbent_probe_ms`) as a test seam.
-  @incumbent_probe_ms 5_000
-
   # The outbound audio path is bounded: if the socket process falls this far
   # behind (a stalled MA peer), frames are dropped rather than queued, so a
   # slow consumer can't grow the connection's mailbox without limit. Dropping
@@ -509,7 +492,7 @@ defmodule UniversalProxy.Audio.Input.Source do
   @signal_settle_ms 2_000
 
   # Ranch per-listener connection cap. One MA connection at a time plus a
-  # little slack for a parked challenger and reconnect races.
+  # little slack for a provisional challenger and reconnect races.
   @max_connections 8
 
   # Attacker-controlled text (server_id, peer-chosen abort reasons) is bounded
@@ -525,6 +508,7 @@ defmodule UniversalProxy.Audio.Input.Source do
     stream_end_pending: false,
     activities: [],
     source_codecs: nil,
+    activation_seen: false,
     activated: false,
     bring_up: nil,
     pairing_discard: false,
@@ -564,19 +548,16 @@ defmodule UniversalProxy.Audio.Input.Source do
     :pairing,
     :pairing_timer,
     :listen_ip,
-    :parked_socket,
-    :parked_monitor,
-    :liveness_timer,
+    :challenger,
+    :provisional,
     :last_pairing_params,
     :pairing_attempt_timer,
     :consent_wait_timer,
     :consent_wait_gen,
     :pairing_timer_gen,
-    :liveness_gen,
     # Pairing durations, in ms: `window` (the consent window, and how long a
     # held offer waits for it), `attempt_timeout` and the per-retry `backoff`.
     :pairing_timing,
-    :incumbent_probe_ms,
     fsm: :listening,
     trust: :none,
     # Per-connection bookkeeping, reset at teardown: `rekeying` holds between
@@ -588,10 +569,9 @@ defmodule UniversalProxy.Audio.Input.Source do
     # the session, `nil` under the Sentinel; `activities` are the latest
     # `server/activate`'s; `source_codecs` is `server/hello`'s
     # `source@v1_support.supported_codecs` (`nil` when it sent no such
-    # object, i.e. the server does not support the role); `activated` is set
-    # by the first `server/activate`, before which the server may send
-    # nothing else; `bring_up` is the `{timer, gen}` that drops the connection
-    # if that activation does not arrive in time; `pairing_discard` holds from
+    # object, i.e. the server does not support the role); `activation_seen`
+    # opens transport sequencing even on refusal. Only an admissible offer
+    # sets `activated` and cancels the `bring_up` deadline; `pairing_discard` holds from
     # our own `pair/abort` to the next `server/activate` or re-handshake,
     # while server pairing messages still in flight are dropped instead of
     # closing the connection; `degraded_by` is why the FSM is `:degraded`
@@ -621,7 +601,7 @@ defmodule UniversalProxy.Audio.Input.Source do
     frames_dropped: 0,
     # A monotonic counter stamped into every cross-connection-risky timer
     # message (`:consent_wait_timeout`, `:pairing_timeout`,
-    # `:incumbent_liveness_timeout`, `:bring_up_timeout`,
+    # `:bring_up_timeout`,
     # `:pairing_window_timeout`, `:open_pairing_attempt`).
     # `Process.cancel_timer/1` cannot retract an already-queued message, so a
     # teardown+reconnect can leave a stale timeout from an old connection in
@@ -812,7 +792,6 @@ defmodule UniversalProxy.Audio.Input.Source do
         attempt_timeout: Keyword.get(opts, :pairing_timeout_ms, Pairing.attempt_timeout_ms()),
         backoff: Keyword.get(opts, :pairing_backoff_ms, @pairing_backoff_ms)
       },
-      incumbent_probe_ms: Keyword.get(opts, :incumbent_probe_ms, @incumbent_probe_ms),
       listen_ip: Keyword.get(opts, :listen_ip, :any),
       reassembler: Wire.Reassembler.new(),
       filter: ClockFilter.new(),
@@ -907,129 +886,57 @@ defmodule UniversalProxy.Audio.Input.Source do
       is_nil(state.socket) ->
         {:noreply, adopt_socket(record_accept(state), pid)}
 
-      # A trust-`user` (paired) session is authenticated; do not evict it for a
-      # peer that has proven nothing. Park the challenger and probe the
-      # incumbent — it only yields if it fails a liveness check (half-open TCP).
-      state.trust == :user ->
-        {:noreply, park_socket(record_accept(state), pid)}
-
-      # A CONSENTED pairing exchange is mid-flight on the incumbent (a live CPace
-      # attempt or the post-pairing re-handshake). It is still trust `none`, but
-      # tearing it down for a concurrent MA connection — MA opens several during
-      # interactive PIN pairing — would discard the in-progress exchange the
-      # operator is actively completing. A merely HELD, pre-consent offer is NOT
-      # covered (see `pairing_in_progress?/1`): it carries no consented state and
-      # falls through to the un-authenticated self-heal replace below. Park the
-      # challenger, but WITHOUT the promote-on-silence liveness probe: the
-      # exchange is legitimately silent while the operator reads and types the PIN
-      # (routinely longer than the probe window), so probing would mistake a slow
-      # human for a dead incumbent and tear the live pairing down. The exchange
-      # bounds itself (pairing timeout / socket close); once it resolves,
-      # `maybe_probe_parked/1` re-probes any still-parked challenger.
-      pairing_in_progress?(state) ->
-        {:noreply, park_socket(record_accept(state), pid)}
+      is_nil(state.challenger) ->
+        {:noreply, open_challenger(record_accept(state), pid)}
 
       true ->
-        # The incumbent is still un-authenticated (mid-handshake): most likely
-        # a half-open TCP left by a peer that vanished during setup. Replacing
-        # it is self-healing and can't cost an authenticated session.
-        Logger.info(
-          "Audio.Input.Source #{inspect(state.key)} replacing an un-authenticated connection"
-        )
-
-        state =
-          state
-          |> displace_incumbent(:replaced)
-          |> tap(&notify(&1, :disconnected))
-
-        {:noreply, adopt_socket(record_accept(state), pid)}
+        send(pid, {:sendspin_ws_close, :busy})
+        {:noreply, state}
     end
   end
 
   def handle_info({:sendspin_ws_in, pid, opcode, data, received_us}, %{socket: pid} = state) do
-    # Any inbound frame from the incumbent proves it is alive, so a parked
-    # challenger loses the liveness race and is dropped.
-    state = incumbent_alive(%{state | received_us: received_us})
-
-    # Whatever the frame changed (an activation, a re-key ending, a start
-    # whose capture failed), the signal is brought up to date after it.
-    case handle_frame(state, opcode, data) do
+    case handle_frame(%{state | received_us: received_us}, opcode, data) do
       {:ok, state} -> {:noreply, settle_signal(state)}
       {:error, reason, state} -> {:noreply, fail(state, reason)}
     end
   end
 
-  # A frame from a socket we already replaced, parked, or tore down.
+  def handle_info(
+        {:sendspin_ws_in, pid, opcode, data, received_us},
+        %{challenger: %{socket: pid} = candidate} = state
+      ) do
+    result = handle_frame(%{candidate | received_us: received_us}, opcode, data)
+    {:noreply, handle_challenger(state, result)}
+  end
+
+  # Ignore frames from sockets that have already closed.
   def handle_info({:sendspin_ws_in, _stale, _opcode, _data, _received_us}, state),
     do: {:noreply, state}
 
-  # The connection did not reach its first `server/activate` in time. The spec
-  # makes this an ordinary drop, not a protocol error: no error event, so the
-  # input card does not show one while the server redials. A challenger parked
-  # behind it (never probed, see `probe_incumbent/1`) takes the slot.
-  def handle_info({:bring_up_timeout, gen}, %{conn: %{bring_up: {_timer, gen}}} = state) do
-    Logger.info(
-      "Audio.Input.Source #{inspect(state.key)} dropping a connection that sent no " <>
-        "server/activate within #{@bring_up_timeout_ms}ms"
-    )
+  def handle_info(
+        {:bring_up_timeout, gen},
+        %{challenger: %{conn: %{bring_up: {_, gen}}}} = state
+      ),
+      do: {:noreply, drop_challenger(state)}
 
-    {parked, state} = take_parked(state)
-
-    state =
-      state
-      |> teardown_connection(:bring_up_timeout)
-      |> tap(&notify(&1, :disconnected))
-
-    {:noreply, if(parked, do: adopt_socket(state, parked), else: state)}
-  end
-
-  def handle_info({:bring_up_timeout, _gen}, state), do: {:noreply, state}
-
-  # The parked challenger died before it could be promoted — just forget it.
-  def handle_info({:DOWN, monitor, :process, _pid, _reason}, %{parked_monitor: monitor} = state) do
-    {:noreply, %{cancel_liveness_timer(state) | parked_socket: nil, parked_monitor: nil}}
-  end
-
-  def handle_info({:DOWN, monitor, :process, _pid, _reason}, %{socket_monitor: monitor} = state) do
-    state = teardown_connection(state, :peer_closed)
+  def handle_info({:bring_up_timeout, gen}, %{conn: %{bring_up: {_, gen}}} = state) do
+    state = teardown_connection(state, :bring_up_timeout)
     notify(state, :disconnected)
     {:noreply, state}
   end
 
-  # The incumbent never answered the liveness probe: treat it as a dead
-  # half-open connection and promote the parked challenger. Guarded on the timer
-  # gen so a stale probe timeout from an old connection can't promote an
-  # unrelated later challenger before its own probe elapses.
+  def handle_info({:bring_up_timeout, _gen}, state), do: {:noreply, state}
+
   def handle_info(
-        {:incumbent_liveness_timeout, gen},
-        %{liveness_gen: gen, parked_socket: pid} = state
-      )
-      when not is_nil(gen) and is_pid(pid) do
-    if pairing_in_progress?(state) do
-      # Never displace a pairing attempt in progress. Its own pair-init cancels
-      # the probe, so this is defensive: drop the expired timer so the
-      # challenger is re-probed once the attempt resolves (`maybe_probe_parked/1`).
-      {:noreply, cancel_liveness_timer(state)}
-    else
-      Logger.info(
-        "Audio.Input.Source #{inspect(state.key)} incumbent failed liveness probe; " <>
-          "promoting the parked connection"
-      )
+        {:DOWN, monitor, :process, _, _},
+        %{challenger: %{socket_monitor: monitor}} = state
+      ),
+      do: {:noreply, drop_challenger(state)}
 
-      {^pid, state} = take_parked(state)
-
-      state =
-        state
-        |> displace_incumbent(:liveness_failed)
-        |> tap(&notify(&1, :disconnected))
-
-      {:noreply, adopt_socket(state, pid)}
-    end
-  end
-
-  # Stale or superseded probe timeout, or one with no challenger still parked:
-  # drop it without touching the current timer.
-  def handle_info({:incumbent_liveness_timeout, _gen}, state) do
+  def handle_info({:DOWN, monitor, :process, _, _}, %{socket_monitor: monitor} = state) do
+    state = teardown_connection(state, :peer_closed)
+    notify(state, :disconnected)
     {:noreply, state}
   end
 
@@ -1223,7 +1130,7 @@ defmodule UniversalProxy.Audio.Input.Source do
   def terminate(reason, state) do
     Logger.info("Audio.Input.Source #{inspect(state.key)} terminating (#{inspect(reason)})")
 
-    _ = teardown_connection(state, :shutdown)
+    _ = state |> drop_challenger() |> teardown_connection(:shutdown)
     stop_listener(state)
     :ok
   end
@@ -1384,154 +1291,139 @@ defmodule UniversalProxy.Audio.Input.Source do
     end
   end
 
-  # Tear down an incumbent that a challenger displaces. One whose activities
-  # include `pairing` is told `pair/abort` `concurrent_attempt` first
-  # (`connection.md` "Multiple servers"; the sender closes after it). Only an
-  # activated, non-rekeying session may carry it: before its first
-  # `server/activate`, and between a re-handshake and the activation that
-  # follows it, the client sends nothing but the handshake. A pairing attempt
-  # in progress never reaches here (`pairing_in_progress?/1`).
-  #
-  # The test is the declared activity, not a live offer, as in aiosendspin's
-  # client (`is_pairing`): an abort for an attempt the server already ended,
-  # or after our own abort, has no effect (`pairing.md` `pair/abort`).
-  defp displace_incumbent(state, reason) do
-    if displaced_pairing?(state.conn) do
-      case send_json(state, Wire.encode_pair_abort(:concurrent_attempt, state.pairing_index)) do
-        :ok ->
-          :ok
+  # The candidate uses the same handshake code in this process (Noise
+  # sessions are process-local). It has no capture, consent window or stream.
+  # Only connection fields transfer on admission, never device timers or state.
+  @connection_fields [
+    :socket,
+    :socket_monitor,
+    :client_init,
+    :server_init,
+    :server_id,
+    :remote_static,
+    :client_id,
+    :keypair,
+    :noise,
+    :handshake_hash,
+    :psk_category,
+    :pairing_index,
+    :trust,
+    :conn,
+    :reassembler,
+    :received_us,
+    :fsm
+  ]
 
-        {:error, error} ->
-          Logger.debug(
-            "Audio.Input.Source #{inspect(state.key)} could not send pair/abort " <>
-              "concurrent_attempt to a displaced connection: #{inspect(error)}"
-          )
+  defp open_challenger(state, pid) do
+    candidate =
+      %__MODULE__{
+        provisional: true,
+        socket: pid,
+        socket_monitor: Process.monitor(pid),
+        fsm: :awaiting_server_init,
+        key: state.key,
+        owner: state.owner,
+        store: state.store,
+        suite: state.suite,
+        name: state.name,
+        device_info: state.device_info,
+        pair_methods: state.pair_methods,
+        reassembler: Wire.Reassembler.new(),
+        time_sync: new_time_sync(state.time_reply_timeout_ms),
+        sense: new_sense(%{enabled: false, threshold_dbfs: -60}, &Process.send_after/3, []),
+        timer_gen: state.timer_gen
+      }
+      |> arm_bring_up_timer()
+
+    state = %{state | challenger: candidate, timer_gen: candidate.timer_gen}
+
+    case send_client_init(candidate) do
+      {:ok, candidate} -> %{state | challenger: candidate}
+      {:error, _} -> drop_challenger(state)
+    end
+  end
+
+  defp drop_challenger(%{challenger: nil} = state), do: state
+
+  defp drop_challenger(%{challenger: candidate} = state) do
+    cancel_bring_up_timer(candidate)
+    Process.demonitor(candidate.socket_monitor, [:flush])
+    send(candidate.socket, {:sendspin_ws_close, :discarded})
+    close_noise(candidate.noise)
+    %{state | challenger: nil}
+  end
+
+  defp handle_challenger(state, {:ok, candidate}), do: %{state | challenger: candidate}
+
+  defp handle_challenger(state, {:error, _, candidate}),
+    do: drop_challenger(%{state | challenger: candidate})
+
+  defp handle_challenger(state, {:admit, candidate, payload}) do
+    cond do
+      session_key_revoked?(candidate) ->
+        drop_challenger(state)
+
+      wins?(state, candidate, payload.activities) ->
+        promote(state, candidate, payload)
+
+      true ->
+        if :pairing in payload.activities do
+          _ =
+            send_json(
+              candidate,
+              Wire.encode_pair_abort(:concurrent_attempt, candidate.pairing_index + 1)
+            )
+        else
+          _ = goodbye(candidate, :concurrent_attempt)
+        end
+
+        drop_challenger(state)
+    end
+  end
+
+  defp wins?(state, candidate, activities) do
+    cond do
+      not state.conn.activated ->
+        true
+
+      candidate.server_id == state.server_id ->
+        true
+
+      state.pairing != nil ->
+        false
+
+      activities == [] and state.conn.activities == [] ->
+        Map.get(stored_pairing(state), :last_playback_server) == candidate.server_id
+
+      true ->
+        priority(activities) >= priority(state.conn.activities)
+    end
+  end
+
+  defp priority(activities) do
+    cond do
+      :playback in activities -> 2
+      :pairing in activities -> 1
+      true -> 0
+    end
+  end
+
+  defp promote(state, candidate, payload) do
+    state =
+      if state.socket do
+        if state.conn.activated, do: goodbye(state, :another_server)
+        state |> teardown_connection(:replaced) |> tap(&notify(&1, :disconnected))
+      else
+        state
       end
+
+    state = Map.merge(%{state | challenger: nil}, Map.take(candidate, @connection_fields))
+    notify(state, :connected)
+
+    case dispatch_in_sequence(state, :server_activate, payload) do
+      {:ok, state} -> settle_signal(state)
+      {:error, reason, state} -> fail(state, reason)
     end
-
-    teardown_connection(state, reason)
-  end
-
-  defp displaced_pairing?(%{activated: true, rekeying: false, activities: activities}),
-    do: :pairing in activities
-
-  defp displaced_pairing?(_conn), do: false
-
-  # Park a challenger behind a live trust-`user` incumbent and probe the
-  # incumbent's liveness. Only one challenger parks at a time.
-  defp park_socket(%__MODULE__{parked_socket: parked} = state, pid) when is_pid(parked) do
-    send(pid, {:sendspin_ws_close, :busy})
-    state
-  end
-
-  defp park_socket(state, pid) do
-    Logger.info(
-      "Audio.Input.Source #{inspect(state.key)} parking a challenger behind the live " <>
-        "trust-user session; probing incumbent liveness"
-    )
-
-    state = %{state | parked_socket: pid, parked_monitor: Process.monitor(pid)}
-    probe_incumbent(state)
-  end
-
-  # Probe the incumbent's liveness so a genuinely dead (half-open) connection
-  # yields the slot to the parked challenger. A `client/time` goes out and the
-  # short liveness timer is armed; an inbound frame before it fires proves the
-  # incumbent alive and drops the challenger, silence promotes it.
-  #
-  # BUT a consented pairing exchange must NOT be probed: it is legitimately
-  # silent while the operator reads and types the PIN (often longer than the
-  # probe window) and its `client/time` keepalive is itself suppressed for the
-  # exchange, so the incumbent cannot answer the probe even though it is alive.
-  # Promoting on that silence would tear down a live pairing. Park the challenger
-  # and let the exchange bound itself (pairing timeout / socket close);
-  # `maybe_probe_parked/1` re-probes once the exchange resolves.
-  #
-  # Nor is a provisional incumbent (no first `server/activate` yet) probed: the
-  # client may send nothing but `client/goodbye` before that activation, and the
-  # `server/time` reply would be out of sequence and close the connection. Its
-  # next inbound frame (the activation) proves it alive as usual, and the
-  # bring-up timer bounds the wait, promoting the challenger if it fires.
-  defp probe_incumbent(state) do
-    if not state.conn.activated or pairing_in_progress?(state) do
-      state
-    else
-      state |> probe_time() |> arm_liveness_timer()
-    end
-  end
-
-  # After a pairing attempt resolves with a challenger still parked, decide the
-  # incumbent's fate the normal way — probe it. A live incumbent (its keepalive
-  # resumed now the exchange is over) answers and the challenger is dropped; a
-  # genuinely dead one (the attempt timed out on a half-open socket, so no
-  # inbound frame ever arrived to drop the challenger) fails the probe and the
-  # challenger is promoted. On a live incumbent the resolving frame already ran
-  # `incumbent_alive/1` and dropped the challenger, so this is a no-op there.
-  defp maybe_probe_parked(%__MODULE__{parked_socket: nil} = state), do: state
-
-  defp maybe_probe_parked(%__MODULE__{liveness_timer: timer} = state) when not is_nil(timer),
-    do: state
-
-  defp maybe_probe_parked(state), do: probe_incumbent(state)
-
-  # A pairing exchange the operator has actually consented to is mid-flight and
-  # must not be evicted by a concurrent connection even though it is still trust
-  # `none`: an open `Sendspin.Pairing` attempt (`pairing != nil`, from
-  # `client/pair-init` until it resolves) or the post-pairing re-handshake window
-  # (`:awaiting_rehandshake`). The un-authenticated self-heal replace would
-  # otherwise discard the in-progress CPace / re-handshake state the operator is
-  # completing.
-  #
-  # A merely HELD, pre-consent offer (`:pairing_required` with `pairing == nil`,
-  # consent-wait timer armed) is deliberately NOT protected: it carries no
-  # operator-consented state worth keeping, and protecting it would let an
-  # unauthenticated Sentinel-PSK peer squat the single connection slot and block
-  # legit MA from ever pairing. A challenger arriving while we only hold an
-  # un-consented offer falls through to the normal un-authenticated self-heal
-  # replace, so the held offer is replaceable.
-  defp pairing_in_progress?(state) do
-    not is_nil(state.pairing) or state.fsm == :awaiting_rehandshake
-  end
-
-  # Any inbound frame from the incumbent proves it alive: cancel the probe and
-  # drop the challenger. This drops a parked challenger even when no liveness
-  # timer is armed — the case during a consented pairing exchange, where the
-  # incumbent's own pairing frames are what prove it alive (the promote-on-silence
-  # probe is deliberately withheld for the exchange, see `probe_incumbent/1`).
-  defp incumbent_alive(%__MODULE__{parked_socket: nil, liveness_timer: nil} = state), do: state
-
-  defp incumbent_alive(state) do
-    state |> cancel_liveness_timer() |> drop_parked()
-  end
-
-  # Detach the parked challenger (if any) for promotion, so the incumbent's
-  # teardown does not discard it.
-  defp take_parked(%__MODULE__{parked_socket: nil} = state), do: {nil, state}
-
-  defp take_parked(%__MODULE__{parked_socket: pid, parked_monitor: monitor} = state) do
-    if monitor, do: Process.demonitor(monitor, [:flush])
-    state = cancel_liveness_timer(state)
-    {pid, %{state | parked_socket: nil, parked_monitor: nil}}
-  end
-
-  defp drop_parked(%__MODULE__{parked_socket: nil} = state), do: state
-
-  defp drop_parked(%__MODULE__{parked_socket: pid, parked_monitor: monitor} = state) do
-    if monitor, do: Process.demonitor(monitor, [:flush])
-    send(pid, {:sendspin_ws_close, :discarded})
-    %{state | parked_socket: nil, parked_monitor: nil}
-  end
-
-  defp arm_liveness_timer(state) do
-    state = cancel_liveness_timer(state)
-    {gen, state} = next_timer_gen(state)
-
-    %{
-      state
-      | liveness_timer:
-          Process.send_after(self(), {:incumbent_liveness_timeout, gen}, state.incumbent_probe_ms),
-        liveness_gen: gen
-    }
   end
 
   defp arm_bring_up_timer(state) do
@@ -1546,14 +1438,6 @@ defmodule UniversalProxy.Audio.Input.Source do
   defp cancel_bring_up_timer(%__MODULE__{conn: %{bring_up: {timer, _gen}}} = state) do
     _ = Process.cancel_timer(timer)
     put_in(state.conn.bring_up, nil)
-  end
-
-  defp cancel_liveness_timer(%__MODULE__{liveness_timer: nil} = state),
-    do: %{state | liveness_gen: nil}
-
-  defp cancel_liveness_timer(%__MODULE__{liveness_timer: timer} = state) do
-    _ = Process.cancel_timer(timer)
-    %{state | liveness_timer: nil, liveness_gen: nil}
   end
 
   # A simple sliding-window accept rate limit, spanning connections.
@@ -1871,11 +1755,11 @@ defmodule UniversalProxy.Audio.Input.Source do
   # aiosendspin's own client does when the message after `server/hello` is not
   # a `server/activate`.
   defp handle_transport_frame(state, {:json, body}) do
-    activated = state.conn.activated
+    activation_seen = state.conn.activation_seen
 
     case Wire.decode_message(body, inactive_roles: inactive_roles(state)) do
       {:ok, {tag, payload}} -> dispatch_in_sequence(state, tag, payload)
-      {:unknown, type, _payload} when activated -> {:ok, log_unknown(state, type)}
+      {:unknown, type, _payload} when activation_seen -> {:ok, log_unknown(state, type)}
       {:unknown, type, _payload} -> {:error, {:unexpected_message, type, state.fsm}, state}
       {:error, reason} -> {:error, reason, state}
     end
@@ -1886,8 +1770,11 @@ defmodule UniversalProxy.Audio.Input.Source do
   defp handle_transport_frame(state, {:audio, _timestamp_us, _payload}),
     do: {:error, {:unexpected_binary, :source_audio, state.fsm}, state}
 
-  defp handle_transport_frame(%{conn: %{activated: false}} = state, {:binary, type, _payload}),
-    do: {:error, {:unexpected_binary, type, state.fsm}, state}
+  defp handle_transport_frame(
+         %{conn: %{activation_seen: false}} = state,
+         {:binary, type, _payload}
+       ),
+       do: {:error, {:unexpected_binary, type, state.fsm}, state}
 
   # Every other binary type (player, artwork, visualizer, reserved, ...) is one
   # this client does not implement.
@@ -1902,9 +1789,7 @@ defmodule UniversalProxy.Audio.Input.Source do
   # re-handshake into a pairing PSK is a protocol error.
   defp dispatch_in_sequence(state, tag, payload) do
     if in_sequence?(state, tag) do
-      # Noted before the FSM sees it: a `server/activate` it then rejects
-      # closes the connection or leaves it idle by design either way.
-      handle_message(note_activation(state, tag), tag, payload)
+      dispatch_message(state, tag, payload)
     else
       {:error, {:unexpected_message, tag, state.fsm}, state}
     end
@@ -1913,17 +1798,68 @@ defmodule UniversalProxy.Audio.Input.Source do
   defp in_sequence?(_state, tag) when tag in @client_sent_tags or tag == :server_init, do: false
   defp in_sequence?(%{fsm: :awaiting_server_hello}, tag), do: tag == :server_hello
   defp in_sequence?(_state, :server_hello), do: false
-  defp in_sequence?(%{conn: %{activated: true}}, _tag), do: true
+
+  defp in_sequence?(%{conn: %{activation_seen: true}}, _tag), do: true
   defp in_sequence?(_state, tag), do: tag in [:server_activate, :noise_handshake]
 
-  # Every `server/activate` also ends the silent discard that follows our own
-  # `pair/abort` (`pairing.md` "Entering and leaving pairing").
-  defp note_activation(state, :server_activate) do
-    state = cancel_bring_up_timer(state)
-    %{state | conn: %{state.conn | activated: true, pairing_discard: false}}
+  # Reject invalid offers before arbitration. Refusing a method advances
+  # the index but does not admit a provisional socket or stop its timeout.
+  defp dispatch_message(state, :server_activate, payload) do
+    state = put_in(state.conn.activation_seen, true)
+    activities = payload.activities
+    roles = payload.active_roles || []
+
+    cond do
+      Enum.any?(roles, &(&1 != @source_role)) or not allowed_activities?(state, activities) ->
+        goodbye(state, :unauthorized)
+
+      unpaired_playback?(state, activities, roles) ->
+        goodbye(state, :pairing_required)
+
+      :pairing in activities and offered_method(state, payload.pairing) == :unsupported ->
+        reject_method(state, payload.pairing)
+
+      state.provisional == true ->
+        {:admit, state, payload}
+
+      true ->
+        if :playback in activities and :playback not in state.conn.activities do
+          Store.remember_playback(state.store, state.key, state.server_id)
+        end
+
+        state = cancel_bring_up_timer(state)
+        state = %{state | conn: %{state.conn | activated: true, pairing_discard: false}}
+        handle_message(state, :server_activate, payload)
+    end
   end
 
-  defp note_activation(state, _tag), do: state
+  defp dispatch_message(state, tag, payload), do: handle_message(state, tag, payload)
+
+  # Even a refused activation ends the re-handshake send barrier.
+  defp finish_rekey(state) do
+    state = ensure_time_loop(%{state | conn: %{state.conn | rekeying: false}})
+
+    if state.conn.stream_end_pending do
+      _ = send_json(state, Wire.encode_client_stream_end())
+      put_in(state.conn.stream_end_pending, false)
+    else
+      state
+    end
+  end
+
+  defp reject_method(state, params) do
+    state = %{state | pairing_index: state.pairing_index + 1}
+
+    if state.provisional do
+      case send_json(state, Wire.encode_pair_abort(:method_not_supported, state.pairing_index)) do
+        :ok -> {:ok, note_own_abort(state)}
+        {:error, reason} -> {:error, reason, state}
+      end
+    else
+      state = if state.conn.rekeying, do: finish_rekey(state), else: state
+      refuse_method(cancel_consent_wait_timer(state), params)
+    end
+  end
 
   # Role objects the client must ignore unvalidated (`messaging.md`
   # `server/activate`): `source` whenever `source@v1` is not active.
@@ -1937,11 +1873,6 @@ defmodule UniversalProxy.Audio.Input.Source do
 
     state
   end
-
-  # Never activate a role omitted from our client/hello, including on
-  # reaffirmation and after a re-handshake.
-  defp handle_message(state, :server_activate, %{active_roles: roles})
-       when roles not in [nil, [], [@source_role]], do: goodbye(state, :unauthorized)
 
   defp handle_message(%{fsm: :awaiting_server_hello} = state, :server_hello, payload) do
     codecs = get_in(payload, [:source_v1_support, :supported_codecs])
@@ -1959,18 +1890,8 @@ defmodule UniversalProxy.Audio.Input.Source do
   # FSM state, the session's PSK (and so its trust) may have changed: a role
   # we hold active under a session that is no longer long-term is dropped
   # first, then the activation is applied like any other.
-  defp handle_message(%{conn: %{rekeying: true} = conn} = state, :server_activate, payload) do
-    state = ensure_time_loop(%{state | conn: %{conn | rekeying: false}})
-
-    # A stream that ended while re-keying is closed now, ahead of the
-    # activation's own effects.
-    state =
-      if state.conn.stream_end_pending do
-        _ = send_json(state, Wire.encode_client_stream_end())
-        put_in(state.conn.stream_end_pending, false)
-      else
-        state
-      end
+  defp handle_message(%{conn: %{rekeying: true}} = state, :server_activate, payload) do
+    state = finish_rekey(state)
 
     result =
       cond do
@@ -2100,27 +2021,15 @@ defmodule UniversalProxy.Audio.Input.Source do
     roles = roles || []
     pairing? = :pairing in activities
     state = if pairing?, do: state, else: leave_pairing(state)
-    # A refused offer counts toward the index but leaves the last applied
-    # activation intact. It still supersedes any outstanding attempt.
-    state = if pairing?, do: state, else: put_in(state.conn.activities, activities)
+    state = put_in(state.conn.activities, activities)
 
     cond do
-      # Not an allowed activity set for any key we hold: one we don't know, or
-      # pairing on a long-term session.
-      not allowed_activities?(state, activities) ->
-        goodbye(state, :unauthorized)
-
       state.psk_category == :long_term and @source_role in roles ->
         notify(state, :activated)
         state |> discard_pairing() |> activate()
 
-      # Unpaired, and we admit no unpaired access: playback or roles would only
-      # be admissible with it enabled.
-      unpaired_playback?(state, activities, roles) ->
-        goodbye(state, :pairing_required)
-
       pairing? ->
-        pairing_offer(state, payload.pairing, activities)
+        pairing_offer(state, payload.pairing)
 
       # An idle `server/activate`: no role, no pairing. This is MA's steady
       # state before the operator acts (it dials every discovered source and
@@ -2222,7 +2131,7 @@ defmodule UniversalProxy.Audio.Input.Source do
   # handshake), whether or not we open the attempt. The method must be one we
   # offer, and `pairing_psk` exactly when the session is keyed by our pairing
   # PSK; anything else is answered with `pair/abort` `method_not_supported`.
-  defp pairing_offer(state, params, activities) do
+  defp pairing_offer(state, params) do
     state = %{
       cancel_consent_wait_timer(discard_pairing(state))
       | fsm: :pairing_required,
@@ -2233,14 +2142,11 @@ defmodule UniversalProxy.Audio.Input.Source do
     case offered_method(state, params) do
       :pairing_psk ->
         # Holding the token is the operator's authorization: no consent hold.
-        start_pairing(put_in(state.conn.activities, activities), params)
+        start_pairing(state, params)
 
       :dynamic_pairing_code ->
         notify(state, {:pairing_required, params})
-        maybe_start_pairing(put_in(state.conn.activities, activities), params)
-
-      :unsupported ->
-        refuse_method(state, params)
+        maybe_start_pairing(state, params)
     end
   end
 
@@ -2700,10 +2606,7 @@ defmodule UniversalProxy.Audio.Input.Source do
 
     state = %{discard_pairing(state) | fsm: :pairing_required, last_pairing_params: nil}
     notify(state, {:pairing_failed, reason})
-    # The attempt just resolved: if a challenger parked (without a liveness probe)
-    # during the exchange is still waiting, probe the now-unprotected incumbent so
-    # a dead pairing connection yields the slot rather than deadlocking behind it.
-    maybe_probe_parked(state)
+    state
   end
 
   # An active attempt was aborted (by the peer): fail it, staying connected in
@@ -2892,20 +2795,10 @@ defmodule UniversalProxy.Audio.Input.Source do
   # activation (`ensure_time_loop/1`, which needs `timer: nil`) or connection.
   defp stop_time_loop(state), do: state |> cancel_time_timer() |> drop_time_burst()
 
-  # The incumbent-liveness probe needs only an exchange in flight: a burst that
-  # is running already awaits a reply, otherwise the next burst starts early
-  # (the spec bounds only how far apart bursts start).
-  defp probe_time(%__MODULE__{time_sync: %{burst: nil}} = state), do: start_time_burst(state)
-  defp probe_time(state), do: state
-
   # No `client/time` may leave while a pairing exchange is live: MA's strict
   # `_receive_pairing` aborts on any interleaved non-pairing frame. The burst
   # is dropped and the `:time_tick` loop re-arms without sending, so keepalive
-  # resumes automatically once `pairing` clears. The incumbent-liveness probe is
-  # separately withheld while an exchange is active (see `probe_incumbent/1`) —
-  # a parked challenger is instead dropped by the pairing frames the exchange
-  # carries inbound — so this suppression no longer doubles as liveness
-  # silencing.
+  # resumes automatically once pairing clears.
   defp send_time_request(%__MODULE__{pairing: %Pairing{}} = state) do
     state |> drop_time_burst() |> schedule_time_tick(state.time_burst_ms)
   end
@@ -3729,9 +3622,7 @@ defmodule UniversalProxy.Audio.Input.Source do
       |> cancel_time_timer()
       |> discard_pairing()
       |> cancel_consent_wait_timer()
-      |> cancel_liveness_timer()
       |> cancel_bring_up_timer()
-      |> drop_parked()
 
     if state.socket_monitor, do: Process.demonitor(state.socket_monitor, [:flush])
     if state.socket, do: send(state.socket, {:sendspin_ws_close, reason})

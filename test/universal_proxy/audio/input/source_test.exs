@@ -199,22 +199,6 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
     :ok
   end
 
-  # A stand-in challenger socket: the source only monitors it and sends it
-  # `{:sendspin_ws_close, reason}`. Returns once the source has handled it.
-  defp open_challenger!(source) do
-    challenger =
-      spawn(fn ->
-        receive do
-          {:sendspin_ws_close, _reason} -> :ok
-        end
-      end)
-
-    on_exit(fn -> Process.exit(challenger, :kill) end)
-    send(source, {:sendspin_ws_open, challenger})
-    _ = :sys.get_state(source)
-    challenger
-  end
-
   # A valid `group/update` `group_id`, as aiosendspin 14 makes them
   # (`secrets.token_urlsafe(32)`).
   @group_id Base.url_encode64(:binary.copy(<<0xFB>>, 32), padding: false)
@@ -1006,70 +990,6 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
       peer = peer |> Peer.answer_time!(first) |> Peer.serve_time!(Peer.burst_size() - 1)
       {state, _peer} = Peer.await_client_state!(peer)
       assert state["available"] == true
-    end
-
-    test "a liveness probe during a burst sends nothing more", ctx do
-      psk = pair!(ctx)
-
-      {source, port} =
-        start_source!(ctx,
-          time_burst_ms: 600_000,
-          time_reply_timeout_ms: @no_reply_timeout,
-          incumbent_probe_ms: @no_reply_timeout
-        )
-
-      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
-      peer = connect_activated!(port, psk: psk)
-      {first, peer} = Peer.await_unanswered_time!(peer)
-
-      # The pending client/time already is the probe.
-      challenger = open_challenger!(source)
-      state = :sys.get_state(source)
-      assert state.parked_socket == challenger
-      assert state.liveness_timer != nil
-      assert state.time_sync.burst.pending == first["client_transmitted"]
-      peer = peer |> Peer.barrier!(source, answer_time: false) |> Peer.assert_no_stray!()
-
-      # Its reply proves the incumbent alive: the challenger is dropped and the
-      # burst carries on.
-      ref = Process.monitor(challenger)
-      peer = Peer.answer_time!(peer, first)
-      {_second, _peer} = Peer.await_unanswered_time!(peer)
-      assert_receive {:DOWN, ^ref, :process, ^challenger, _reason}, 2_000
-      assert :sys.get_state(source).parked_socket == nil
-      assert time_sync(source).burst.answered == 1
-    end
-
-    test "a liveness probe between bursts starts the next burst early", ctx do
-      psk = pair!(ctx)
-
-      {source, port} =
-        start_source!(ctx,
-          time_burst_ms: 600_000,
-          time_reply_timeout_ms: @no_reply_timeout,
-          incumbent_probe_ms: @no_reply_timeout
-        )
-
-      assert_receive {:source_event, @key, {:listener_bound, ^port}}, 2_000
-      peer = connect_available!(port, psk: psk)
-      peer = peer |> Peer.barrier!(source, answer_time: false) |> Peer.assert_no_stray!()
-      assert time_sync(source).burst == nil
-
-      _challenger = open_challenger!(source)
-      {probe, peer} = Peer.await_unanswered_time!(peer)
-      assert %{answered: 0, pending: pending, started_ms: started_ms} = time_sync(source).burst
-      assert pending == probe["client_transmitted"]
-      assert is_integer(started_ms)
-
-      # The early burst runs to completion and leaves one tick, one interval
-      # after its own start, with no retry backoff.
-      peer = peer |> Peer.answer_time!(probe) |> Peer.serve_time!(Peer.burst_size() - 1)
-      _peer = peer |> Peer.barrier!(source, answer_time: false) |> Peer.assert_no_stray!()
-      sync = time_sync(source)
-      assert sync.burst == nil
-      assert sync.retry_ms == @no_reply_timeout
-      assert timer_left(source) <= 600_000
-      assert :sys.get_state(source).filter.count == 2
     end
 
     test "a malformed server/time closes the connection", ctx do
@@ -1869,10 +1789,8 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
       refute_receive {:source_event, @key, :disconnected}, 500
       assert Source.status(source) == :streaming
 
-      # The incumbent answers the liveness probe, so the parked challenger is
-      # dropped and the stream continues uninterrupted.
       peer = Peer.serve_time!(peer, 1)
-      assert Peer.closed?(challenger, 2_000)
+      Peer.close!(challenger)
       assert Source.status(source) == :streaming
       {_ts, _payload, _peer} = Peer.await_audio!(peer)
     end
@@ -2165,6 +2083,27 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
       assert state.capture == capture
       assert state.filter.count >= filter.count
       refute_received {:source_event, @key, :stopped}
+    end
+
+    test "a refused activation also releases the re-key send barrier", ctx do
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx, capture_opts: [arecord_path: write_fake_arecord!()])
+      peer = connect_available!(port, psk: psk) |> Peer.command!("start")
+      {_stream, peer} = Peer.await_json!(peer, "client-stream/start")
+      sentinel = UniversalProxy.Sendspin.Noise.sentinel_psk()
+      peer = Peer.rehandshake!(peer, sentinel, category: :sentinel, tolerate_time: true)
+
+      peer =
+        Peer.activate!(peer,
+          roles: [],
+          activities: ["pairing"],
+          pairing: %{"method" => "pairing_psk"}
+        )
+
+      {%{}, peer} = Peer.await_json!(peer, "client-stream/end")
+      {"method_not_supported", peer} = Peer.await_pair_abort!(peer)
+      _peer = Peer.serve_time!(peer, 1)
+      assert %{conn: %{rekeying: false, stream_end_pending: false}} = :sys.get_state(source)
     end
 
     test "a downgrade stops capture at once and ends the stream after the activation", ctx do
@@ -2778,76 +2717,81 @@ defmodule UniversalProxy.Audio.Input.SourceTest do
       assert %{fsm: :awaiting_server_hello, conn: %{bring_up: ^armed}} = :sys.get_state(source)
     end
 
-    # The client may send nothing but `client/goodbye` before the first
-    # `server/activate`, so a challenger cannot make the source probe a
-    # provisional incumbent; the incumbent's activation proves it alive and
-    # drops the challenger, as any inbound frame does.
-    test "a challenger before the first activation sends no liveness probe", ctx do
-      {source, peer} = bring_up!(ctx, incumbent_probe_ms: @no_reply_timeout)
-      %{conn: %{bring_up: armed}} = :sys.get_state(source)
-
-      challenger = open_challenger!(source)
-      ref = Process.monitor(challenger)
-      peer = peer |> Peer.barrier!(source, answer_time: false) |> Peer.assert_no_stray!()
-
-      assert %{
-               parked_socket: ^challenger,
-               liveness_timer: nil,
-               time_sync: %{burst: nil},
-               conn: %{activated: false, bring_up: ^armed}
-             } = :sys.get_state(source)
-
-      _peer =
-        peer
-        |> Peer.activate!(roles: [], activities: [])
-        |> Peer.barrier!(source)
-        |> Peer.assert_no_stray!(["client/time"])
-
-      assert_receive {:DOWN, ^ref, :process, ^challenger, _reason}, 2_000
-      refute_received {:source_event, @key, :disconnected}
-      refute_received {:source_event, @key, {:error, _}}
-
-      assert %{parked_socket: nil, liveness_timer: nil, conn: %{activated: true}} =
-               :sys.get_state(source)
+    test "a challenger has its own deadline and cannot interrupt an active burst", ctx do
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx, time_reply_timeout_ms: @no_reply_timeout)
+      peer = connect_activated!(port, psk: psk)
+      {first, peer} = Peer.await_unanswered_time!(peer)
+      burst = time_sync(source).burst
+      challenger = Peer.connect!(port)
+      {_init, challenger} = Peer.expect_client_init!(challenger)
+      assert %{challenger: %{conn: %{bring_up: {_, gen}}}} = :sys.get_state(source)
+      send(source, {:bring_up_timeout, gen})
+      assert Peer.closed?(challenger, 2_000)
+      assert time_sync(source).burst == burst
+      {_state, _peer} = peer |> Peer.answer_time!(first) |> Peer.await_client_state!()
     end
 
-    # A challenger parked behind a provisional incumbent is not adopted, so it
-    # gets no timer of its own: the incumbent's stays armed, and when it fires
-    # the challenger takes the slot as a fresh connection.
-    test "a parked challenger arms no timer and is promoted when it fires", ctx do
-      {source, peer} = bring_up!(ctx, incumbent_probe_ms: @no_reply_timeout)
-      assert_receive {:source_event, @key, :connected}, 2_000
-      %{conn: %{bring_up: {_timer, gen} = armed}} = :sys.get_state(source)
+    test "the same server can replace a live connection after activation", ctx do
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx)
+      first = connect_available!(port, psk: psk)
+      next = port |> Peer.connect!(psk: psk) |> Peer.handshake!() |> Peer.hello!()
+      {_hello, next} = Peer.await_json!(next, "client/hello")
+      assert Source.status(source) == :ready
+      next = Peer.activate!(next)
+      assert {%{"reason" => "another_server"}, _} = Peer.await_json!(first, "client/goodbye")
+      {_state, _next} = Peer.await_client_state!(next)
+      assert Source.status(source) == :ready
+    end
 
-      challenger =
-        source
-        |> Source.port()
-        |> Peer.connect!(psk: peer.psk)
-        |> Peer.barrier!(source, answer_time: false)
-        |> Peer.assert_no_stray!()
+    test "a revoked challenger cannot take over with its old session", ctx do
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx)
+      first = connect_available!(port, psk: psk)
+      next = port |> Peer.connect!(psk: psk) |> Peer.handshake!() |> Peer.hello!()
+      {_hello, next} = Peer.await_json!(next, "client/hello")
+      :ok = Store.clear_pairing(ctx.store, @key)
+      next = Peer.activate!(next)
+      assert Peer.closed?(next, 2_000)
+      assert :sys.get_state(source).challenger == nil
+      Peer.close!(first)
+    end
 
-      assert %{parked_socket: parked, liveness_timer: nil, conn: %{bring_up: ^armed}} =
-               :sys.get_state(source)
+    test "a rejected challenger leaves the incumbent and its clock intact", ctx do
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx)
+      first = connect_available!(port, psk: psk)
+      next = port |> Peer.connect!(psk: psk) |> Peer.handshake!() |> Peer.hello!()
+      {_hello, next} = Peer.await_json!(next, "client/hello")
+      next = Peer.activate!(next, roles: ["player@v1"])
+      assert {%{"reason" => "unauthorized"}, _} = Peer.await_json!(next, "client/goodbye")
+      _first = Peer.serve_time!(first, 1)
+      assert Source.status(source) == :ready
+    end
 
-      assert is_pid(parked)
-      peer = peer |> Peer.barrier!(source, answer_time: false) |> Peer.assert_no_stray!()
+    test "an idle tie favors the persisted last playback server", ctx do
+      psk = pair!(ctx)
+      {source, port} = start_source!(ctx)
+      first = connect_available!(port, psk: psk)
+      assert {:ok, %{last_playback_server: id}} = Store.get_config(ctx.store, @key)
+      assert id == Peer.default_server_id()
+      Peer.close!(first)
+      assert_receive {:source_event, @key, :disconnected}, 2000
 
-      send(source, {:bring_up_timeout, gen})
-      assert_receive {:source_event, @key, :disconnected}, 2_000
-      assert_receive {:source_event, @key, :connected}, 2_000
-      refute_received {:source_event, @key, {:error, _}}
+      other =
+        port
+        |> Peer.connect!(server_keypair: UniversalProxy.Sendspin.Noise.generate_static_keypair())
+        |> Peer.handshake!()
+        |> Peer.hello!()
 
-      # Never activated, so it is closed without a message.
-      assert {[], {1000, _reason}, _peer} = Peer.await_close!(peer)
-
-      assert %{socket: ^parked, parked_socket: nil, conn: %{bring_up: {_timer2, new_gen}}} =
-               :sys.get_state(source)
-
-      assert new_gen != gen
-
-      challenger = challenger |> Peer.handshake!() |> Peer.hello!()
-      {_hello, _challenger} = Peer.await_json!(challenger, "client/hello")
-      assert Source.status(source) == :awaiting_activate
+      {_hello, other} = Peer.await_json!(other, "client/hello")
+      other = other |> Peer.leave_pairing!() |> Peer.serve_time!(1)
+      next = port |> Peer.connect!(psk: psk) |> Peer.handshake!() |> Peer.hello!()
+      {_hello, next} = Peer.await_json!(next, "client/hello")
+      _next = Peer.leave_pairing!(next)
+      assert {%{"reason" => "another_server"}, _} = Peer.await_json!(other, "client/goodbye")
+      assert :sys.get_state(source).server_id == id
     end
   end
 
