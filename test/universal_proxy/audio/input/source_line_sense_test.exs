@@ -656,7 +656,13 @@ defmodule UniversalProxy.Audio.Input.SourceLineSenseTest do
       {source, peer, _psk, capture} = sensing!(ctx)
 
       # A long-term session offered pairing is told `unauthorized` and closed.
-      peer = Peer.activate!(peer, activities: ["pairing"], roles: [])
+      peer =
+        Peer.activate!(peer,
+          activities: ["pairing"],
+          roles: [],
+          pairing: %{"method" => "pairing_psk"}
+        )
+
       {goodbye, _peer} = Peer.await_json!(peer, "client/goodbye")
       assert goodbye == %{"reason" => "unauthorized"}
 

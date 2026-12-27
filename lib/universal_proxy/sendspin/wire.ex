@@ -319,6 +319,7 @@ defmodule UniversalProxy.Sendspin.Wire do
   """
   @spec decode_server_init(binary()) ::
           {:ok, %{server_id: String.t(), version: integer()}} | {:error, term()}
+  def decode_server_init(text) when byte_size(text) > 16_384, do: {:error, :handshake_too_large}
   def decode_server_init(text), do: decode_as(text, "server/init", &parse_server_init_payload/1)
 
   @doc """
@@ -347,6 +348,9 @@ defmodule UniversalProxy.Sendspin.Wire do
 
   @doc "Decode a `noise/handshake` message, returning the raw handshake bytes."
   @spec decode_noise_handshake(binary()) :: {:ok, binary()} | {:error, term()}
+  def decode_noise_handshake(text) when byte_size(text) > 16_384,
+    do: {:error, :handshake_too_large}
+
   def decode_noise_handshake(text) do
     case decode_as(text, "noise/handshake", &parse_noise_handshake_payload/1) do
       {:ok, %{data: data}} -> {:ok, data}
@@ -366,7 +370,7 @@ defmodule UniversalProxy.Sendspin.Wire do
           | {:error, :malformed_handshake_payload}
   def decode_noise_msg1_payload(payload) when is_binary(payload) do
     with {:ok, %{"psk_id" => psk_id, "psk_category" => code}} when is_binary(psk_id) <-
-           Jason.decode(payload),
+           decode_json(payload),
          {:ok, category} <- decode_psk_category(code) do
       {:ok, %{psk_id: psk_id, psk_category: category}}
     else
@@ -401,6 +405,29 @@ defmodule UniversalProxy.Sendspin.Wire do
     Jason.encode!(%{"type" => type, "payload" => payload})
   end
 
+  # Jason's default map decoder keeps the first repeated key. Preserve
+  # wire order until we can apply the draft's last-value rule at every level.
+  defp decode_json(text) do
+    with {:ok, value} <- Jason.decode(text, objects: :ordered_objects) do
+      {:ok, normalize_json(value, 10)}
+    end
+  catch
+    :too_deep -> {:error, :too_deep}
+  end
+
+  defp normalize_json(value, 0) when is_map(value) or is_list(value), do: throw(:too_deep)
+
+  defp normalize_json(%Jason.OrderedObject{values: pairs}, n) do
+    Map.new(pairs, fn {key, value} -> {key, normalize_json(value, n - 1)} end)
+  end
+
+  defp normalize_json(list, n) when is_list(list), do: Enum.map(list, &normalize_json(&1, n - 1))
+  defp normalize_json(value, _), do: value
+
+  @doc "Replace C0, DEL and C1 controls in peer-provided plain text."
+  @spec plain_text(String.t()) :: String.t()
+  def plain_text(text), do: String.replace(text, ~r/[\x00-\x1F\x7F-\x9F]/u, "�")
+
   @doc """
   Parse the generic envelope, returning the message type and its payload
   object. `payload` is required even for messages with no fields (sent as
@@ -409,7 +436,7 @@ defmodule UniversalProxy.Sendspin.Wire do
   """
   @spec decode_envelope(binary()) :: {:ok, String.t(), map()} | {:error, term()}
   def decode_envelope(text) when is_binary(text) do
-    case Jason.decode(text) do
+    case decode_json(text) do
       {:ok, %{"type" => type} = message} when is_binary(type) ->
         case Map.fetch(message, "payload") do
           {:ok, payload} when is_map(payload) -> {:ok, type, payload}
@@ -675,7 +702,7 @@ defmodule UniversalProxy.Sendspin.Wire do
          :ok <- check_name_bytes("name", name),
          {:ok, languages} <- parse_optional_languages(payload),
          {:ok, source_support} <- parse_optional_server_source_support(payload) do
-      {:ok, %{name: name, languages: languages, source_v1_support: source_support}}
+      {:ok, %{name: plain_text(name), languages: languages, source_v1_support: source_support}}
     end
   end
 
@@ -710,8 +737,8 @@ defmodule UniversalProxy.Sendspin.Wire do
   end
 
   defp parse_optional_server_source_support(payload) do
-    case Map.get(payload, "source@v1_support") do
-      nil ->
+    case Map.get(payload, "source@v1_support", :absent) do
+      :absent ->
         {:ok, nil}
 
       support when is_map(support) ->
@@ -918,11 +945,9 @@ defmodule UniversalProxy.Sendspin.Wire do
   defp encode_pairing_format(:digits), do: "digits"
   defp encode_pairing_format(:qr_code), do: "qr_code"
 
-  defp decode_pairing_format(nil), do: nil
   defp decode_pairing_format("digits"), do: :digits
   defp decode_pairing_format("qr_code"), do: :qr_code
   defp decode_pairing_format(other) when is_binary(other), do: {:unknown, other}
-  defp decode_pairing_format(_other), do: :invalid
 
   # -- server/activate --
 
@@ -947,7 +972,9 @@ defmodule UniversalProxy.Sendspin.Wire do
     with {:ok, activities_raw} <- fetch_list(payload, "activities"),
          {:ok, activities} <- map_ok(activities_raw, &decode_activity/1),
          {:ok, active_roles} <- parse_optional_string_list(payload, "active_roles"),
-         {:ok, pairing} <- parse_optional_pairing_params(payload) do
+         :ok <- unique_activities(activities),
+         {:ok, pairing} <- activation_pairing(payload, activities) do
+      active_roles = if active_roles, do: Enum.uniq(active_roles)
       {:ok, %{activities: activities, active_roles: active_roles, pairing: pairing}}
     end
   end
@@ -960,26 +987,39 @@ defmodule UniversalProxy.Sendspin.Wire do
     |> maybe_put("format", params |> Map.get(:format) |> then(&(&1 && encode_pairing_format(&1))))
   end
 
-  defp parse_optional_pairing_params(payload) do
-    case Map.get(payload, "pairing") do
-      nil ->
-        {:ok, nil}
+  defp unique_activities(activities) do
+    if Enum.uniq(activities) == activities,
+      do: :ok,
+      else: {:error, {:invalid_field, "activities"}}
+  end
 
-      params when is_map(params) ->
-        with {:ok, method_str} <- fetch_string(params, "method") do
-          case decode_pairing_format(Map.get(params, "format")) do
-            :invalid ->
-              {:error, {:invalid_field, "pairing.format"}}
-
-            format ->
-              {:ok, %{method: decode_pair_method(method_str), format: format}}
-          end
-        end
-
-      _other ->
-        {:error, {:invalid_field, "pairing"}}
+  defp activation_pairing(payload, activities) do
+    if :pairing in activities do
+      parse_pairing_params(Map.get(payload, "pairing"))
+    else
+      {:ok, nil}
     end
   end
+
+  defp parse_pairing_params(params) when is_map(params) do
+    with {:ok, method} <- fetch_string(params, "method") do
+      case {method, Map.fetch(params, "format")} do
+        {"dynamic_pairing_code", :error} ->
+          {:error, {:missing_field, "pairing.format"}}
+
+        {_, :error} ->
+          {:ok, %{method: decode_pair_method(method), format: nil}}
+
+        {_, {:ok, format}} when is_binary(format) ->
+          {:ok, %{method: decode_pair_method(method), format: decode_pairing_format(format)}}
+
+        _ ->
+          {:error, {:invalid_field, "pairing.format"}}
+      end
+    end
+  end
+
+  defp parse_pairing_params(_), do: {:error, {:invalid_field, "pairing"}}
 
   defp encode_activity(:playback), do: "playback"
   defp encode_activity(:pairing), do: "pairing"
@@ -1147,8 +1187,8 @@ defmodule UniversalProxy.Sendspin.Wire do
   end
 
   defp parse_optional_client_state_source(payload) do
-    case Map.get(payload, "source") do
-      nil ->
+    case Map.get(payload, "source", :absent) do
+      :absent ->
         {:ok, nil}
 
       source when is_map(source) ->
@@ -1235,8 +1275,8 @@ defmodule UniversalProxy.Sendspin.Wire do
   end
 
   defp parse_optional_server_command_source(payload) do
-    case Map.get(payload, "source") do
-      nil -> {:ok, nil}
+    case Map.get(payload, "source", :absent) do
+      :absent -> {:ok, nil}
       source when is_map(source) -> parse_source_command(source)
       _other -> {:error, {:invalid_field, "source"}}
     end
@@ -1256,7 +1296,7 @@ defmodule UniversalProxy.Sendspin.Wire do
       {:ok, "set_name"} ->
         with {:ok, name} <- fetch_string(source, "name"),
              :ok <- check_name_bytes("source.name", name) do
-          {:ok, %{command: :set_name, name: name}}
+          {:ok, %{command: :set_name, name: plain_text(name)}}
         end
 
       {:ok, other} ->
@@ -1787,6 +1827,7 @@ defmodule UniversalProxy.Sendspin.Wire do
   defp fetch_integer(map, key) do
     case Map.fetch(map, key) do
       {:ok, value} when is_integer(value) -> {:ok, value}
+      {:ok, value} when is_float(value) and trunc(value) == value -> {:ok, trunc(value)}
       {:ok, _other} -> {:error, {:invalid_field, key}}
       :error -> {:error, {:missing_field, key}}
     end
@@ -1827,11 +1868,11 @@ defmodule UniversalProxy.Sendspin.Wire do
   end
 
   defp parse_optional_string_list(map, key) do
-    case Map.get(map, key) do
-      nil ->
+    case Map.fetch(map, key) do
+      :error ->
         {:ok, nil}
 
-      list when is_list(list) ->
+      {:ok, list} when is_list(list) ->
         if Enum.all?(list, &is_binary/1) do
           {:ok, list}
         else

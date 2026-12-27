@@ -846,6 +846,57 @@ defmodule UniversalProxy.Sendspin.WireTest do
     end
   end
 
+  describe "draft message limits and types" do
+    test "whole numbers are integers, fractional values are invalid" do
+      assert {:ok, %{version: 1}} =
+               Wire.decode_server_init(
+                 Wire.encode_message("server/init", %{"version" => 1.0, "server_id" => "x"})
+               )
+
+      assert {:error, _} =
+               Wire.decode_server_init(
+                 Wire.encode_message("server/init", %{"version" => 1.5, "server_id" => "x"})
+               )
+    end
+
+    test "depth includes envelope and payload, and the last repeated key wins" do
+      nested = Enum.reduce(1..8, 0, fn _, v -> [v] end)
+      assert {:unknown, "x", _} = Wire.decode_message(Wire.encode_message("x", %{"n" => nested}))
+      assert {:error, _} = Wire.decode_message(Wire.encode_message("x", %{"n" => [nested]}))
+
+      assert {:unknown, "last", _} =
+               Wire.decode_message(~s({"type":"first","type":"last","payload":{}}))
+    end
+
+    test "handshake size includes whitespace and plain text excludes control characters" do
+      msg = String.pad_trailing(Wire.encode_server_init("x", 1), 16_384)
+      assert {:ok, _} = Wire.decode_server_init(msg)
+      assert {:error, :handshake_too_large} = Wire.decode_server_init(msg <> " ")
+      assert Wire.plain_text("x\n\u0085y") == "x��y"
+    end
+
+    test "pairing parameters are required only during pairing" do
+      for extra <- [
+            %{},
+            %{"pairing" => %{"method" => "dynamic_pairing_code"}},
+            %{"pairing" => nil}
+          ] do
+        assert {:error, _} =
+                 Wire.decode_server_activate(
+                   Wire.encode_message(
+                     "server/activate",
+                     Map.put(extra, "activities", ["pairing"])
+                   )
+                 )
+      end
+
+      assert {:ok, %{pairing: nil}} =
+               Wire.decode_server_activate(
+                 Wire.encode_message("server/activate", %{"activities" => [], "pairing" => false})
+               )
+    end
+  end
+
   describe "server/activate" do
     test "round-trips activities-only (no pairing, active_roles omitted)" do
       fields = %{activities: [:playback], active_roles: nil, pairing: nil}
@@ -902,7 +953,12 @@ defmodule UniversalProxy.Sendspin.WireTest do
     end
 
     test "multiple activities round-trip in order" do
-      fields = %{activities: [:playback, :pairing], active_roles: ["source@v1"], pairing: nil}
+      fields = %{
+        activities: [:playback, :pairing],
+        active_roles: ["source@v1"],
+        pairing: %{method: :pairing_psk, format: nil}
+      }
+
       text = Wire.encode_server_activate(fields)
       assert {:ok, ^fields} = Wire.decode_server_activate(text)
     end

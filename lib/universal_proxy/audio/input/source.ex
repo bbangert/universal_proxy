@@ -1932,11 +1932,16 @@ defmodule UniversalProxy.Audio.Input.Source do
 
   defp log_unknown(state, type) do
     Logger.debug(
-      "Audio.Input.Source #{inspect(state.key)} ignoring message type #{truncate_text(type)}"
+      "Audio.Input.Source #{inspect(state.key)} ignoring message type #{truncate_text(Wire.plain_text(type))}"
     )
 
     state
   end
+
+  # Never activate a role omitted from our client/hello, including on
+  # reaffirmation and after a re-handshake.
+  defp handle_message(state, :server_activate, %{active_roles: roles})
+       when roles not in [nil, [], [@source_role]], do: goodbye(state, :unauthorized)
 
   defp handle_message(%{fsm: :awaiting_server_hello} = state, :server_hello, payload) do
     codecs = get_in(payload, [:source_v1_support, :supported_codecs])
@@ -2239,7 +2244,8 @@ defmodule UniversalProxy.Audio.Input.Source do
     end
   end
 
-  defp offered_method(%{psk_category: :pairing}, %{method: :pairing_psk}), do: :pairing_psk
+  defp offered_method(%{psk_category: :pairing}, %{method: :pairing_psk, format: nil}),
+    do: :pairing_psk
 
   defp offered_method(%{psk_category: :sentinel}, %{
          method: :dynamic_pairing_code,
