@@ -3,6 +3,7 @@ defmodule UniversalProxy.TuyaMesh.EntitiesTest do
 
   import ExUnit.CaptureLog
 
+  alias Espex.DeviceConfig
   alias Espex.DeviceConfig.Device
   alias Espex.Proto
   alias UniversalProxy.ESPHome.EntityProvider
@@ -170,6 +171,44 @@ defmodule UniversalProxy.TuyaMesh.EntitiesTest do
         Entities.build(summary(), @settings, reserved_keys: static_keys(), on_collision: :raise)
 
       assert length(build.entities) == 7
+    end
+  end
+
+  describe "sub-device identity on the ESPHome API" do
+    setup do
+      # Persisted ids can have gaps and differ from both list positions and group ids.
+      inventory =
+        summary(%{device_ids: %{{:bulb, @mac1} => 42, {:bulb, @mac2} => 7, {:group, 1} => 19}})
+
+      %{mesh: Entities.build(inventory, @settings)}
+    end
+
+    test "bulbs and groups remain devices reached via the proxy on the wire", %{mesh: mesh} do
+      info =
+        DeviceConfig.new(devices: mesh.devices)
+        |> DeviceConfig.to_device_info_response()
+        |> Protobuf.encode()
+        |> Protobuf.decode(Proto.DeviceInfoResponse)
+
+      assert Enum.map(info.devices, &{&1.device_id, &1.name, &1.relation}) == [
+               {42, "path light 2", :DEVICE_RELATION_VIA},
+               {7, "DC:23:53:3F:CD:62", :DEVICE_RELATION_VIA},
+               {19, "path and post", :DEVICE_RELATION_VIA}
+             ]
+    end
+
+    test "light advertisements retain the original keys and persisted device ids", %{mesh: mesh} do
+      lights =
+        for %Proto.ListEntitiesLightResponse{} = ad <- Entities.advertisements(mesh) do
+          light = Protobuf.decode(Protobuf.encode(ad), Proto.ListEntitiesLightResponse)
+          {light.device_id, light.key}
+        end
+
+      assert lights == [
+               {42, :erlang.crc32("tuya_dc23530fb34a_light")},
+               {7, :erlang.crc32("tuya_dc23533fcd62_light")},
+               {19, :erlang.crc32("tuya_group_1_light")}
+             ]
     end
   end
 
