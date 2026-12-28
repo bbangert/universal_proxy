@@ -296,7 +296,8 @@ defmodule UniversalProxy.Display.MilkDrop do
   @supports_profiles @target in [:rpi4, :rpi5]
 
   @doc false
-  def default_pipeline(target) when target in [:rpi3, :rpi4, :rpi5], do: :mesh_arithmetic
+  def default_pipeline(:rpi4), do: :predictive_intermediate
+  def default_pipeline(target) when target in [:rpi3, :rpi5], do: :mesh_arithmetic
   def default_pipeline(_), do: nil
 
   @events %{
