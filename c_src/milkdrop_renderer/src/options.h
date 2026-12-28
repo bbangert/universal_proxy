@@ -86,6 +86,7 @@ struct Options {
     bool high_refresh = false;
     bool refresh_aware = false;
     bool fast_selection = false;
+    bool intermediate_size = false;
     bool predictive_selection = false;
     std::string profile;  // empty for legacy and benchmark runs
     int start_interval(double refresh, bool gles2) const;

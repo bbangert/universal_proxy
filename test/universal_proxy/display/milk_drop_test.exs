@@ -145,6 +145,17 @@ defmodule UniversalProxy.Display.MilkDropTest do
         assert MilkDrop.args(Map.put(opts, :benchmark, :refine_mesh)) ==
                  ["--refine-mesh" | MilkDrop.args(Map.put(opts, :benchmark, :mesh_invariants))]
 
+        intermediate = MilkDrop.args(Map.put(opts, :benchmark, :intermediate_size))
+
+        assert MilkDrop.args(Map.put(opts, :benchmark, :predictive_intermediate)) ==
+                 ["--predictive-selection" | intermediate]
+
+        assert intermediate ==
+                 ["--intermediate-size" | MilkDrop.args(Map.put(opts, :benchmark, :mesh_math))]
+
+        assert MilkDrop.args(Map.put(opts, :benchmark, :mesh_math)) ==
+                 ["--refine-mesh" | List.replace_at(control, 1, "255")]
+
         assert MilkDrop.args(Map.put(opts, :benchmark, :predictive_selection)) ==
                  ["--predictive-selection" | control]
       end

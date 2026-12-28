@@ -890,3 +890,46 @@ the prior grid. Normal cadence checks continue after the trial.
 A resolution or presentation interval change resets the comparison.
 The renderer skips refinement for an accepted RAM cache entry and
 during a blend.
+
+### Extended mesh arithmetic
+
+The experimental [mesh math patch](mesh-math.patch) adds feedback bit
+128 to the bit 32 arithmetic evaluator. It supports `sqr`, `sqrt`,
+`atan`, `min`, `max` and `if` with pure operands. Square root uses the
+absolute value of its input, as in the bundled interpreter. Both arms
+of a supported conditional are evaluated before selecting the result.
+Assignments inside an arm, random calls, memory accesses and other
+unsupported expressions keep the entire program on the interpreter.
+Frame reuse tracks dependencies from the condition and both arms.
+
+Compare application benchmarks `:refine_mesh` and `:mesh_math` (feedback
+masks 127 and 255) to isolate this option with mesh refinement enabled.
+Neither changes the default firmware configuration.
+
+### Intermediate render size
+
+The experimental `--intermediate-size` flag adds 832×468 between
+960×540 and 768×432 when a profile controls the standard Pi 4 or
+Pi 5 ladder. It preserves the 16:9 aspect ratio and renders 17.4%
+more pixels than 768×432. Performance still tries down to 704×396
+at high refresh before considering half refresh. Quality and 50/60 Hz
+displays keep their existing cadence rules. GLES2, custom ladders,
+fixed intervals and runs without profiles retain their original sizes.
+
+Compare `:mesh_math` with `:intermediate_size` to isolate the additional
+size. A cold start may take another trial. A successful choice uses
+the same renderer-local RAM cache as the other sizes.
+
+### Predictive selection with the intermediate size
+
+Set `:milkdrop_benchmark` to `:predictive_intermediate` to combine the
+832×468 trial with GPU-based prediction. This adds only
+`--predictive-selection` to `:intermediate_size`, retaining the selected
+Performance or Quality profile, mesh refinement and feedback mask 255.
+Compare these two settings to isolate prediction on the expanded ladder.
+
+The renderer builds the predictor's pixel counts from the configured
+ladder. At 120 Hz in Performance, it can skip 832×468 at full refresh
+and still consider it at 60 FPS. Insufficient timer samples lead to
+sequential selection. The normal presentation checks and RAM-only
+cache still decide which level to reuse. Firmware defaults are unchanged.

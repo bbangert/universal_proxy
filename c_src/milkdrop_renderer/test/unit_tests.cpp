@@ -255,7 +255,9 @@ static void test_options() {
     CHECK(parse_options(bench, optimized, err) && optimized.feedback_options == 63);
     bench.back() = "127";
     CHECK(parse_options(bench, optimized, err) && optimized.feedback_options == 127);
-    bench.back() = "128";
+    bench.back() = "255";
+    CHECK(parse_options(bench, optimized, err) && optimized.feedback_options == 255);
+    bench.back() = "256";
     CHECK(!parse_options(bench, optimized, err));
     auto plane = base_args();
     plane.push_back("--plane-scale");
@@ -308,6 +310,31 @@ static void test_options() {
         CHECK(mode.configure_ladder(120, false) == 1 && mode.ladder == pi4);
         CHECK(mode.start_interval(120, false) == 1);
     }
+    CHECK(!performance.intermediate_size);
+    auto extra = base_args();
+    extra.insert(extra.end(), {"--profile", "performance", "--intermediate-size"});
+    Options intermediate;
+    CHECK(parse_options(extra, intermediate, err) && intermediate.intermediate_size);
+    intermediate.ladder = pi4;
+    CHECK(intermediate.configure_ladder(120, true) == 1 && intermediate.ladder == pi4);
+    CHECK(intermediate.configure_ladder(119.88, false) == 4);
+    CHECK((intermediate.ladder == std::vector<Resolution>{{960, 540}, {832, 468}, {768, 432},
+                                                          {704, 396}, {640, 360}, {480, 270}}));
+    intermediate.ladder = pi4;
+    CHECK(intermediate.configure_ladder(60, false) == 6);
+    intermediate.ladder = pi4;
+    intermediate.profile = "quality";
+    CHECK(intermediate.configure_ladder(120, false) == 7);
+    CHECK(intermediate.ladder.front().width == 1280 && intermediate.ladder[2].width == 832);
+    intermediate.profile = "performance";
+    intermediate.ladder = {{1280, 720}, {960, 540}, {640, 360}};
+    CHECK(intermediate.configure_ladder(120, false) == 5);
+    CHECK(intermediate.ladder[2].width == 832 && intermediate.ladder[4].width == 704);
+    intermediate.ladder = {{1280, 720}};
+    CHECK(intermediate.configure_ladder(120, false) == 1 && intermediate.ladder.size() == 1);
+    intermediate.ladder = pi4;
+    intermediate.interval = 2;
+    CHECK(intermediate.configure_ladder(120, false) == 1 && intermediate.ladder == pi4);
     CHECK(performance.configure_ladder(120, false) == 3);
     CHECK((performance.ladder == std::vector<Resolution>{{960, 540}, {768, 432}, {704, 396},
                                                          {640, 360}, {480, 270}}));
@@ -1063,6 +1090,35 @@ static void test_predictive_selection() {
         }
         return g.level();
     };
+    // Build the production ladder so predictions use the same indices
+    // when the extra size appears at both full and half refresh.
+    for (const auto* profile : {"performance", "quality"}) {
+        auto args = base_args();
+        args.insert(args.end(), {"--profile", profile, "--intermediate-size", "--predictive-selection"});
+        Options opt;
+        std::string err;
+        CHECK(parse_options(args, opt, err) && opt.predictive_selection && opt.intermediate_size);
+        opt.ladder = {{960, 540}, {640, 360}, {480, 270}};
+        auto combined = cfg;
+        combined.full_rate_rungs = opt.configure_ladder(120, false);
+        combined.start_interval = opt.start_interval(120, false);
+        combined.rungs = opt.ladder.size();
+        combined.pixels.clear();
+        for (const auto& size : opt.ladder) combined.pixels.push_back(size.area());
+        CostGuard trial(combined);
+        trial.begin("fits");
+        reject(trial, opt.profile == "quality" ? 36 : 12);
+        CHECK(opt.ladder[trial.current().rung].width == 832);
+        CHECK(trial.current().interval == combined.start_interval);
+        trial.begin("skip");
+        reject(trial, opt.profile == "quality" ? 46 : 14);
+        CHECK(opt.ladder[trial.current().rung].width == 768);
+        if (opt.profile == "performance") {
+            trial.begin("half-rate");
+            reject(trial, 22);
+            CHECK(trial.current().interval == 2 && opt.ladder[trial.current().rung].width == 832);
+        }
+    }
     CostGuard g(cfg);
     g.begin("steady");
     CHECK(g.wants_gpu_sample());

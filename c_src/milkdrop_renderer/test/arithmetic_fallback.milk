@@ -10,6 +10,7 @@ fWaveAlpha=0
 mv_a=0
 per_pixel_1=dx=x*0.1;
 per_pixel_2=dy=if(above(x,0.5),sin(y),cos(y))*0.1;
+per_pixel_3=a=0;tmp=if(above(x,y),a=0.1,a=0.2);dx=dx+a;
 warp_1=`shader_body
 warp_2=`{
 warp_3=`ret = tex2D(sampler_main, uv).xyz * 0.5 + float3(uv.x, uv.y, 0.25) * 0.4;

@@ -464,6 +464,8 @@ defmodule UniversalProxy.Display.MilkDrop do
   @direct ~w(--feedback-options 7 --direct-output)
   @adaptive @direct ++ ["--adaptive-mesh"]
   @fast ~w(--direct-output --adaptive-mesh --fast-selection)
+  @mesh_math ["--refine-mesh", "--feedback-options", "255" | @fast]
+  @intermediate_size ["--intermediate-size" | @mesh_math]
   @pipeline_args %{
     baseline: ["--benchmark"],
     borrow_output: ["--borrow-output"],
@@ -478,6 +480,9 @@ defmodule UniversalProxy.Display.MilkDrop do
     folded_flips: ["--feedback-options", "15" | @fast],
     tile_discard: ["--feedback-options", "31" | @fast],
     mesh_arithmetic: ["--feedback-options", "63" | @fast],
+    intermediate_size: @intermediate_size,
+    predictive_intermediate: ["--predictive-selection" | @intermediate_size],
+    mesh_math: @mesh_math,
     refine_mesh: ["--refine-mesh", "--feedback-options", "127" | @fast],
     mesh_invariants: ["--feedback-options", "127" | @fast],
     predictive_selection: ["--predictive-selection", "--feedback-options", "63" | @fast]
@@ -530,7 +535,10 @@ defmodule UniversalProxy.Display.MilkDrop do
           nil,
           :predictive_selection,
           :mesh_invariants,
-          :refine_mesh
+          :refine_mesh,
+          :mesh_math,
+          :intermediate_size,
+          :predictive_intermediate
         ] and
           @supports_profiles,
       benchmark:

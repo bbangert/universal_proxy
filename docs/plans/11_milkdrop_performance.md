@@ -798,3 +798,158 @@ cadence only in the control. Gone Wrong again held 120 FPS at 768×432
 with a 32×24 grid. These short runs measure grid density and timing.
 They do not establish perceptual improvement on every preset or cover
 other boards. The option remains experimental.
+
+### Extending the mesh arithmetic evaluator on Pi 4
+
+The [extended evaluator](../../c_src/milkdrop_renderer/mesh-math.patch)
+keeps programs using square, square root, arctangent, minimum, maximum
+and pure conditional expressions on the fast path. Programs with
+side effects in a conditional still fall back as a unit.
+
+The [fixed-grid results](11_milkdrop_pi4_math_cpu.csv) use the same
+controlled inputs and methodology as the frame-invariant trial.
+Compare all ten warp parameters with the original interpreter for
+16 frames of 49×37 vertices per preset. All 841,232 comparisons
+matched. For the CPU timing comparison both variants enable frame
+reuse. Alternate order and measure 15 batches of six grids each after
+warm-up. The mean of the 29 per-preset medians fell from 0.605 to
+0.404 ms per grid. These measurements exclude GPU rendering.
+
+| Preset | Prior ms | Extended ms |
+| --- | ---: | ---: |
+| Gone Wrong | 1.111 | 1.101 |
+| Slime Slide | 3.372 | 1.345 |
+| Squeakers | 4.876 | 1.877 |
+| Inf Fin Bnd | 0.753 | 0.342 |
+| Bass With Flover | 0.867 | 0.377 |
+
+The [HDMI comparison](11_milkdrop_pi4_math_summary.csv) used the same
+binary with masks 127 and 255. Both enabled refinement, sequential
+resolution selection, Performance, physical 1080p120 HDMI, live PCM
+and seed 1. Alternate order by preset and measure three two-second
+windows after discarding the window containing the last grid or level
+change. To check the [raw samples](11_milkdrop_pi4_math_hdmi.csv), run the following command.
+
+```sh
+python3 tools/milkdrop_pack/presentation_summary.py docs/plans/11_milkdrop_pi4_math_hdmi.csv original math
+```
+
+All 11 presets targeting 120 FPS held it in both variants. Mean FPS
+was 82.70 in the control and 82.68 with extended math. The control
+met all 29 cadence targets. Pulsecube was the one miss with extended
+math at 59.4 FPS with 2.24% late flips. Peak temperature was 69.6 °C
+with no silent PCM. Gone Wrong held 120 FPS on both paths at 768×432
+and 32×24 with no late flips.
+
+Slime Slide reduced live mesh time from 2.181 to 1.053 ms. Inf Fin Bnd
+fell from 1.315 to 0.683 ms and Bass With Flover from 1.310 to 0.799 ms.
+All three used the same grid and resolution as their respective
+controls. Squeakers went from 24×18 to 32×24 at 768×432 with 0.28%
+late flips on both paths. Fickle Will selected 768×432 over 704×396.
+
+The [reverse-order repeat](11_milkdrop_pi4_math_repeat.csv) confirmed
+lower mesh times on Slime Slide, Inf Fin Bnd, Bass With Flover and
+Squeakers. Squeakers used 32×24 on both paths this time, with 704×396
+in the control and 768×432 with extended math. Fickle Will's resolution
+difference reversed. Pulsecube again missed cadence with the option
+enabled (58.03 FPS at 960×540 versus 60 FPS at 768×432). Its preset has
+no per-pixel equations to accelerate. Live audio varied, and the short
+runs cannot isolate the cause of those misses. Keep the extension
+opt-in. Physical tests covered Pi 4 Performance only.
+
+### Testing an 832×468 intermediate size on Pi 4
+
+The [intermediate-size option](../../c_src/milkdrop_renderer/README.md#intermediate-render-size)
+places 832×468 between 960×540 and 768×432 at both full and half
+refresh. Rendering at 832×468 uses 17.4% more pixels than 768×432.
+The jump from 768×432 to 960×540 would require 56.25% more.
+
+The [paired comparison](11_milkdrop_pi4_832_summary.csv) used one
+binary with Performance, feedback mask 255, mesh refinement, sequential
+selection, seed 1 and live audio on physical 1080p120 HDMI. Only
+`--intermediate-size` changed. Alternate the starting variant across
+the roster and use a fresh renderer per run. Measure time from the
+presenting event to the last step-down event, reporting zero if the
+starting size held. This excludes initial loading and final confirmation.
+For cadence, discard the window containing the last level or grid change
+and use the next three two-second windows. Check the
+[raw samples](11_milkdrop_pi4_832_hdmi.csv) with the following command.
+
+```sh
+python3 tools/milkdrop_pack/presentation_summary.py docs/plans/11_milkdrop_pi4_832_hdmi.csv original step
+```
+
+| Metric | Original | With 832×468 |
+| --- | ---: | ---: |
+| Mean seconds to last change | 3.80 | 4.32 |
+| Mean settled FPS | 82.70 | 82.66 |
+| Presets holding 120 FPS | 11 | 11 |
+| Presets meeting cadence | 29 | 28 |
+
+Eight presets used the new size, two at 120 FPS and six targeting
+60 FPS. Fickle Will was the only miss, at 59.17 FPS with 2.25%
+late flips and a 32×24 grid instead of 48×36. Pulsecube went from
+768×432 to 960×540 without settling on the new size. No preset ended
+at lower resolution. Live audio and system load varied. The median
+paired increase in time to the final step was 0.74 seconds. Gone Wrong
+took 2.11 seconds versus 1.37 and held 119.97 FPS at 768×432 on a
+32×24 grid with no late flips on either path. The full run peaked at
+69.1 °C without silent audio samples.
+
+In the [six-preset reverse-order repeat](11_milkdrop_pi4_832_repeat.csv),
+Rose 4 Shifted Tiles and Geiss Remix 2 again held 832×468 at 120 FPS.
+Fractal Descent and Pulsecube held it at 60 FPS. Gone Wrong was
+unchanged. Fickle Will missed cadence in both runs, with 5.40% late
+flips in the control and 3.95% at 832×468. Keep the option experimental
+given the extra startup time and the inconsistent cadence on this preset.
+Only Performance on Pi 4 has physical HDMI coverage for this option.
+
+### Predictive selection with the 832×468 ladder on Pi 4
+
+The [combined benchmark](../../c_src/milkdrop_renderer/README.md#predictive-selection-with-the-intermediate-size)
+adds prediction to the intermediate-size trial. The [paired results](11_milkdrop_pi4_832_predictive_summary.csv)
+use the same 29 presets and binary on physical 1080p120 HDMI. Both use
+Performance, feedback mask 255, refinement, the 832×468 size, seed 1
+and live PCM. Only prediction changes. Each launch starts with a cold
+renderer cache. The starting variant alternates by preset.
+
+Time runs from the presenting event to the last step-down event,
+including interval changes. Zero means the starting size held. It
+excludes loading and final confirmation. Discard the window containing
+the last mesh or level change, then average three two-second windows.
+To verify the [HDMI samples](11_milkdrop_pi4_832_predictive_hdmi.csv),
+run the following command from the repository root.
+
+```sh
+python3 tools/milkdrop_pack/presentation_summary.py docs/plans/11_milkdrop_pi4_832_predictive_hdmi.csv original predict
+```
+
+| Metric | Sequential | Predictive |
+| --- | ---: | ---: |
+| Mean seconds to last change | 4.36 | 3.01 |
+| Total level changes | 107 | 58 |
+| Presets taking over five seconds | 13 | 4 |
+| Presets settling at 832×468 | 8 | 9 |
+| Mean settled FPS | 82.65 | 82.56 |
+| Presets meeting cadence | 27 | 27 |
+
+The median paired saving was 1.15 seconds. Sixteen presets saved over
+half a second and two took over half a second longer. All 11 full-rate
+presets held 120 FPS, including Rose 4 Shifted Tiles and Geiss Remix 2
+at 832×468. Gone Wrong tried both 832×468 and 768×432 on each path.
+It reached 768×432 in 2.10 seconds in both runs, with a 32×24 grid,
+119.97 FPS and no late flips. Only zhuGan changed final size, rising
+from 768×432 to 832×468. Mesh sizes matched throughout the roster
+at settlement. Pulsecube and 007 missed cadence on both paths.
+Peak temperature was 70.1 °C with no silent PCM samples.
+
+The [reverse-order repeat](11_milkdrop_pi4_832_predictive_repeat.csv)
+covered eight selected presets. Mean time to the last change was
+4.88 seconds sequentially and 5.01 with prediction. Fractal Descent
+and 007 again saved time. Getting Beat and zhuGan took about four
+seconds longer each. The zhuGan size difference reversed, with
+832×468 sequentially and 704×396 with prediction. Both paths tried
+832×468. Pulsecube met cadence on both paths and 007 missed on both.
+Live audio varied, and this subset was deliberately selected. Keep
+the combination opt-in given the uneven timing results. Physical
+testing covered Pi 4 Performance only.
