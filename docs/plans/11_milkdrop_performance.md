@@ -1270,3 +1270,16 @@ gain at 119.83 fps. Anglican't again chose a lower size with the
 candidate, 704×396 versus 832×468, although it bypassed 816×459.
 The runs used varying live audio. Hardware testing covered Pi 4
 Performance only.
+
+### Pi 4 live profile switch on deployed firmware
+
+With Gone Wrong locked and audio playing on firmware
+`8185b1f6-b555-549c-6437-19e1655ae7a7`, the same renderer switched
+from Performance to Quality and back on the 1080p120 HDMI output.
+Quality selected 1024×576 at interval 2. Two settled 600-frame
+windows measured 59.9 and 60.0 fps. Performance returned to 816×459
+at interval 1 and measured 120.0 fps over 1,200 frames. All three
+windows used mask 1023 and a 48×36 mesh with direct output and plane
+scaling on every frame, zero late flips and zero silent PCM samples.
+This telemetry check covers one preset and does not assess visual
+artifacts by eye. The 29-preset measurements above cover Performance.
