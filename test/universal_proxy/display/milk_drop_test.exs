@@ -84,8 +84,10 @@ defmodule UniversalProxy.Display.MilkDropTest do
     end
   end
 
-  test "all supported boards default to the optimized pipeline" do
-    for target <- [:rpi3, :rpi4, :rpi5] do
+  test "only Pi 4 defaults to the combined predictive pipeline" do
+    assert MilkDrop.default_pipeline(:rpi4) == :predictive_intermediate
+
+    for target <- [:rpi3, :rpi5] do
       assert MilkDrop.default_pipeline(target) == :mesh_arithmetic
     end
 
@@ -147,7 +149,7 @@ defmodule UniversalProxy.Display.MilkDropTest do
 
         intermediate = MilkDrop.args(Map.put(opts, :benchmark, :intermediate_size))
 
-        assert MilkDrop.args(Map.put(opts, :benchmark, :predictive_intermediate)) ==
+        assert MilkDrop.args(Map.put(opts, :benchmark, MilkDrop.default_pipeline(:rpi4))) ==
                  ["--predictive-selection" | intermediate]
 
         assert intermediate ==

@@ -468,10 +468,16 @@ direct-render blur passes.
 
 The `rpi3`, `rpi4` and `rpi5` builds set `MILKDROP_OPTIMIZED=ON`.
 CMake copies the pinned checkout into the target build directory and
-applies the six patches in [build order](OptimizedProjectM.cmake).
-The app launches the renderer with
-`--feedback-options 63 --direct-output --adaptive-mesh --fast-selection`.
-The flags enable refresh-aware pacing and RAM-only performance history.
+applies the patches in [build order](OptimizedProjectM.cmake).
+All three use direct output, adaptive mesh, fast selection, refresh-aware
+pacing and RAM-only performance history.
+
+Pi 4 defaults to `:predictive_intermediate` in both rendering modes.
+It uses feedback mask 255 for frame-invariant calculations and extended
+mesh arithmetic alongside the earlier optimizations. It also enables
+`--refine-mesh`, `--intermediate-size` and `--predictive-selection`.
+Pi 3 and Pi 5 keep `:mesh_arithmetic` with feedback mask 63.
+
 Hardware scaling requires a successful DRM plane test for the chosen
 size. Unsupported sizes use GL.
 
@@ -740,13 +746,15 @@ preference is saved. A live `{"cmd":"set_profile","value":"quality"}` or
 timing history and restarts selection subject to any thermal limit.
 The separate minimum frame rate still controls skipping.
 
-* **Performance** (default) tries 960×540, 768×432 and 704×396 at
-  120 FPS on a Pi 4 driving a 120 Hz display. Pi 5 first tries 1280×720.
+* **Performance** (default) targets 120 FPS on a 120 Hz display.
+  Pi 4 considers 960×540, 832×468, 768×432 and 704×396.
+  Pi 5 considers 1280×720, 960×540, 768×432 and 704×396.
   If these miss cadence, selection restarts at the largest Performance
   size at half refresh. The extra 704×396 attempt can increase startup
   time for presets that need half refresh.
 * **Quality** starts at 1280×720 on both boards and tries 960×540,
-  768×432, 704×396 and 640×360 in order. Pi 4 also has 480×270.
+  768×432, 704×396 and 640×360 in order. Pi 4 adds 832×468 after 960×540 and
+  480×270 after 640×360.
   On 120 Hz HDMI it presents every second vblank to target 60 FPS.
   On 100 Hz HDMI it targets 50 FPS for even frame spacing.
 * At 60 Hz both profiles try every available size at 60 FPS before
@@ -757,7 +765,7 @@ Only standard board ladders get new sizes. An explicit `--interval`
 overrides automatic pacing. The app omits profiles for legacy benchmark
 overrides so previous experiments retain their original selection rules.
 
-The experimental `--predictive-selection` option works with either GLES3
+The `--predictive-selection` option works with either GLES3
 profile and automatic pacing. Set `:milkdrop_benchmark` to
 `:predictive_selection` to try it with the normal profile controls.
 After sustained missed flips on a new level, the renderer uses the lower
@@ -848,13 +856,13 @@ the preset in RAM and is released with it.
 
 Compare masks 31 and 63 with the same mesh and interval to isolate
 `mesh_ms`. Compare `:tile_discard` and `:mesh_arithmetic` for adaptive
-selection. Firmware defaults to `:mesh_arithmetic`. For Pi 4 performance sweeps,
+selection. For Pi 4 performance sweeps,
 always include `flexi - gone wrong [visitation 39].milk` in every
 variant and report its resolution, mesh, FPS and late frames separately.
 
 ### Reusing per-frame mesh calculations
 
-The experimental [mesh invariants patch](mesh-invariants.patch) adds bit 64
+The [mesh invariants patch](mesh-invariants.patch) adds bit 64
 to the arithmetic evaluator. Compare feedback masks 63 and 127 with
 identical profiles, or set `:milkdrop_benchmark` to `:mesh_invariants`
 for the trial. Predictive resolution selection remains separate.
@@ -875,10 +883,10 @@ The existing 5% improvement test and the 30% threshold for trying
 
 ### Retrying a finer mesh
 
-The opt-in `--refine-mesh` setting implies `--adaptive-mesh` and is
+The `--refine-mesh` setting implies `--adaptive-mesh` and is
 incompatible with a fixed `--mesh`. The application benchmark
 `:refine_mesh` uses the same profile and feedback settings as
-`:mesh_invariants` and enables this trial. The default is unchanged.
+`:mesh_invariants` and enables this trial.
 
 After the adaptive search finishes on a reduced grid, the renderer
 checks 30 flips at that resolution and cadence. It requires no missed
@@ -893,7 +901,7 @@ during a blend.
 
 ### Extended mesh arithmetic
 
-The experimental [mesh math patch](mesh-math.patch) adds feedback bit
+The [mesh math patch](mesh-math.patch) adds feedback bit
 128 to the bit 32 arithmetic evaluator. It supports `sqr`, `sqrt`,
 `atan`, `min`, `max` and `if` with pure operands. Square root uses the
 absolute value of its input, as in the bundled interpreter. Both arms
@@ -904,11 +912,10 @@ Frame reuse tracks dependencies from the condition and both arms.
 
 Compare application benchmarks `:refine_mesh` and `:mesh_math` (feedback
 masks 127 and 255) to isolate this option with mesh refinement enabled.
-Neither changes the default firmware configuration.
 
 ### Intermediate render size
 
-The experimental `--intermediate-size` flag adds 832×468 between
+The `--intermediate-size` flag adds 832×468 between
 960×540 and 768×432 when a profile controls the standard Pi 4 or
 Pi 5 ladder. It preserves the 16:9 aspect ratio and renders 17.4%
 more pixels than 768×432. Performance still tries down to 704×396
@@ -922,8 +929,8 @@ the same renderer-local RAM cache as the other sizes.
 
 ### Predictive selection with the intermediate size
 
-Set `:milkdrop_benchmark` to `:predictive_intermediate` to combine the
-832×468 trial with GPU-based prediction. This adds only
+Pi 4 automatically combines the 832×468 size with GPU-based prediction
+when no `:milkdrop_benchmark` override is set. This adds only
 `--predictive-selection` to `:intermediate_size`, retaining the selected
 Performance or Quality profile, mesh refinement and feedback mask 255.
 Compare these two settings to isolate prediction on the expanded ladder.
@@ -932,4 +939,4 @@ The renderer builds the predictor's pixel counts from the configured
 ladder. At 120 Hz in Performance, it can skip 832×468 at full refresh
 and still consider it at 60 FPS. Insufficient timer samples lead to
 sequential selection. The normal presentation checks and RAM-only
-cache still decide which level to reuse. Firmware defaults are unchanged.
+cache still decide which level to reuse.
