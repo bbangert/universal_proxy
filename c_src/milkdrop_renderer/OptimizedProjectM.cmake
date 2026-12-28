@@ -3,7 +3,7 @@
 find_package(Git REQUIRED)
 set(_optimized_src "${CMAKE_CURRENT_BINARY_DIR}/projectm-optimized")
 set(_stamp "${PROJECTM_REF}")
-foreach(_name borrow-output feedback direct-output folded-flips tile-discard mesh-arithmetic mesh-invariants mesh-math)
+foreach(_name borrow-output feedback direct-output folded-flips tile-discard mesh-arithmetic mesh-invariants mesh-math classic-direct neon-mesh)
     set(_patch "${CMAKE_CURRENT_LIST_DIR}/${_name}.patch")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_patch}")
     file(SHA256 "${_patch}" _hash)

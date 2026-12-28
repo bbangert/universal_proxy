@@ -41,6 +41,7 @@ defmodule UniversalProxy.MilkDrop.StoreTest do
       assert Store.settings(server) == %{
                include_high_frequency: false,
                rotate_s: 20,
+               experimental_optimizations: false,
                profile: "performance",
                min_fps: 20,
                locked: nil
@@ -61,6 +62,7 @@ defmodule UniversalProxy.MilkDrop.StoreTest do
       assert Store.settings(server) == %{
                include_high_frequency: true,
                rotate_s: 45,
+               experimental_optimizations: false,
                profile: "performance",
                min_fps: 20,
                locked: "a/b.milk"
@@ -95,12 +97,27 @@ defmodule UniversalProxy.MilkDrop.StoreTest do
                })
 
       assert settings == %{
+               experimental_optimizations: false,
                profile: "performance",
                include_high_frequency: true,
                rotate_s: 30,
                min_fps: 20,
                locked: nil
              }
+    end
+
+    test "experimental rendering is opt-in and survives a restart", %{path: path} do
+      server = start_store(path)
+      {:ok, _} = Store.update(server, %{"experimental_optimizations" => true})
+      stop_supervised!(Store)
+      server = start_store(path)
+      assert Store.settings(server).experimental_optimizations
+
+      assert {:ok, %{experimental_optimizations: true}} =
+               Store.update(server, %{experimental_optimizations: "false"})
+
+      assert {:ok, %{experimental_optimizations: false}} =
+               Store.update(server, %{experimental_optimizations: false})
     end
 
     test "quality persists and invalid profiles preserve it", %{path: path} do
@@ -1350,6 +1367,7 @@ defmodule UniversalProxy.MilkDrop.StoreTest do
       assert Store.settings(server) == %{
                include_high_frequency: false,
                rotate_s: 120,
+               experimental_optimizations: false,
                profile: "performance",
                min_fps: 60,
                locked: nil

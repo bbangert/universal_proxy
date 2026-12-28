@@ -1,0 +1,30 @@
+group,preset,before_variant,before_fps,before_rung,before_mesh,before_target,before_late_pct,before_held,before_mesh_ms,before_gpu_ms,after_variant,after_fps,after_rung,after_mesh,after_target,after_late_pct,after_held,after_mesh_ms,after_gpu_ms
+reference,flexi - gone wrong [visitation 39].milk,original,120.03,768x432,32x24,120.0,0.0,1,0.672,8.1,timed,119.3,832x468,32x24,120.0,0.56,1,0.658,8.67
+composite,Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,original,118.83,1024x576,32x24,120.0,0.98,1,0.841,8.3,timed,119.97,1024x576,32x24,120.0,0.0,1,0.901,8.67
+blur,Stahlregen & geiss + rovastar + flexi - Altar to a Shadow Eminence (Coffee and distortions).milk,original,119.97,704x396,48x36,120.0,0.0,1,0.036,7.93,timed,119.97,768x432,48x36,120.0,0.0,1,0.039,8.37
+warp only,Cope-WIP - Strange Attractor 2 hack spoz.milk,original,59.63,832x468,48x36,60.0,1.11,1,0.056,16.2,timed,60.1,832x468,48x36,60.0,0.0,1,0.052,16.03
+composite,Geiss - Rose 4 Shifted Tiles.milk,original,120.0,896x504,48x36,120.0,0.0,1,0.045,7.77,timed,119.97,1024x576,48x36,120.0,0.0,1,0.058,8.4
+equations,"Fumbling_Foo, Martin, Orb, Flexi - Star Forge v7 (HAKAN mash-up) 2-55 [mixwithv6v1bass] remade7d [[pixel theme]] 0-4 v1 {storm of pixels}.milk",original,60.0,768x432,48x36,60.0,0.0,1,1.624,14.73,timed,60.0,768x432,48x36,60.0,0.0,1,1.625,14.67
+warp only,Eo.S. - pulsecube f demon - mash0000 - yakuza gut cake.milk,original,59.57,1024x576,48x36,60.0,1.4,1,0.043,16.2,timed,59.8,1024x576,48x36,60.0,0.28,1,0.045,16.1
+dynamic vectors,"suksma - g-martin m-m w-!mu$ wp-m c-m - getting beat isn't embarrassing, it's no one cares.milk",original,59.77,896x504,48x36,60.0,0.83,1,0.249,15.53,timed,60.0,896x504,48x36,60.0,0.0,1,0.237,15.37
+blur,flexi - fractal descent.milk,original,59.77,896x504,48x36,60.0,0.83,1,0.051,16.57,timed,59.93,896x504,48x36,60.0,0.28,1,0.048,16.5
+equations,suksma - fickle will - dive - fed shd.milk,original,57.0,896x504,32x24,60.0,10.2,0,1.537,16.87,timed,59.2,896x504,32x24,60.0,1.69,1,1.416,15.43
+visible vectors,suksma - barium titanate.milk,original,59.9,704x396,48x36,60.0,0.28,1,0.077,15.8,timed,60.1,704x396,48x36,60.0,0.0,1,0.064,16.03
+visible vectors,martin - violet flash.milk,original,59.93,832x468,48x36,60.0,0.28,1,0.072,15.67,timed,59.83,832x468,48x36,60.0,0.56,1,0.067,15.57
+equations,"Hexcollie, Bdrv, Geiss, Flexi n Aderrasi - Slime Slide - mash0000 - holster your salad shot.milk",original,119.97,1024x576,32x24,120.0,0.0,1,1.114,7.4,timed,119.97,1024x576,32x24,120.0,0.0,1,1.138,7.53
+dynamic vectors,_Mig_Oscilloscope022 b.milk,original,120.0,768x432,48x36,120.0,0.0,1,0.264,7.33,timed,119.97,832x468,48x36,120.0,0.0,1,0.236,8.43
+warp only,Geiss - Swirlie 2.milk,original,119.97,1024x576,48x36,120.0,0.0,1,0.058,5.77,timed,119.97,1024x576,48x36,120.0,0.0,1,0.056,5.83
+dynamic vectors,start from a cat head.milk,original,60.07,768x432,48x36,60.0,0.0,1,0.04,14.97,timed,59.9,768x432,48x36,60.0,0.83,1,0.039,15.37
+visible vectors,suksma - ed geining hateops - squeakers.milk,original,60.1,768x432,32x24,60.0,0.0,1,1.502,15.63,timed,59.83,704x396,48x36,60.0,0.28,1,2.79,15.87
+blur,Milkdrop Mashup Masters ADAMFX 2 raron + flexi + ORB 2 - inf fin bnd.milk,original,60.0,768x432,48x36,60.0,0.0,1,0.75,12.37,timed,58.8,896x504,48x36,60.0,4.24,0,0.759,16.73
+blur,anglican't americouldn't - zhuGan.milk,original,59.93,832x468,48x36,60.0,0.28,1,0.036,16.37,timed,59.63,896x504,48x36,60.0,1.12,1,0.034,16.57
+equations,"Fumbling_Foo, Martin, Orb, Flexi - Star Forge v7 (HAKAN mash-up) 2-55 [mixwithv6v1bass] remade7d 1.milk",original,59.43,832x468,48x36,60.0,1.68,1,1.625,14.57,timed,59.6,896x504,48x36,60.0,1.68,1,1.673,15.5
+warp only,_Mig_304 - geiss remix 2.milk,original,118.0,1024x576,48x36,120.0,1.69,1,0.047,8.33,timed,119.97,1024x576,48x36,120.0,0.0,1,0.048,8.2
+visible vectors,suksma - grainery clock mortis.milk,original,59.9,768x432,48x36,60.0,0.0,1,0.062,14.9,timed,60.03,768x432,48x36,60.0,0.28,1,0.067,15.0
+dynamic vectors,$$$ Royal - Mashup (127).milk,original,119.97,768x432,48x36,120.0,0.0,1,0.215,8.03,timed,119.87,768x432,48x36,120.0,0.14,1,0.224,7.97
+composite,EVET - 3D Paint Splashes.milk,original,120.0,1024x576,48x36,120.0,0.0,1,0.257,6.53,timed,119.97,1024x576,48x36,120.0,0.0,1,0.277,6.53
+composite,_Vovan + Geiss - Bass With Flover (Feedback Mix ORIG).milk,original,119.97,1024x576,48x36,120.0,0.0,1,0.822,5.17,timed,119.97,1024x576,48x36,120.0,0.0,1,0.794,5.17
+additional,007.milk,original,59.17,480x270,48x36,60.0,2.81,0,0.148,16.77,timed,60.0,480x270,48x36,60.0,0.0,1,0.136,16.3
+additional,LuxXx - Absinthe with MC Escher.milk,original,59.9,1024x576,48x36,60.0,0.0,1,0.053,16.17,timed,119.73,704x396,48x36,120.0,0.28,1,0.042,8.63
+additional,_Mig_304 - geiss remix.milk,original,120.03,768x432,48x36,120.0,0.0,1,0.055,7.8,timed,119.0,896x504,48x36,120.0,0.98,1,0.051,8.77
+additional,shifter + Geiss - molten glass wrap.milk,original,120.0,1024x576,48x36,120.0,0.0,1,1.016,8.07,timed,119.97,1024x576,48x36,120.0,0.0,1,1.028,8.03

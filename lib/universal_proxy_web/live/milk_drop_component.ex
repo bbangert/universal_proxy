@@ -21,6 +21,8 @@ defmodule UniversalProxyWeb.MilkDropComponent do
     * **Rotation interval** — 10..120 s (`rotate_s`); anything else is
       refused inline without a write.
     * **Rendering mode** (`profile`) — Performance or Quality on Pi 4 and Pi 5.
+    * **Experimental rendering optimizations** — opt in on Pi 3 or Pi 5
+      for the next renderer session.
     * **Minimum frame rate** (`min_fps`) — a select of
       `Store.min_fps_options/0` (20 fps up to the board's maximum, in steps
       of 5); anything else is refused inline without a write.
@@ -61,20 +63,25 @@ defmodule UniversalProxyWeb.MilkDropComponent do
   import UniversalProxyWeb.Components.Icons
   import UniversalProxyWeb.Components.MilkDropUI
 
+  alias UniversalProxy.Display.MilkDrop
   alias UniversalProxy.MilkDrop.Index
   alias UniversalProxy.MilkDrop.Pack
   alias UniversalProxy.MilkDrop.Store
   alias UniversalProxyWeb.MilkDropUploadComponent
 
+  @target Mix.target()
   @rotate_min 10
   @rotate_max 120
 
   @impl true
   def mount(socket) do
     pack = Pack.status()
+    target = Application.get_env(:universal_proxy, :milkdrop_ui_target, @target)
+    experimental_pipeline = MilkDrop.experimental_pipeline(target)
 
     {:ok,
      socket
+     |> assign(:experimental_pipeline, experimental_pipeline)
      |> assign(:settings, Store.settings())
      |> assign(:pack, pack)
      |> assign(:skipped, read_skipped(pack))
@@ -190,6 +197,17 @@ defmodule UniversalProxyWeb.MilkDropComponent do
       {:noreply, write(socket, %{min_fps: fps})}
     else
       _ -> {:noreply, assign(socket, :error, "Pick a minimum frame rate from the list.")}
+    end
+  end
+
+  def handle_event("toggle_optimizations", _params, socket) do
+    if socket.assigns.experimental_pipeline do
+      {:noreply,
+       write(socket, %{
+         experimental_optimizations: !socket.assigns.settings.experimental_optimizations
+       })}
+    else
+      {:noreply, socket}
     end
   end
 
@@ -410,6 +428,35 @@ defmodule UniversalProxyWeb.MilkDropComponent do
             <option value="quality" selected={@settings.profile == "quality"}>Quality</option>
           </select>
         </form>
+
+        <div
+          :if={@experimental_pipeline}
+          class="flex items-center gap-3 pt-3 pr-5 pb-3 pl-[22px] border-t border-border-2"
+        >
+          <.toggle
+            checked={@settings.experimental_optimizations}
+            phx-click="toggle_optimizations"
+            phx-target={@myself}
+            id={"#{@id}-optimizations"}
+            aria-label="Experimental rendering optimizations"
+            aria-describedby={"#{@id}-optimizations-warning"}
+          />
+          <div class="flex-1 min-w-0">
+            <div class="text-sm text-fg-2">Experimental rendering optimizations</div>
+            <div class="text-xs text-fg-3 mt-0.5">
+              <%= if @experimental_pipeline == :predictive_intermediate do %>
+                Try faster mesh calculations and predictive resolution selection.
+              <% else %>
+                Try faster mesh calculations and adaptive refinement.
+              <% end %>
+              Changes apply the next time MilkDrop starts.
+            </div>
+            <div id={"#{@id}-optimizations-warning"} class="text-xs text-fg-2 mt-1">
+              <strong>Warning</strong> — These optimizations haven't been tested on Raspberry Pi 3 or Pi 5.
+              Turn them off if you see glitches or stuttering.
+            </div>
+          </div>
+        </div>
 
         <%!-- Minimum frame rate --%>
         <form

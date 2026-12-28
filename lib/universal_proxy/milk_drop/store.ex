@@ -7,6 +7,7 @@ defmodule UniversalProxy.MilkDrop.Store do
     * `:settings` —
 
           %{
+            experimental_optimizations: boolean(), # default false
             include_high_frequency: boolean(),  # default false
             rotate_s: 10..120,                  # default 20
             profile: "performance" | "quality", # default performance
@@ -194,6 +195,7 @@ defmodule UniversalProxy.MilkDrop.Store do
 
   @defaults %{
     profile: "performance",
+    experimental_optimizations: false,
     include_high_frequency: false,
     rotate_s: 20,
     min_fps: @min_fps_min,
@@ -212,6 +214,7 @@ defmodule UniversalProxy.MilkDrop.Store do
   @max_selection_bytes 768 * 1024
 
   @type settings :: %{
+          experimental_optimizations: boolean(),
           include_high_frequency: boolean(),
           rotate_s: 10..120,
           profile: String.t(),
@@ -1421,6 +1424,7 @@ defmodule UniversalProxy.MilkDrop.Store do
     Map.new(@keys, fn key -> {key, sanitize_field(key, stored[key], @defaults[key])} end)
   end
 
+  defp sanitize_field(:experimental_optimizations, v, _fallback) when is_boolean(v), do: v
   defp sanitize_field(:include_high_frequency, v, _fallback) when is_boolean(v), do: v
 
   defp sanitize_field(:rotate_s, v, _fallback) when is_integer(v),

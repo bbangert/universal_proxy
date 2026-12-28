@@ -121,6 +121,11 @@ int main() {
     for (const char* fixture : {CLASSIC_PRESET, ECHO_PRESET}) {
         auto classic = run(false, 0, fixture);
         auto native = run(true, 15, fixture);
+#ifdef PROJECTM_HAS_CLASSIC_DIRECT
+        auto direct = run(false, 511, fixture, true);
+        run(true, 255, fixture, true); // feature disabled
+        run(true, 256, fixture, true); // post-composite flip still required
+#endif
         // The classic renderer randomizes corner tints. Check orientation
         // using the asymmetric bright and dark regions away from the edges.
         REQUIRE(classic[0] != classic[(h - 1) * w * 4]);
@@ -130,6 +135,9 @@ int main() {
                     for (int c = 0; c < 2; ++c) {
                         int i = ((frame * h + y) * w + x) * 4 + c;
                         REQUIRE((classic[i] > 127) == (native[i] > 127));
+#ifdef PROJECTM_HAS_CLASSIC_DIRECT
+                        REQUIRE((native[i] > 127) == (direct[i] > 127));
+#endif
                     }
     }
     REQUIRE(run(true, 15, FEEDBACK_PRESET) == feedback);
@@ -152,6 +160,10 @@ int main() {
         REQUIRE(run(true, 191, fixture) == reference);
         REQUIRE(run(true, 255, fixture) == reference);
         REQUIRE(run(false, 255, fixture, true) == reference);
+#ifdef PROJECTM_HAS_NEON_MESH
+        REQUIRE(run(true, 1023, fixture) == reference);
+        REQUIRE(run(false, 1023, fixture, true) == reference);
+#endif
 #endif
     }
 #endif
@@ -170,6 +182,12 @@ int main() {
     REQUIRE(run(true, 63, WARP_CLIP_PRESET, true) == warp_clip);
 #endif
     const auto point = run(false, 0, POINT_PRESET);
+#ifdef PROJECTM_HAS_CLASSIC_DIRECT
+    run(true, 511, CLASSIC_WARP_CLIP_PRESET, true);
+    REQUIRE(run(true, 511, POINT_PRESET, true) == point);
+    REQUIRE(run(true, 511, CLIP_PRESET, true) == clipped);
+    REQUIRE(run(true, 511, WARP_CLIP_PRESET, true) == warp_clip);
+#endif
     REQUIRE(run(true, 15, POINT_PRESET, true) == point);
     REQUIRE(run(true, 31, POINT_PRESET, true) == point);
 #ifdef PROJECTM_HAS_MESH_ARITHMETIC

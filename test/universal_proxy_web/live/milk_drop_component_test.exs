@@ -376,8 +376,27 @@ defmodule UniversalProxyWeb.MilkDropComponentTest do
       assert option_values(view) == [20, 25, 30]
     end
 
+    for target <- [:rpi3, :rpi5] do
+      test "experimental rendering is opt-in on #{target}", %{conn: conn} do
+        Application.put_env(:universal_proxy, :milkdrop_ui_target, unquote(target))
+        on_exit(fn -> Application.delete_env(:universal_proxy, :milkdrop_ui_target) end)
+        {:ok, view, html} = live(conn, "/audio")
+        assert html =~ "Raspberry Pi 3 or Pi 5"
+        assert html =~ "next time MilkDrop starts"
+        assert html =~ "predictive resolution selection" == (unquote(target) == :rpi5)
+        assert has_element?(view, "#milkdrop-optimizations[aria-checked=false]")
+        refute Store.settings().experimental_optimizations
+        view |> element("#milkdrop-optimizations") |> render_click()
+        assert has_element?(view, "#milkdrop-optimizations[aria-checked=true]")
+        assert Store.settings().experimental_optimizations
+        view |> element("#milkdrop-optimizations") |> render_click()
+        refute Store.settings().experimental_optimizations
+      end
+    end
+
     test "switches rendering mode without changing the skip threshold", %{conn: conn} do
       {:ok, view, _} = live(conn, "/audio")
+      refute has_element?(view, "#milkdrop-optimizations")
       assert has_element?(view, "#milkdrop-profile option[value=performance][selected]")
       view |> form("#milkdrop-profile-form", %{profile: "quality"}) |> render_change()
       assert has_element?(view, "#milkdrop-profile option[value=quality][selected]")
