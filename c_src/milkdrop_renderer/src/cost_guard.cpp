@@ -80,6 +80,7 @@ int CostGuard::cached_mesh_width() const {
 
 void CostGuard::resettle() {
     pixel_times_.clear();
+    dense_samples_ = 0;
     settle_left_ = config_.settle_frames;
     window_.clear();
     elapsed_us_ = 0;
@@ -157,6 +158,12 @@ CostGuard::Verdict CostGuard::on_flip(int64_t interval_us, bool measurable, int 
         const int interval = current().interval;
         const double target = config_.refresh_hz / interval;
         elapsed_us_ += interval_us;
+        // Avoid an extra trial for light meshes and half-rate playback.
+        // Require at least half a 30-frame probe with a dense grid costing
+        // 8% of a refresh period, even if a few frames stalled.
+        if (config_.fine_rung && interval == 1 && mesh_width == 48 &&
+            std::isfinite(mesh_ms) && mesh_ms >= 80.0 / target && dense_samples_ < 15)
+            ++dense_samples_;
         const auto period = std::llround(1e6 / config_.refresh_hz);
         if (FramePacer::late_flip(interval_us, period, interval)) ++late_;
         if (!config_.pixels.empty() && !streak_ && window_.size() <= 90 &&
@@ -217,7 +224,12 @@ CostGuard::Verdict CostGuard::decide(bool pass, int mesh_width, bool predict) {
         if (!detached_) settled_[file_] = {level_, mesh_width};
         return Verdict::Accept;
     }
-    const size_t next = predict ? predict_next() : reachable_from(level_ + 1);
+    size_t next = predict ? predict_next() : reachable_from(level_ + 1);
+    if (config_.fine_rung && next < levels_.size() && levels_[next].rung == config_.fine_rung &&
+        (levels_[next].interval != 1 || dense_samples_ < 15)) {
+        const auto following = reachable_from(next + 1);
+        if (following < levels_.size()) next = following;
+    }
     if (next >= levels_.size()) {
         if (!detached_) settled_.erase(file_);
         file_.clear();

@@ -68,6 +68,18 @@ uint32_t Visualizer::flip_draws() const {
 }
 
 bool Visualizer::create(std::string& err, unsigned feedback_options) {
+#ifndef PROJECTM_HAS_NEON_MESH
+    if (feedback_options & 512) {
+        err = "feedback bit 512 requires the projectM neon-mesh patch";
+        return false;
+    }
+#endif
+#ifndef PROJECTM_HAS_CLASSIC_DIRECT
+    if (feedback_options & 256) {
+        err = "feedback bit 256 requires the projectM classic-direct patch";
+        return false;
+    }
+#endif
 #ifndef PROJECTM_HAS_MESH_MATH
     if (feedback_options & 128) {
         err = "feedback bit 128 requires the projectM mesh-math patch";

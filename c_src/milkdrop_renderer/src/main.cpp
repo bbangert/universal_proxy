@@ -405,6 +405,10 @@ void App::configure_guard() {
     CostGuard::Config gcfg;
     gcfg.full_rate_rungs = opt_.configure_ladder(refresh, GLES2);
     gcfg.rungs = opt_.ladder.size();
+    if (opt_.fine_selection && opt_.ladder != base_ladder_) {
+        const auto fine = std::find(opt_.ladder.begin(), opt_.ladder.end(), Options::fine_size);
+        if (fine != opt_.ladder.end()) gcfg.fine_rung = fine - opt_.ladder.begin();
+    }
     if (opt_.predictive_selection && !GLES2 && !opt_.profile.empty() && !opt_.interval) {
         for (const auto& size : opt_.ladder) gcfg.pixels.push_back(size.area());
     }
@@ -858,7 +862,11 @@ bool App::render_frame(InFlight& out) {
         log_msg("compact scanout unavailable, using full-size buffers");
     }
     out.owner = gl_.active_surface();
-    gl_.gpu_begin();
+    // Keep dense timing for selection and mesh probes. Otherwise sample
+    // periodically for telemetry without inserting a query every frame.
+    const bool refining = opt_.refine_mesh && mesh_.wants_refinement() && !guard_->has_choice();
+    const bool measure_gpu = opt_.measure_gpu(st_frames_, guard_->wants_gpu_sample(), refining);
+    if (measure_gpu) gl_.gpu_begin();
     Visualizer::Trial trial;
     if (opt_.direct_output && (out.crop.width || gl_.internal_size() == Resolution{kms_.width(), kms_.height()}))
         trial.y = gl_.crop_y();
@@ -871,7 +879,7 @@ bool App::render_frame(InFlight& out) {
     if (trial.direct) ++direct_frames_;
     const bool swapped = trial.direct ? gl_.swap_direct() : gl_.present_internal(borrowed, out.crop.width != 0);
     if (borrowed) ++borrowed_frames_;
-    out.gpu_ticket = gl_.gpu_end();
+    out.gpu_ticket = measure_gpu ? gl_.gpu_end() : 0;
     auto retry_full = [&]() {
         if (out.owner == kms_.surface()) return false;
         opt_.compact_scanout = false;
@@ -1037,14 +1045,7 @@ void App::take() {
         return;
     }
     if (opt_.plane_scale) {
-        // A live switch can add the top Quality size without another take.
-        auto probe = opt_;
-        if (probe.profile == "performance") {
-            probe.profile = "quality";
-            probe.ladder = base_ladder_;
-            probe.configure_ladder(kms_.refresh_hz(), GLES2);
-        }
-        kms_.probe_scaling(queued_.bo, probe.ladder);
+        kms_.probe_scaling(queued_.bo, opt_.scaling_sizes(base_ladder_, kms_.refresh_hz(), GLES2));
     }
     front_ = queued_;
     queued_ = {};

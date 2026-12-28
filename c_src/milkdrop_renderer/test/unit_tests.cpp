@@ -257,7 +257,11 @@ static void test_options() {
     CHECK(parse_options(bench, optimized, err) && optimized.feedback_options == 127);
     bench.back() = "255";
     CHECK(parse_options(bench, optimized, err) && optimized.feedback_options == 255);
-    bench.back() = "256";
+    bench.back() = "511";
+    CHECK(parse_options(bench, optimized, err) && optimized.feedback_options == 511);
+    bench.back() = "1023";
+    CHECK(parse_options(bench, optimized, err) && optimized.feedback_options == 1023);
+    bench.back() = "1024";
     CHECK(!parse_options(bench, optimized, err));
     auto plane = base_args();
     plane.push_back("--plane-scale");
@@ -282,6 +286,17 @@ static void test_options() {
     Options predictive;
     CHECK(parse_options(predicted, predictive, err) && predictive.predictive_selection);
     CHECK(!quick.predictive_selection);
+    CHECK(!predictive.sample_gpu && predictive.measure_gpu(1, false, false));
+    predicted.push_back("--sample-gpu");
+    Options sampled;
+    CHECK(parse_options(predicted, sampled, err) && sampled.sample_gpu);
+    for (uint64_t frame = 0; frame < 51; ++frame) {
+        CHECK(sampled.measure_gpu(frame, false, false) == (frame % 17 == 0));
+        CHECK(sampled.measure_gpu(frame, true, false));
+        CHECK(sampled.measure_gpu(frame, false, true));
+    }
+    sampled.headless_frames = 100;
+    CHECK(sampled.measure_gpu(1, false, false));
     paced.back() = "--profile";
     paced.push_back("performance");
     Options performance;
@@ -317,15 +332,30 @@ static void test_options() {
     CHECK(parse_options(extra, intermediate, err) && intermediate.intermediate_size);
     intermediate.ladder = pi4;
     CHECK(intermediate.configure_ladder(120, true) == 1 && intermediate.ladder == pi4);
-    CHECK(intermediate.configure_ladder(119.88, false) == 4);
-    CHECK((intermediate.ladder == std::vector<Resolution>{{960, 540}, {832, 468}, {768, 432},
+    CHECK(intermediate.configure_ladder(119.88, false) == 6);
+    CHECK((intermediate.ladder == std::vector<Resolution>{{1024, 576}, {960, 540}, {896, 504},
+                                                          {832, 468}, {768, 432},
                                                           {704, 396}, {640, 360}, {480, 270}}));
+    CHECK(!intermediate.fine_selection);
+    extra.push_back("--fine-selection");
+    CHECK(parse_options(extra, intermediate, err) && intermediate.fine_selection);
     intermediate.ladder = pi4;
-    CHECK(intermediate.configure_ladder(60, false) == 6);
+    CHECK(intermediate.configure_ladder(119.88, false) == 7);
+    CHECK((intermediate.ladder == std::vector<Resolution>{{1024, 576}, {960, 540}, {896, 504},
+                                                          {832, 468}, {816, 459}, {768, 432},
+                                                          {704, 396}, {640, 360}, {480, 270}}));
+    // A switch in either direction must keep plane scaling available.
+    auto probes = intermediate.scaling_sizes(pi4, 119.88, false);
+    CHECK(probes.size() == 10 && probes.back().width == 1280 && probes[4].width == 816);
+    intermediate.ladder = pi4;
+    CHECK(intermediate.configure_ladder(60, false) == 8);
     intermediate.ladder = pi4;
     intermediate.profile = "quality";
-    CHECK(intermediate.configure_ladder(120, false) == 7);
-    CHECK(intermediate.ladder.front().width == 1280 && intermediate.ladder[2].width == 832);
+    CHECK(intermediate.configure_ladder(120, false) == 9);
+    probes = intermediate.scaling_sizes(pi4, 120, false);
+    CHECK(probes.size() == 10 && probes.back().width == 816 && probes.front().width == 1280);
+    CHECK(intermediate.ladder.front().width == 1280 && intermediate.ladder[1].width == 1024 &&
+          intermediate.ladder[3].width == 896 && intermediate.ladder[4].width == 832);
     intermediate.profile = "performance";
     intermediate.ladder = {{1280, 720}, {960, 540}, {640, 360}};
     CHECK(intermediate.configure_ladder(120, false) == 5);
@@ -1090,8 +1120,27 @@ static void test_predictive_selection() {
         }
         return g.level();
     };
+    // An optional fine rung is only worth probing for costly dense meshes.
+    auto fine_cfg = cfg;
+    fine_cfg.fine_rung = 1;
+    CostGuard fine(fine_cfg);
+    fine.begin("light");
+    CHECK(reject(fine, 10, 0.1) == 2);
+    fine.begin("dense");
+    CHECK(reject(fine, 10, 0.9) == 1);
+    fine.begin("reset");
+    for (int i = 0; i < 30; ++i) fine.on_flip(25000, true, 48, 10, i < 14 ? 1 : 0);
+    CHECK(fine.level() == 2);
+    fine.begin("coarse");
+    for (int i = 0; i < 30; ++i) fine.on_flip(25000, true, 32, 10, 1);
+    CHECK(fine.level() == 2);
+    fine_cfg.start_interval = 2;
+    CostGuard half(fine_cfg);
+    half.begin("half");
+    CHECK(reject(half, 10, 2) == 2);
+
     // Build the production ladder so predictions use the same indices
-    // when the extra size appears at both full and half refresh.
+    // when the extra sizes appear at both full and half refresh.
     for (const auto* profile : {"performance", "quality"}) {
         auto args = base_args();
         args.insert(args.end(), {"--profile", profile, "--intermediate-size", "--predictive-selection"});
@@ -1106,8 +1155,11 @@ static void test_predictive_selection() {
         combined.pixels.clear();
         for (const auto& size : opt.ladder) combined.pixels.push_back(size.area());
         CostGuard trial(combined);
+        trial.begin("upper intermediate");
+        reject(trial, opt.profile == "quality" ? 36 : 11);
+        CHECK(opt.ladder[trial.current().rung].width == 896);
         trial.begin("fits");
-        reject(trial, opt.profile == "quality" ? 36 : 12);
+        reject(trial, opt.profile == "quality" ? 40 : 13);
         CHECK(opt.ladder[trial.current().rung].width == 832);
         CHECK(trial.current().interval == combined.start_interval);
         trial.begin("skip");
@@ -1115,7 +1167,7 @@ static void test_predictive_selection() {
         CHECK(opt.ladder[trial.current().rung].width == 768);
         if (opt.profile == "performance") {
             trial.begin("half-rate");
-            reject(trial, 22);
+            reject(trial, 25);
             CHECK(trial.current().interval == 2 && opt.ladder[trial.current().rung].width == 832);
         }
     }

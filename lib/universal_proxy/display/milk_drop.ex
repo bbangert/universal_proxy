@@ -296,9 +296,20 @@ defmodule UniversalProxy.Display.MilkDrop do
   @supports_profiles @target in [:rpi4, :rpi5]
 
   @doc false
-  def default_pipeline(:rpi4), do: :predictive_intermediate
+  def default_pipeline(:rpi4), do: :fine_selection
   def default_pipeline(target) when target in [:rpi3, :rpi5], do: :mesh_arithmetic
   def default_pipeline(_), do: nil
+
+  @doc false
+  def experimental_pipeline(:rpi3), do: :mesh_math
+  def experimental_pipeline(:rpi5), do: :predictive_intermediate
+  def experimental_pipeline(_), do: nil
+
+  @doc false
+  def pipeline(target, %{experimental_optimizations: true}),
+    do: experimental_pipeline(target) || default_pipeline(target)
+
+  def pipeline(target, _settings), do: default_pipeline(target)
 
   @events %{
     "prepared" => :prepared,
@@ -467,6 +478,9 @@ defmodule UniversalProxy.Display.MilkDrop do
   @fast ~w(--direct-output --adaptive-mesh --fast-selection)
   @mesh_math ["--refine-mesh", "--feedback-options", "255" | @fast]
   @intermediate_size ["--intermediate-size" | @mesh_math]
+  @predictive_mesh ~w(--predictive-selection --intermediate-size --refine-mesh --feedback-options)
+  @classic_direct @predictive_mesh ++ ["511" | @fast]
+  @neon_mesh ["--sample-gpu" | @predictive_mesh] ++ ["1023" | @fast]
   @pipeline_args %{
     baseline: ["--benchmark"],
     borrow_output: ["--borrow-output"],
@@ -482,6 +496,10 @@ defmodule UniversalProxy.Display.MilkDrop do
     tile_discard: ["--feedback-options", "31" | @fast],
     mesh_arithmetic: ["--feedback-options", "63" | @fast],
     intermediate_size: @intermediate_size,
+    classic_direct: @classic_direct,
+    neon_mesh: @neon_mesh,
+    fine_selection: ["--fine-selection" | @neon_mesh],
+    sample_gpu: ["--sample-gpu" | @classic_direct],
     predictive_intermediate: ["--predictive-selection" | @intermediate_size],
     mesh_math: @mesh_math,
     refine_mesh: ["--refine-mesh", "--feedback-options", "127" | @fast],
@@ -539,11 +557,15 @@ defmodule UniversalProxy.Display.MilkDrop do
           :refine_mesh,
           :mesh_math,
           :intermediate_size,
+          :classic_direct,
+          :sample_gpu,
+          :neon_mesh,
+          :fine_selection,
           :predictive_intermediate
         ] and
           @supports_profiles,
       benchmark:
-        Application.get_env(:universal_proxy, :milkdrop_benchmark, default_pipeline(@target)),
+        Application.get_env(:universal_proxy, :milkdrop_benchmark, pipeline(@target, settings)),
       mode: Keyword.fetch!(opts, :mode),
       pack_dir: Keyword.fetch!(opts, :pack_dir),
       user_dir: Keyword.get_lazy(opts, :user_dir, &default_user_dir/0),

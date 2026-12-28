@@ -54,6 +54,7 @@ public:
         int window_frames = 60;  // default verdict or early full-rate rejection
         size_t full_rate_rungs = 1;  // try these sizes before half refresh
         std::vector<long> pixels;  // per rung, empty disables prediction
+        size_t fine_rung = 0;  // optional intermediate size, zero disables
         bool fast_selection = false;  // early rejection of sustained overload
         bool refresh_aware = false;  // require sustained cadence while alternatives remain
     };
@@ -148,6 +149,7 @@ private:
     double last_fps_ = -1;
     int64_t elapsed_us_ = 0;
     size_t late_ = 0;
+    int dense_samples_ = 0;
     int streak_ = 0;  // positive for passing windows, negative for misses
     bool overloaded(int64_t period_us) const;
     std::vector<double> pixel_times_;

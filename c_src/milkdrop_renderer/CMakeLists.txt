@@ -106,6 +106,15 @@ FetchContent_MakeAvailable(projectm)
 if(MILKDROP_OPTIMIZED)
     include(OptimizedProjectM.cmake)
     add_subdirectory("${_optimized_src}" "${projectm_BINARY_DIR}")
+    option(MILKDROP_VERIFY_NEON "Compare NEON equation results with scalar execution (test builds)" OFF)
+    if(MILKDROP_VERIFY_NEON)
+        target_compile_definitions(MilkdropPreset PRIVATE PROJECTM_VERIFY_NEON=1)
+        add_executable(milkdrop_neon_test test/neon_test.cpp)
+        target_include_directories(milkdrop_neon_test PRIVATE $<TARGET_PROPERTY:MilkdropPreset,INCLUDE_DIRECTORIES>)
+        target_compile_definitions(milkdrop_neon_test PRIVATE $<TARGET_PROPERTY:MilkdropPreset,COMPILE_DEFINITIONS>)
+        target_compile_options(milkdrop_neon_test PRIVATE -include config.h)
+        target_link_libraries(milkdrop_neon_test PRIVATE libprojectM::projectM)
+    endif()
 endif()
 
 if(FETCHCONTENT_SOURCE_DIR_PROJECTM)
@@ -170,6 +179,7 @@ if(MILKDROP_BORROW_TEST)
         ARITHMETIC_FALLBACK_PRESET="${CMAKE_CURRENT_SOURCE_DIR}/test/arithmetic_fallback.milk"
         CLIP_PRESET="${CMAKE_CURRENT_SOURCE_DIR}/test/clip.milk"
         WARP_CLIP_PRESET="${CMAKE_CURRENT_SOURCE_DIR}/test/warp_clip.milk"
+        CLASSIC_WARP_CLIP_PRESET="${CMAKE_CURRENT_SOURCE_DIR}/test/classic_warp_clip.milk"
         CLASSIC_PRESET="${CMAKE_CURRENT_SOURCE_DIR}/test/classic.milk"
         ECHO_PRESET="${CMAKE_CURRENT_SOURCE_DIR}/test/echo.milk"
         DEFAULT_WARP_PRESET="${CMAKE_CURRENT_SOURCE_DIR}/test/default_warp.milk"

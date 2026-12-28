@@ -1,0 +1,10 @@
+group,preset,before_variant,before_fps,before_rung,before_mesh,before_target,before_late_pct,before_held,before_mesh_ms,before_gpu_ms,after_variant,after_fps,after_rung,after_mesh,after_target,after_late_pct,after_held,after_mesh_ms,after_gpu_ms
+reference,flexi - gone wrong [visitation 39].milk,original,120.0,768x432,32x24,120.0,0.0,1,0.656,8.13,classic,120.0,768x432,32x24,120.0,0.0,1,0.661,8.17
+warp only,Cope-WIP - Strange Attractor 2 hack spoz.milk,original,60.0,768x432,48x36,60.0,0.0,1,0.051,14.6,classic,59.4,832x468,48x36,60.0,1.96,1,0.051,16.37
+warp only,Eo.S. - pulsecube f demon - mash0000 - yakuza gut cake.milk,original,59.23,960x540,48x36,60.0,2.53,0,0.047,16.5,classic,60.0,960x540,48x36,60.0,0.0,1,0.046,15.27
+dynamic vectors,_Mig_Oscilloscope022 b.milk,original,119.63,768x432,48x36,120.0,0.28,1,0.24,8.2,classic,120.03,768x432,48x36,120.0,0.0,1,0.275,7.3
+warp only,Geiss - Swirlie 2.milk,original,119.97,960x540,48x36,120.0,0.0,1,0.057,6.63,classic,120.0,960x540,48x36,120.0,0.0,1,0.056,5.33
+warp only,_Mig_304 - geiss remix 2.milk,original,120.03,832x468,48x36,120.0,0.0,1,0.05,7.5,classic,119.97,960x540,48x36,120.0,0.0,1,0.051,7.9
+dynamic vectors,$$$ Royal - Mashup (127).milk,original,60.1,960x540,48x36,60.0,0.0,1,0.268,13.97,classic,119.8,768x432,48x36,120.0,0.14,1,0.22,8.03
+additional,007.milk,original,60.03,480x270,48x36,60.0,0.0,1,0.139,15.97,classic,58.13,480x270,48x36,60.0,6.55,0,0.138,17.0
+additional,_Mig_304 - geiss remix.milk,original,60.0,960x540,48x36,60.0,0.0,1,0.075,13.43,classic,119.83,768x432,48x36,120.0,0.14,1,0.066,7.77

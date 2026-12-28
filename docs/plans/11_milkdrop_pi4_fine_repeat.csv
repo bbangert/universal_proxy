@@ -1,0 +1,6 @@
+group,preset,before_variant,before_fps,before_rung,before_mesh,before_target,before_late_pct,before_held,before_mesh_ms,before_gpu_ms,after_variant,after_fps,after_rung,after_mesh,after_target,after_late_pct,after_held,after_mesh_ms,after_gpu_ms
+reference,flexi - gone wrong [visitation 39].milk,neon_mesh,119.97,768x432,48x36,120.0,0.0,1,0.835,8.47,fine_selection,119.83,816x459,48x36,120.0,0.14,1,0.847,8.4
+blur,Milkdrop Mashup Masters ADAMFX 2 raron + flexi + ORB 2 - inf fin bnd.milk,neon_mesh,59.5,896x504,48x36,60.0,1.68,1,0.599,16.2,fine_selection,59.77,896x504,48x36,60.0,1.11,1,0.604,16.13
+blur,anglican't americouldn't - zhuGan.milk,neon_mesh,60.0,832x468,48x36,60.0,0.0,1,0.038,16.27,fine_selection,60.0,704x396,48x36,60.0,0.0,1,0.037,16.43
+additional,LuxXx - Absinthe with MC Escher.milk,neon_mesh,119.97,768x432,48x36,120.0,0.0,1,0.051,8.4,fine_selection,119.97,768x432,48x36,120.0,0.0,1,0.053,8.37
+additional,_Mig_304 - geiss remix.milk,neon_mesh,119.87,832x468,48x36,120.0,0.14,1,0.066,8.63,fine_selection,118.63,896x504,48x36,120.0,1.12,1,0.052,8.77

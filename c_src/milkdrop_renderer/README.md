@@ -472,11 +472,29 @@ applies the patches in [build order](OptimizedProjectM.cmake).
 All three use direct output, adaptive mesh, fast selection, refresh-aware
 pacing and RAM-only performance history.
 
-Pi 4 defaults to `:predictive_intermediate` in both rendering modes.
-It uses feedback mask 255 for frame-invariant calculations and extended
-mesh arithmetic alongside the earlier optimizations. It also enables
-`--refine-mesh`, `--intermediate-size` and `--predictive-selection`.
-Pi 3 and Pi 5 keep `:mesh_arithmetic` with feedback mask 63.
+Pi 4 defaults to `:fine_selection` in both rendering modes. It uses
+mask 1023 for classic direct output, frame-invariant calculations,
+extended arithmetic and double-precision NEON mesh evaluation. It enables
+`--refine-mesh`, `--intermediate-size`, `--predictive-selection` and
+`--sample-gpu`. On the standard Pi 4 Performance ladder at 99 Hz or
+higher, `--fine-selection` adds 816×459 between 832×468 and 768×432.
+During automatic descent, the renderer tries that size only at full
+refresh after at least 15 measured frames with a 48×36 mesh costing
+8% or more of the refresh period. The usual cadence checks still apply.
+Quality and lower refresh rates keep their existing sizes. At display
+takeover KMS tests the sizes from both profiles so a live profile change
+can still use direct output. Compare with `:neon_mesh` to isolate the
+extra resolution.
+
+Pi 3 and Pi 5 default to `:mesh_arithmetic` with feedback mask 63.
+In Audio → MilkDrop, **Experimental rendering optimizations** lets owners
+of those boards opt in for the next MilkDrop session. It defaults to off.
+Pi 3 enables mesh refinement and mask 255 while preserving GLES2 pacing
+and the existing size ladder. Pi 5 uses the predictive pipeline (mask 255) with the Pi 5
+ladder and the saved rendering mode. Neither board has had physical HDMI
+validation for these options. The setting stores a single preference.
+Preset performance history stays in RAM. An explicit benchmark still
+takes precedence.
 
 Hardware scaling requires a successful DRM plane test for the chosen
 size. Unsupported sizes use GL.
@@ -632,8 +650,17 @@ preset enabling motion vectors after startup, individually and combined.
   surface. This removes the last textured quad. No framebuffer readback
   is required. At a preset switch the previous shader, uniforms and mesh
   can replay just that composite into a texture to seed the incoming
-  preset. Warm-up checks, blends, sprites, classic effects and unsupported
-  scaling retain the existing paths.
+  preset. Warm-up checks, blends, sprites and unsupported scaling retain
+  the existing paths.
+* [Classic direct output](classic-direct.patch) adds feedback bit 256.
+  Use `:classic_direct` (mask 511) and compare with
+  `:predictive_intermediate` (mask 255) to isolate this change.
+  With folded flips enabled, classic gamma or video echo starts
+  with a full-screen overwrite and subsequent filters blend in place.
+  At a preset switch the renderer redraws those effects into the internal
+  texture from the retained frame state. Warps that discard pixels still
+  require the original target contents. Programmable composite eligibility
+  stays unchanged.
 * `--adaptive-mesh` enables timing and borrowed output. It can be combined
   with either scaler and excludes `--mesh`. An uncached activation starts at
   48×36. After 30 presented samples, a mean interval over 110% of budget
@@ -747,14 +774,14 @@ timing history and restarts selection subject to any thermal limit.
 The separate minimum frame rate still controls skipping.
 
 * **Performance** (default) targets 120 FPS on a 120 Hz display.
-  Pi 4 considers 960×540, 832×468, 768×432 and 704×396.
+  Pi 4 considers 1024×576, 960×540, 896×504, 832×468, 768×432 and 704×396.
   Pi 5 considers 1280×720, 960×540, 768×432 and 704×396.
   If these miss cadence, selection restarts at the largest Performance
   size at half refresh. The extra 704×396 attempt can increase startup
   time for presets that need half refresh.
 * **Quality** starts at 1280×720 on both boards and tries 960×540,
-  768×432, 704×396 and 640×360 in order. Pi 4 adds 832×468 after 960×540 and
-  480×270 after 640×360.
+  768×432, 704×396 and 640×360 in order. Pi 4 adds 1024×576 before 960×540,
+  896×504 and 832×468 before 768×432, and 480×270 after 640×360.
   On 120 Hz HDMI it presents every second vblank to target 60 FPS.
   On 100 Hz HDMI it targets 50 FPS for even frame spacing.
 * At 60 Hz both profiles try every available size at 60 FPS before
@@ -913,24 +940,25 @@ Frame reuse tracks dependencies from the condition and both arms.
 Compare application benchmarks `:refine_mesh` and `:mesh_math` (feedback
 masks 127 and 255) to isolate this option with mesh refinement enabled.
 
-### Intermediate render size
+### Intermediate render sizes
 
-The `--intermediate-size` flag adds 832×468 between
-960×540 and 768×432 when a profile controls the standard Pi 4 or
-Pi 5 ladder. It preserves the 16:9 aspect ratio and renders 17.4%
-more pixels than 768×432. Performance still tries down to 704×396
+With a profile and the standard Pi 4 ladder, `--intermediate-size`
+adds 1024×576, 896×504 and 832×468. The top Performance size renders
+13.8% more pixels than 960×540. Pi 5 adds only 832×468 with this flag.
+All of these sizes preserve the 16:9 aspect ratio. Performance still tries down to 704×396
 at high refresh before considering half refresh. Quality and 50/60 Hz
 displays keep their existing cadence rules. GLES2, custom ladders,
 fixed intervals and runs without profiles retain their original sizes.
 
 Compare `:mesh_math` with `:intermediate_size` to isolate the additional
-size. A cold start may take another trial. A successful choice uses
+sizes. A cold start may take extra trials. A successful choice uses
 the same renderer-local RAM cache as the other sizes.
 
 ### Predictive selection with the intermediate size
 
-Pi 4 automatically combines the 832×468 size with GPU-based prediction
-when no `:milkdrop_benchmark` override is set. This adds only
+Pi 4 automatically combines the expanded ladder with GPU-based prediction
+when no `:milkdrop_benchmark` override is set. For benchmarks,
+`:predictive_intermediate` adds only
 `--predictive-selection` to `:intermediate_size`, retaining the selected
 Performance or Quality profile, mesh refinement and feedback mask 255.
 Compare these two settings to isolate prediction on the expanded ladder.
@@ -940,3 +968,38 @@ ladder. At 120 Hz in Performance, it can skip 832×468 at full refresh
 and still consider it at 60 FPS. Insufficient timer samples lead to
 sequential selection. The normal presentation checks and RAM-only
 cache still decide which level to reuse.
+
+### Sampling GPU timing queries
+
+Set `:milkdrop_benchmark` to `:sample_gpu` to add `--sample-gpu` to
+the classic direct pipeline. Pi 4 enables sampling by default.
+This option requests a timer query for each frame while the predictor
+or mesh refinement needs timings. Otherwise it requests one every 17
+rendered frames, starting with the first frame of each stats window.
+Headless tests retain full timing. Frames without a query have no GPU
+ticket, so the next decision cannot reuse a stale duration.
+
+With this option, `gpu_ms` averages just the available samples and can
+overrepresent the selection phase. Use presented FPS, late flips, mesh
+and resolution to compare the paths. Every presentation is still measured.
+
+### Double-precision NEON mesh equations
+
+Set `:milkdrop_benchmark` to `:neon_mesh` to add feedback bit 512 to
+`:sample_gpu` (mask 1023 instead of 511). The [projectM patch](neon-mesh.patch)
+requires the arithmetic evaluator (bit 32), AArch64 NEON, GLES3 and
+double-precision projectM variables. Other builds retain scalar evaluation.
+
+The compiler checks both branches of conditional expressions and rejects
+reads that can depend on a previous vertex. Eligible programs evaluate two
+vertices at a time, broadcasting frame inputs and keeping separate double
+values for each lane. Sine, cosine and arctangent use scalar libm in each
+lane. The final vertex always runs through the scalar path to leave the
+preset variables in the same state for the next frame.
+
+For verification, configure an optimized AArch64 GLES3 build with
+`-DMILKDROP_VERIFY_NEON=ON`. Build and run `milkdrop_neon_test` on the
+board. The verifier evaluates each lane again with the scalar program
+and compares the final double values of all destinations bit for bit.
+It reports the first pair on stderr and aborts on mismatch. Keep this
+option off for timing runs.

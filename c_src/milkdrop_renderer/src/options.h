@@ -87,10 +87,18 @@ struct Options {
     bool refresh_aware = false;
     bool fast_selection = false;
     bool intermediate_size = false;
+    static constexpr Resolution fine_size{816, 459};
+    bool fine_selection = false;
     bool predictive_selection = false;
+    bool sample_gpu = false;
+    bool measure_gpu(uint64_t frame, bool predicting, bool refining) const {
+        // Use a prime stride to avoid locking telemetry to an even frame pattern.
+        return !sample_gpu || headless_frames || predicting || refining || frame % 17 == 0;
+    }
     std::string profile;  // empty for legacy and benchmark runs
     int start_interval(double refresh, bool gles2) const;
     std::size_t configure_ladder(double refresh, bool gles2);
+    std::vector<Resolution> scaling_sizes(const std::vector<Resolution>& base, double refresh, bool gles2) const;
     bool refine_mesh = false;
     bool adaptive_mesh = false, direct_output = false;
     bool plane_scale = false;

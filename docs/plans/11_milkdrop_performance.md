@@ -953,3 +953,320 @@ seconds longer each. The zhuGan size difference reversed, with
 Live audio varied, and this subset was deliberately selected. Keep
 the combination opt-in given the uneven timing results. Physical
 testing covered Pi 4 Performance only.
+
+### Pi 4 classic direct rendering
+
+The [classic direct patch](../../c_src/milkdrop_renderer/classic-direct.patch)
+allows the classic video echo, gamma and filter passes to draw to the
+scanout crop. This saves the final texture copy. It requires folded flips,
+a full-screen first pass and a warp that cannot discard pixels. The
+incoming preset can still use the previous composite as its initial
+texture. Point-sampled programmable composites keep the borrowed path.
+
+The [paired HDMI run](11_milkdrop_pi4_classic_direct_hdmi.csv) used the
+same binary on a Pi 4 at 1920×1080, 120 Hz, Performance, live audio,
+seed 1 and a fresh process per variant. The variants alternate order by
+preset. The control uses mask 255 and the trial adds only bit 256.
+Each [summary row](11_milkdrop_pi4_classic_direct_summary.csv) uses
+three settled two-second windows per variant. A pass requires at least
+98% of selected cadence with at most 2% late flips.
+
+```sh
+python3 tools/milkdrop_pack/presentation_summary.py docs/plans/11_milkdrop_pi4_classic_direct_hdmi.csv original classic
+```
+
+| Metric | Control | Classic direct |
+| --- | ---: | ---: |
+| Presets rendering directly | 19/29 | 26/29 |
+| Direct frames / settled frames | 9,358/14,408 | 13,698/15,141 |
+| Presets holding 120 fps | 11 | 13 |
+| Presets holding selected cadence | 28 | 29 |
+| Mean settled fps across presets | 82.62 | 86.85 |
+
+In the first pass, Strange Attractor, Pulsecube and Geiss Remix 2
+settled one size higher. Royal Mashup (127) and Geiss Remix went from
+960×540 at 60 fps to 768×432 at 120 fps. At unchanged sizes,
+Oscilloscope and Swirlie 2 held 120 fps with GPU time falling from
+8.13 to 7.27 ms and 6.60 to 5.37 ms respectively. Gone Wrong held
+120.03 fps at 768×432 with a 32×24 mesh on both paths. The remaining
+three borrowed presets used point sampling. Peak temperature was
+71.6 °C and no PCM samples were silent.
+
+The [reverse-order repeat](11_milkdrop_pi4_classic_direct_repeat.csv)
+covered all seven newly eligible presets, Gone Wrong and 007. Royal
+Mashup and Geiss Remix again traded resolution for 120 fps. Strange
+Attractor and Geiss Remix 2 again moved up a size. Strange Attractor
+was close to the limit at 1.96% late flips. Both Pulsecube runs used
+960×540 this time, with late flips falling from 2.53% to zero.
+Oscilloscope and Swirlie 2 again saved 0.90 and 1.30 ms of GPU time.
+Gone Wrong held 120 fps on both paths. The 007 cadence miss reversed
+despite its unchanged rendering path, consistent with variable live
+input or load. Both variants passed eight of these nine repeat pairs.
+Pi 4 now defaults to `:classic_direct` in both profiles.
+Only Pi 4 Performance has physical measurements for this change.
+
+### Pi 4 resolution headroom with expanded direct output
+
+The deployed Pi 4 firmware uses mask 511. The [resolution trials](11_milkdrop_pi4_resolution_trials.csv)
+ran its renderer on the 29-preset suite with live audio, Performance mode
+and 1920×1080 at 120 Hz. The previous expanded-direct run supplied each
+preset's starting size, fixed mesh and target cadence. The first trial
+requested the next larger internal size, including 1024×576 above the
+standard ceiling. The second repeated successes and tried a smaller
+increase for misses. These temporary overrides did not change the
+firmware's automatic ladder or write preset choices to disk.
+
+Each measurement omits the first two seconds and averages the next
+three two-second windows. Passing requires at least 98% of target FPS
+and at most 2% late flips. A step down ends the trial early and leaves
+the measurement fields empty. Both full passes used hardware scaling
+and had no silent PCM samples. The peak temperature was 71.6 °C.
+
+Eight presets held 1024×576 twice, six at 120 fps and two at 60 fps.
+Five others passed a smaller increase and repeated it successfully
+in the additional trial. In total 13 of 29 held a higher size twice.
+Gone Wrong stepped down at 832×468 and averaged 109.3 fps with 9.74%
+late flips at 800×450. On returning to automatic selection it held
+120 fps at 768×432 with zero late flips. These short trials support
+testing a higher ceiling with automatic fallback. They do not establish
+that the larger sizes will hold across all audio or thermal conditions.
+
+### Pi 4 automatic ladder with 1024×576 and 896×504
+
+With the standard Pi 4 profile and intermediate sizes enabled, Performance
+starts at 1024×576. Quality keeps 1280×720 above it. Both also consider
+896×504 between 960×540 and 832×468. The predictor and plane tests use
+the resulting ladder. The cutoff for full refresh remains 704×396.
+
+The [HDMI comparison](11_milkdrop_pi4_expanded_hdmi.csv) paired the deployed
+mask 511 renderer with a temporary build on the same Pi 4, alternating
+order by preset. Both used live audio, 1920×1080 at 120 Hz, Performance,
+adaptive mesh, prediction, seed 1 and a fresh process per run. The
+[summary](11_milkdrop_pi4_expanded_summary.csv) uses three settled
+two-second windows per run. The [timings](11_milkdrop_pi4_expanded_timing.csv)
+measure elapsed time from presentation to the final resolution or interval
+step, with zero for runs that stayed at the starting level.
+
+```sh
+python3 tools/milkdrop_pack/presentation_summary.py docs/plans/11_milkdrop_pi4_expanded_hdmi.csv original wide
+```
+
+| Metric | Deployed | Expanded |
+| --- | ---: | ---: |
+| Mean internal pixels per frame, equally weighted by preset | 391,144 | 425,863 |
+| Mean settled fps | 86.73 | 86.70 |
+| Presets holding 120 fps | 13 | 13 |
+| Presets holding selected cadence | 28 | 28 |
+| Mean seconds to last step | 2.46 | 3.78 |
+
+Fourteen presets settled higher, fourteen stayed at the same size and
+Squeakers went down one size. Nine selected 1024×576 and four selected
+896×504. Mean pixel count increased 8.9%. Median paired time to last
+step increased 0.54 seconds. Gone Wrong held 768×432 with a 32×24 mesh
+on both paths. Star Forge v7 remade7d 1 missed cadence with the expanded
+ladder at 2.53% late flips, while 007 missed only on the deployed ladder.
+Peak temperature was 72.5 °C with no silent PCM samples.
+
+The [reverse-order repeat](11_milkdrop_pi4_expanded_repeat.csv) sampled
+six presets. Gone Wrong again held 120 fps at 768×432 and Rose 4 again
+rose to 896×504. Squeakers consistently chose 704×396 with a 48×36 mesh
+instead of 768×432 with a 32×24 mesh, holding 60 fps either way.
+Star Forge and 007 passed on both paths this time. Milkdrop Mashup
+Masters missed at 896×504 with 2.52% late flips. Live audio varied
+between runs. Physical testing covered Performance only.
+
+### Earlier overload detection on the expanded Pi 4 ladder
+
+This experiment was removed after testing. At 15 measured flips, it
+required four late flips per five-frame block, at least 12 valid GPU
+samples and all but two valid samples over 140% of budget after deducting
+mesh time. At half refresh it also checked at 60 flips for five misses
+spread across all thirds. The existing 30 and 90 flip checks stayed in
+place. Both builds used the expanded ladder and mask 511.
+
+The [29-preset HDMI comparison](11_milkdrop_pi4_early_cadence_hdmi.csv)
+used the preceding live-audio Performance protocol. Mean [time to last
+step](11_milkdrop_pi4_early_cadence_timing.csv) fell from 3.47 to 3.43 s.
+The median paired saving was zero. Six presets saved over half a second
+and five took over half a second longer. [Settled rates](11_milkdrop_pi4_early_cadence_summary.csv)
+averaged 86.69 and 86.76 fps. Both builds held 120 fps on 13 presets.
+Gone Wrong took 2.65 s on both and held 768×432 at 120 fps.
+
+A [reverse-order repeat](11_milkdrop_pi4_early_cadence_repeat.csv) on
+six selected presets averaged 5.61 vs 5.53 s. Oscilloscope's initial
+3.44 s penalty disappeared. Fickle Will saved 1.66 s after saving
+4.42 s in the main pass. The timing differences with live audio were
+too variable to justify changing the existing selection policy.
+
+### Constant warp attributes on Pi 4 (discarded)
+
+The constant warp trial
+uses current vertex attributes for presets without per-vertex equations.
+At 48×36 it avoids four buffer uploads totaling 72,520 bytes per frame.
+The trial was compiled into the experimental renderer only.
+
+The [29-preset HDMI run](11_milkdrop_pi4_constant_warp_hdmi.csv) compared
+fresh processes on the expanded Pi 4 ladder with mask 511, Performance,
+1080p120, live audio and seed 1, alternating variant order by preset.
+The [summary](11_milkdrop_pi4_constant_warp_summary.csv) uses three settled
+two-second windows per run. Peak temperature was 73.5 °C with no silent PCM.
+
+```sh
+python3 tools/milkdrop_pack/presentation_summary.py docs/plans/11_milkdrop_pi4_constant_warp_hdmi.csv original sample
+```
+
+Fourteen presets used constant parameters (zero measured mesh evaluation
+time). Thirteen matched on resolution, mesh and target cadence. All 13
+reported lower mean GPU time, averaging 12.70 ms before and 12.47 ms
+after. Median paired GPU and CPU render/submit savings were each 0.17 ms.
+Those timings overlap and should not be added. Across the full roster
+mean FPS was 86.69 vs 86.84. Both paths held 120 fps on 13 presets.
+Gone Wrong used per-vertex equations on both and held 768×432 at 120 fps.
+The control missed cadence on Pulsecube and 007. The trial held all 29
+but 007 did not use the optimization, so the full difference cannot be
+attributed to this change.
+
+The [12-preset reverse-order repeat](11_milkdrop_pi4_constant_warp_repeat.csv)
+included Gone Wrong as a control. Both builds met cadence on all 12.
+Nine eligible pairs matched size, mesh and cadence. Median GPU savings
+remained 0.17 ms. Pulsecube dropped from 1024×576 to 960×540 in the trial.
+The patch and build switch were removed because the presentation gains were small.
+
+Software EGL comparisons matched exactly with changing frame parameters
+when texture orientation was held constant. A separate comparison of
+folded vs ordinary sampling with the optimization disabled differed by
+at most two levels per 8-bit channel on both GLES backends.
+
+### Sampling GPU timer queries on Pi 4
+
+The renderer normally inserts and collects an elapsed-time query for
+each frame. The trial keeps dense timing during resolution prediction
+and mesh refinement, then samples every 17 frames. HDMI flip timing
+continues on every frame. The [raw windows](11_milkdrop_pi4_sample_gpu_hdmi.csv)
+pair the full timer path with the sampled path on the expanded ladder,
+using Performance, mask 511, 1080p120, live audio, alternating order
+and one fresh process per run. The trial used two builds. A follow-up
+compared the same executable with and without `--sample-gpu`.
+
+Reproduce the [settled summary](11_milkdrop_pi4_sample_gpu_summary.csv)
+from the repository root with the following command.
+
+```sh
+python3 tools/milkdrop_pack/presentation_summary.py docs/plans/11_milkdrop_pi4_sample_gpu_hdmi.csv original timed
+```
+
+| Metric | Every frame | Sampled |
+| --- | ---: | ---: |
+| Presets holding 120 fps | 13 | 14 |
+| Presets meeting selected cadence | 27 | 28 |
+| Mean fps across 29 presets | 86.58 | 88.77 |
+| Mean internal pixels per frame per preset | 425,704 | 436,270 |
+| Mean seconds to last size or interval change | 3.62 | 2.96 |
+
+Eight presets chose higher resolutions and two went lower. Absinthe
+with MC Escher accounted for most of the FPS gain by switching from
+1024×576 at 60 fps to 704×396 at 120 fps. Gone Wrong moved from 768×432
+to 832×468 with the same 32×24 mesh and 119.30 fps. The [selection
+timings](11_milkdrop_pi4_sample_gpu_timing.csv) show a median paired
+saving of 0.11 s. In the 19 pairs with matching resolution, mesh and
+target, the median paired saving in CPU render and submit time was
+0.40 ms. GPU averages use different sample populations across variants.
+Peak temperature was 72.5 °C with zero silent PCM samples.
+
+The [reverse-order repeat](11_milkdrop_pi4_sample_gpu_repeat.csv)
+used the final runtime switch for ten selected presets. All ten held
+cadence on both paths. Six moved up in size with sampling, three stayed
+at the same size and Absinthe moved from 1024×576 at 60 fps to 768×432
+at 120 fps. Gone Wrong again held 119.30 fps at 832×468. This was a
+selected subset with varying live audio. Physical testing covered Pi 4
+Performance only. The switch remains opt-in via `:sample_gpu`.
+
+### Pi 4 double-precision NEON mesh equations
+
+The opt-in `:neon_mesh` benchmark adds bit 512 to `:sample_gpu`.
+Both paths use predictive selection, the expanded ladder and sampled
+GPU timing. The scalar control uses mask 511 and the candidate uses
+1023. The renderer pairs independent vertices on AArch64 GLES3 and
+leaves stateful or unsupported programs on the scalar path.
+
+On the Pi 4, the [standalone test](../../c_src/milkdrop_renderer/test/neon_test.cpp)
+checked 1,542 pairs with and without frame-invariant extraction. It
+also checked scalar fallback for reads of previous vertex state and
+random calls. A verification build rendered 16 offscreen frames per
+preset and compared the final FP64 destinations for each paired lane
+against scalar execution before conversion to float. No mismatch
+occurred. Twelve presets executed at least one pair. Each preset ran
+in a fresh process with a one-time diagnostic for the first pair.
+
+The [fixed mesh measurements](11_milkdrop_pi4_neon_fixed.csv) used
+a build with verification disabled, a test tone, seed 1, 480×270,
+a 48×36 mesh and 90 offscreen frames per run. The two passes alternated
+the order between presets and reversed it for the second pass.
+All 12 eligible presets reduced mesh CPU time on both passes. Their
+mean dropped from 0.820 to 0.571 ms per frame and the median reduction
+by preset was 26.55%. Gone Wrong dropped from 1.422 to 0.870 ms.
+The other 17 presets used the same scalar evaluator in both variants.
+These numbers measure mesh work only.
+
+The [HDMI run](11_milkdrop_pi4_neon_hdmi.csv) used Performance at
+1920×1080, 120 Hz with live audio. The [paired summary](11_milkdrop_pi4_neon_summary.csv)
+uses three settled two-second windows per variant. Both paths held
+the selected cadence on all 29 presets. The scalar control held 120 fps
+on 15 presets and the candidate on 14. The sole cadence change was
+pulsecube, which used scalar evaluation in both runs and selected
+704×396 at 120 fps versus 1024×576 at 60 fps. The 12 eligible presets
+kept the same targets. Gone Wrong, Airhandler and Hexcollie moved
+from 32×24 to 48×36. Gone Wrong also dropped from 832×468 to 768×432,
+while the other two kept 1024×576. Peak temperature was 73 °C and
+there were no silent PCM samples.
+
+A [reverse-order repeat](11_milkdrop_pi4_neon_repeat.csv) covered
+the seven presets whose resolution or mesh changed. All seven held
+the same target across variants, including pulsecube at 60 fps.
+Gone Wrong and Airhandler repeated the mesh changes and Gone Wrong
+again chose the lower resolution. Hexcollie kept 32×24 on both paths.
+The mesh savings did not produce a consistent increase in presented
+FPS. The option remains off by default. Physical tests covered Pi 4
+Performance only.
+
+### Pi 4 Performance resolution selection with NEON
+
+Pi 4 now defaults to `:fine_selection`, which keeps NEON and sampled GPU
+timing enabled and adds `--fine-selection`. The control is `:neon_mesh`.
+Both use feedback mask 1023. Other boards retain their previous defaults.
+
+At 120 Hz, fixed 832×468 with the 48×36 mesh gave Gone Wrong
+116.4–117.4 fps in three settled windows. A 32×24 mesh held 120 fps.
+The new 816×459 step retains 16:9 and gives the full mesh another
+chance before 768×432. KMS probes the union of both profile ladders
+at takeover. Previously it used the Quality ladder, which omitted
+the new Performance size and forced an extra presentation draw.
+
+Trying the new step unconditionally increased mean time to the last
+size or interval change from 2.97 to 3.43 seconds in the initial trial.
+The final selection rule applies to the Pi 4 Performance ladder at
+99 Hz or higher. A descent can try 816×459 at full refresh after
+at least 15 measured frames where a 48×36 mesh consumed 8% or more
+of the refresh period. Changes of level, grid or preset clear the
+count. The predictor may still skip the size. The normal cadence and
+thermal checks remain in effect. Choices stay in RAM.
+
+The [final HDMI run](11_milkdrop_pi4_fine_hdmi.csv) paired 29 presets
+at 1080p120 with live audio and alternated order. The [summary](11_milkdrop_pi4_fine_summary.csv)
+uses three settled two-second windows per variant. Both paths selected
+15 full-rate and 14 half-rate presets. Mean FPS was 90.92 versus 90.94.
+Only Gone Wrong entered the extra step. It held 120 fps with zero late
+flips at 816×459 versus 768×432, a 12.9% pixel increase at the same
+48×36 mesh. Other changes cannot be attributed to the extra step.
+One of the 29 candidates exceeded the 2% late threshold at 2.24%.
+Mean [time to the last change](11_milkdrop_pi4_fine_timing.csv)
+was 2.79 versus 2.82 seconds with zero median paired difference.
+Peak temperature was 70.6 °C and there were no silent PCM samples.
+
+The [reverse-order repeat](11_milkdrop_pi4_fine_repeat.csv) covered
+the four changed resolutions and the late-frame outlier. All five
+held cadence in both variants. Gone Wrong repeated the resolution
+gain at 119.83 fps. Anglican't again chose a lower size with the
+candidate, 704×396 versus 832×468, although it bypassed 816×459.
+The runs used varying live audio. Hardware testing covered Pi 4
+Performance only.

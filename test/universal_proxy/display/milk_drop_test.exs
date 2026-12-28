@@ -84,8 +84,8 @@ defmodule UniversalProxy.Display.MilkDropTest do
     end
   end
 
-  test "only Pi 4 defaults to the combined predictive pipeline" do
-    assert MilkDrop.default_pipeline(:rpi4) == :predictive_intermediate
+  test "only Pi 4 defaults to fine resolution selection with NEON" do
+    assert MilkDrop.default_pipeline(:rpi4) == :fine_selection
 
     for target <- [:rpi3, :rpi5] do
       assert MilkDrop.default_pipeline(target) == :mesh_arithmetic
@@ -93,6 +93,24 @@ defmodule UniversalProxy.Display.MilkDropTest do
 
     for target <- [:host, :rpi0_2] do
       assert MilkDrop.default_pipeline(target) == nil
+    end
+  end
+
+  test "experimental rendering respects board capabilities" do
+    enabled = %{experimental_optimizations: true}
+    assert MilkDrop.pipeline(:rpi3, enabled) == :mesh_math
+    assert MilkDrop.pipeline(:rpi5, enabled) == :predictive_intermediate
+
+    for target <- [:rpi3, :rpi4, :rpi5, :host] do
+      assert MilkDrop.pipeline(target, %{}) == MilkDrop.default_pipeline(target)
+
+      assert MilkDrop.pipeline(target, %{experimental_optimizations: false}) ==
+               MilkDrop.default_pipeline(target)
+    end
+
+    for target <- [:rpi4, :host] do
+      assert MilkDrop.experimental_pipeline(target) == nil
+      assert MilkDrop.pipeline(target, enabled) == MilkDrop.default_pipeline(target)
     end
   end
 
@@ -149,8 +167,20 @@ defmodule UniversalProxy.Display.MilkDropTest do
 
         intermediate = MilkDrop.args(Map.put(opts, :benchmark, :intermediate_size))
 
-        assert MilkDrop.args(Map.put(opts, :benchmark, MilkDrop.default_pipeline(:rpi4))) ==
+        assert MilkDrop.args(Map.put(opts, :benchmark, :predictive_intermediate)) ==
                  ["--predictive-selection" | intermediate]
+
+        assert MilkDrop.args(Map.put(opts, :benchmark, MilkDrop.default_pipeline(:rpi4))) ==
+                 ["--fine-selection" | MilkDrop.args(Map.put(opts, :benchmark, :neon_mesh))]
+
+        assert MilkDrop.args(Map.put(opts, :benchmark, :classic_direct)) ==
+                 List.replace_at(["--predictive-selection" | intermediate], 4, "511")
+
+        assert MilkDrop.args(Map.put(opts, :benchmark, :sample_gpu)) ==
+                 ["--sample-gpu" | MilkDrop.args(Map.put(opts, :benchmark, :classic_direct))]
+
+        assert MilkDrop.args(Map.put(opts, :benchmark, :neon_mesh)) ==
+                 List.replace_at(MilkDrop.args(Map.put(opts, :benchmark, :sample_gpu)), 5, "1023")
 
         assert intermediate ==
                  ["--intermediate-size" | MilkDrop.args(Map.put(opts, :benchmark, :mesh_math))]
