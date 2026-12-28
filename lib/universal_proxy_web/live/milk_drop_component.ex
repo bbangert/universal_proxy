@@ -63,6 +63,7 @@ defmodule UniversalProxyWeb.MilkDropComponent do
   import UniversalProxyWeb.Components.Icons
   import UniversalProxyWeb.Components.MilkDropUI
 
+  alias UniversalProxy.Display.MilkDrop
   alias UniversalProxy.MilkDrop.Index
   alias UniversalProxy.MilkDrop.Pack
   alias UniversalProxy.MilkDrop.Store
@@ -76,7 +77,7 @@ defmodule UniversalProxyWeb.MilkDropComponent do
   def mount(socket) do
     pack = Pack.status()
     target = Application.get_env(:universal_proxy, :milkdrop_ui_target, @target)
-    experimental_pipeline = UniversalProxy.Display.MilkDrop.experimental_pipeline(target)
+    experimental_pipeline = MilkDrop.experimental_pipeline(target)
 
     {:ok,
      socket
