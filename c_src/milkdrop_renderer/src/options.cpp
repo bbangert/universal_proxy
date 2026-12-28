@@ -16,7 +16,7 @@ const char* const USAGE =
     "          [--av-offset-ms N] [--master-timeout-ms N] [--mesh WxH] [--stats-s N]\n"
     "  check:  [--headless-frames N]  (off-screen on --card, e.g. /dev/dri/renderD128)\n"
     "          [--simulate-kms]       (take/flips/release simulated on --card, a render node)\n"
-    "          [--benchmark] [--borrow-output] [--feedback-options N] [--plane-scale] [--compact-scanout] [--direct-output] [--adaptive-mesh] [--high-refresh] [--refresh-aware] [--fast-selection] [--profile performance|quality]\n"
+    "          [--benchmark] [--borrow-output] [--feedback-options N] [--plane-scale] [--compact-scanout] [--direct-output] [--adaptive-mesh] [--refine-mesh] [--high-refresh] [--refresh-aware] [--fast-selection] [--predictive-selection] [--intermediate-size] [--profile performance|quality]\n"
     "          [--test-tone]          (a synthetic beat while the ring has no audio)\n";
 
 namespace {
@@ -127,10 +127,22 @@ bool parse_options(const std::vector<std::string>& args, Options& out, std::stri
             out.high_frequency = true;
             continue;
         }
+        if (a == "--intermediate-size") {
+            out.intermediate_size = true;
+            continue;
+        }
+        if (a == "--predictive-selection") {
+            out.predictive_selection = true;
+            continue;
+        }
         if (a == "--high-refresh" || a == "--refresh-aware" || a == "--fast-selection") {
             if (a == "--fast-selection") out.fast_selection = true;
             if (a != "--high-refresh") out.refresh_aware = true;
             out.high_refresh = true;
+            continue;
+        }
+        if (a == "--refine-mesh") {
+            out.refine_mesh = out.adaptive_mesh = out.borrow_output = out.benchmark = true;
             continue;
         }
         if (a == "--adaptive-mesh" || a == "--direct-output") {
@@ -226,7 +238,7 @@ bool parse_options(const std::vector<std::string>& args, Options& out, std::stri
                 return false;
             }
         } else if (a == "--feedback-options") {
-            if (!parse_int(v, 0, 63, n)) {
+            if (!parse_int(v, 0, 255, n)) {
                 error = "bad --feedback-options";
                 return false;
             }
@@ -323,11 +335,14 @@ std::size_t Options::configure_ladder(double refresh, bool gles2) {
     const bool pi5 = ladder == std::vector<Resolution>{{1280, 720}, {960, 540}, {640, 360}};
     if (pi4 || pi5) {
         ladder.insert(ladder.begin() + (pi4 ? 1 : 2), {{768, 432}, {704, 396}});
+        if (intermediate_size) ladder.insert(ladder.begin() + (pi4 ? 1 : 2), Resolution{832, 468});
         if (pi4 && profile == "quality") ladder.insert(ladder.begin(), Resolution{1280, 720});
     }
     // At TV refresh rates try all sizes before halving the frame rate.
     if (refresh < 99 || profile == "quality") return ladder.size();
-    return pi4 ? 3 : pi5 ? 4 : 1;
+    // Keep 704x396 as the last full-refresh trial on standard boards.
+    if (pi4 || pi5) return ladder.size() - (pi4 ? 2 : 1);
+    return 1;
 }
 
 }  // namespace md

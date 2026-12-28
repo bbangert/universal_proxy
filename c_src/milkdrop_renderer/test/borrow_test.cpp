@@ -139,11 +139,20 @@ int main() {
     REQUIRE(run(false, 15, VECTOR_PRESET, true) == vectors);
 #endif
 #ifdef PROJECTM_HAS_MESH_ARITHMETIC
-    for (const char* fixture : {ARITHMETIC_PRESET, ARITHMETIC_FALLBACK_PRESET}) {
+    for (const char* fixture : {ARITHMETIC_PRESET, ARITHMETIC_FALLBACK_PRESET, MESH_MATH_PRESET}) {
         const auto reference = run(true, 31, fixture);
         REQUIRE(reference != feedback);
         REQUIRE(run(true, 63, fixture) == reference);
         REQUIRE(run(false, 63, fixture, true) == reference);
+#ifdef PROJECTM_HAS_MESH_INVARIANTS
+        REQUIRE(run(true, 127, fixture) == reference);
+        REQUIRE(run(false, 127, fixture, true) == reference);
+#endif
+#ifdef PROJECTM_HAS_MESH_MATH
+        REQUIRE(run(true, 191, fixture) == reference);
+        REQUIRE(run(true, 255, fixture) == reference);
+        REQUIRE(run(false, 255, fixture, true) == reference);
+#endif
     }
 #endif
 #ifdef PROJECTM_HAS_TILE_DISCARD

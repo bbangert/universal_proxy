@@ -166,6 +166,7 @@ if(MILKDROP_BORROW_TEST)
         ES_VERSION=$<IF:$<BOOL:${MILKDROP_GLES2}>,2,3>
         FEEDBACK_PRESET="${CMAKE_CURRENT_SOURCE_DIR}/test/feedback.milk"
         ARITHMETIC_PRESET="${CMAKE_CURRENT_SOURCE_DIR}/test/arithmetic.milk"
+        MESH_MATH_PRESET="${CMAKE_CURRENT_SOURCE_DIR}/test/mesh_math.milk"
         ARITHMETIC_FALLBACK_PRESET="${CMAKE_CURRENT_SOURCE_DIR}/test/arithmetic_fallback.milk"
         CLIP_PRESET="${CMAKE_CURRENT_SOURCE_DIR}/test/clip.milk"
         WARP_CLIP_PRESET="${CMAKE_CURRENT_SOURCE_DIR}/test/warp_clip.milk"

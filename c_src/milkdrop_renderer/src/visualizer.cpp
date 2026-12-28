@@ -68,6 +68,18 @@ uint32_t Visualizer::flip_draws() const {
 }
 
 bool Visualizer::create(std::string& err, unsigned feedback_options) {
+#ifndef PROJECTM_HAS_MESH_MATH
+    if (feedback_options & 128) {
+        err = "feedback bit 128 requires the projectM mesh-math patch";
+        return false;
+    }
+#endif
+#ifndef PROJECTM_HAS_MESH_INVARIANTS
+    if (feedback_options & 64) {
+        err = "feedback bit 64 requires the projectM mesh-invariants patch";
+        return false;
+    }
+#endif
 #ifndef PROJECTM_HAS_MESH_ARITHMETIC
     if (feedback_options & 32) {
         err = "feedback bit 32 requires the projectM mesh-arithmetic patch";

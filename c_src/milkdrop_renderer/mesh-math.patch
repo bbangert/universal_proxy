@@ -1,0 +1,164 @@
+--- a/src/api/include/projectM-4/render_opengl.h
++++ b/src/api/include/projectM-4/render_opengl.h
+@@ -54,6 +54,7 @@
+ PROJECTM_EXPORT uint32_t projectm_render_trial(projectm_handle instance, uint32_t fallback,
+     uint32_t destination, int y, int* direct, double* mesh_ms, int* adaptable);
+ 
++#define PROJECTM_HAS_MESH_MATH 1
+ #define PROJECTM_HAS_MESH_INVARIANTS 1
+ #define PROJECTM_HAS_MESH_ARITHMETIC 1
+ #define PROJECTM_HAS_TILE_DISCARD 1
+@@ -63,7 +64,8 @@
+ #define PROJECTM_HAS_FEEDBACK_OPTIONS 1
+ /** Set before loading presets. Bits: 1 cache flip, 2 omit unused vector map,
+  * 4 retain static mesh data, 8 fold Y flips into sampling, 16 discard overwritten tiles,
+- * 32 accelerate per-vertex arithmetic, 64 reuse frame-invariant operations with 32. Zero preserves the original pipeline. */
++ * 32 accelerate per-vertex arithmetic, 64 reuse frame-invariant operations with 32,
++ * 128 extend arithmetic with pure math and selection. Zero preserves the original pipeline. */
+ PROJECTM_EXPORT void projectm_set_feedback_options(projectm_handle instance, uint32_t options);
+ 
+ #define PROJECTM_HAS_BORROWED_OUTPUT 1
+--- a/src/libprojectM/Renderer/RenderContext.hpp
++++ b/src/libprojectM/Renderer/RenderContext.hpp
+@@ -44,6 +44,7 @@
+     FrameTrial* trial{nullptr};
+     bool meshArithmetic{false};
+     bool meshInvariants{false};
++    bool meshMath{false};
+     bool discardTiles{false};
+     bool foldFlips{false};
+     unsigned* flipDraws{nullptr};
+--- a/src/libprojectM/ProjectM.cpp
++++ b/src/libprojectM/ProjectM.cpp
+@@ -920,6 +920,7 @@
+     ctx.progress = static_cast<float>(m_timeKeeper->PresetProgressA());
+     ctx.fps = static_cast<float>(m_targetFps);
+     ctx.frame = m_frameCount;
++    ctx.meshMath = (m_feedbackOptions & 128) != 0;
+     ctx.meshInvariants = (m_feedbackOptions & 64) != 0;
+     ctx.meshArithmetic = (m_feedbackOptions & 32) != 0;
+     ctx.discardTiles = (m_feedbackOptions & 16) != 0;
+--- a/src/libprojectM/MilkdropPreset/MilkdropPreset.cpp
++++ b/src/libprojectM/MilkdropPreset/MilkdropPreset.cpp
+@@ -488,7 +488,7 @@
+ 
+     // Per-vertex code
+     m_perPixelContext.CompilePerPixelCode(m_state.perPixelCode, m_state.renderContext.meshArithmetic,
+-                                           m_state.renderContext.meshInvariants);
++                                           m_state.renderContext.meshInvariants, m_state.renderContext.meshMath);
+ 
+     for (int i = 0; i < CustomWaveformCount; i++)
+     {
+--- a/src/libprojectM/MilkdropPreset/PerPixelContext.hpp
++++ b/src/libprojectM/MilkdropPreset/PerPixelContext.hpp
+@@ -52,7 +52,8 @@
+      * @throws MilkdropCompileException Thrown if the per-pixel code couldn't be compiled.
+      * @param perPixelCode The code to compile.
+      */
+-    void CompilePerPixelCode(const std::string& perPixelCode, bool accelerate = false, bool invariants = false);
++    void CompilePerPixelCode(const std::string& perPixelCode, bool accelerate = false, bool invariants = false,
++                             bool extended = false);
+     void BeginMesh();
+ 
+     /**
+--- a/src/libprojectM/MilkdropPreset/PerPixelContext.cpp
++++ b/src/libprojectM/MilkdropPreset/PerPixelContext.cpp
+@@ -24,13 +24,15 @@
+ {
+     using Node = prjm_eval_exptreenode_t;
+     using F = PRJM_EVAL_F;
+-    enum Op { Add, Sub, Mul, Div, Above, Below, Equal, Neg, Sin, Cos, Abs, Copy };
++    enum Op { Add, Sub, Mul, Div, Above, Below, Equal, Min, Max, Neg, Sin, Cos, Abs, Copy, Sqrt, Square, Atan, Select };
++    bool extended{false};
+     struct Instruction
+     {
+         Op op;
+         F* dst;
+         const F* a;
+         const F* b;
++        const F* alternative{};
+     };
+     std::vector<Instruction> code;
+ 
+@@ -52,14 +54,29 @@
+         else if (fn == prjm_eval_func_sin) op = Sin;
+         else if (fn == prjm_eval_func_cos) op = Cos;
+         else if (fn == prjm_eval_func_abs) op = Abs;
++        else if (!extended) return nullptr;
++        else if (fn == prjm_eval_func_sqrt) op = Sqrt;
++        else if (fn == prjm_eval_func_sqr) op = Square;
++        else if (fn == prjm_eval_func_atan) op = Atan;
++        else if (fn == prjm_eval_func_min) op = Min;
++        else if (fn == prjm_eval_func_max) op = Max;
++        else if (fn == prjm_eval_func_if) op = Select;
+         else return nullptr;
+ 
+         auto* a = Expression(n->args[0], depth + 1);
+         if (!a) return nullptr;
+-        auto* b = op <= Equal ? Expression(n->args[1], depth + 1) : a;
++        auto* b = (op <= Max || op == Select) ? Expression(n->args[1], depth + 1) : a;
+         if (!b) return nullptr;
+         F* dst = target ? target : &n->value;
+-        code.push_back({op, dst, a, b});
++        // Only pure expressions can reach this point. Both arms must
++        // compile without assignments, random calls or buffer accesses.
++        const F* alternative = nullptr;
++        if (op == Select)
++        {
++            alternative = Expression(n->args[2], depth + 1);
++            if (!alternative) return nullptr;
++        }
++        code.push_back({op, dst, a, b, alternative});
+         return dst;
+     }
+ 
+@@ -103,6 +120,7 @@
+         {
+             seen.insert(i.a);
+             seen.insert(i.b);
++            if (i.alternative) seen.insert(i.alternative);
+             if (!seen.insert(i.dst).second) varying.insert(i.dst);
+         }
+ 
+@@ -111,7 +129,8 @@
+         size_t count = 0;
+         for (const auto& i : code)
+         {
+-            if (varying.count(i.a) || varying.count(i.b)) varying.insert(i.dst);
++            if (varying.count(i.a) || varying.count(i.b) || varying.count(i.alternative))
++                varying.insert(i.dst);
+             if (varying.count(i.dst)) code[count++] = i;
+             else frameCode.push_back(i);
+         }
+@@ -138,6 +157,14 @@
+                 case Sin: *i.dst = std::sin(static_cast<double>(a)); break;
+                 case Cos: *i.dst = std::cos(static_cast<double>(a)); break;
+                 case Abs: *i.dst = std::abs(a); break;
++                // Match the bundled evaluator, including negative sqrt
++                // operands and the second operand on min/max ties.
++                case Sqrt: *i.dst = std::sqrt(std::abs(static_cast<double>(a))); break;
++                case Square: *i.dst = a * a; break;
++                case Atan: *i.dst = std::atan(static_cast<double>(a)); break;
++                case Min: *i.dst = a < b ? a : b; break;
++                case Max: *i.dst = a > b ? a : b; break;
++                case Select: *i.dst = a != 0 ? b : *i.alternative; break;
+                 case Copy: *i.dst = a; break;
+             }
+         }
+@@ -232,7 +259,7 @@
+     }
+ }
+ 
+-void PerPixelContext::CompilePerPixelCode(const std::string& perPixelCode, bool accelerate, bool invariants)
++void PerPixelContext::CompilePerPixelCode(const std::string& perPixelCode, bool accelerate, bool invariants, bool extended)
+ {
+     m_arithmetic.reset();
+     if (perPixelCode.empty())
+@@ -263,6 +290,7 @@
+     if (accelerate)
+     {
+         auto arithmetic = std::make_unique<Arithmetic>();
++        arithmetic->extended = extended;
+         if (arithmetic->Compile(perPixelCodeHandle))
+         {
+             if (invariants) arithmetic->SplitFrameCode(*this);
