@@ -34,6 +34,7 @@ defmodule UniversalProxy.UART.Server do
 
   @pubsub UniversalProxy.PubSub
   @hotplug_interval 5_000
+  def hotplug_interval, do: @hotplug_interval
   @irdroid_vendor_id 0x04D8
   @irdroid_product_ids MapSet.new([0xFD08, 0xF58B])
 

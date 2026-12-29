@@ -191,6 +191,7 @@ defmodule UniversalProxy.TuyaMesh.Store do
 
   alias UniversalProxy.TuyaBeaconMesh.{Crypto, Inventory, Seq}
   alias UniversalProxy.TuyaMesh.Redact
+  alias UniversalProxy.USB.Identity
 
   @topic "tuya_mesh:store"
 
@@ -624,12 +625,10 @@ defmodule UniversalProxy.TuyaMesh.Store do
   end
 
   defp do_call({:allocate, keys}, _from, state) do
-    {ids, next} = allocate(lookup(state.table, :device_ids, %{}), state.table, keys)
-
     reply =
-      case write(state, [{:device_ids, ids}, {:next_device_id, next}]) do
-        :ok -> {:ok, Map.take(ids, keys)}
-        error -> error
+      with {:ok, ids, next} <- allocate(lookup(state.table, :device_ids, %{}), state.table, keys),
+           :ok <- write(state, [{:device_ids, ids}, {:next_device_id, next}]) do
+        {:ok, Map.take(ids, keys)}
       end
 
     {:reply, reply, state}
@@ -973,9 +972,7 @@ defmodule UniversalProxy.TuyaMesh.Store do
   defp allocate(ids, table, keys) do
     next = lookup(table, :next_device_id, 1)
 
-    Enum.reduce(keys, {ids, next}, fn key, {ids, next} ->
-      if Map.has_key?(ids, key), do: {ids, next}, else: {Map.put(ids, key, next), next + 1}
-    end)
+    Identity.allocate_mesh(ids, next, keys)
   end
 
   defp inventory_keys(inv) do
@@ -1095,20 +1092,23 @@ defmodule UniversalProxy.TuyaMesh.Store do
   # kept) or an :other_mesh, absent or invalid record (all group ids drop).
   defp write_inventory(state, inv, extra, over) when over in [:same_mesh, :other_mesh] do
     ids = lookup(state.table, :device_ids, %{})
-    ids = if over == :same_mesh, do: ids, else: prune_groups(ids, [])
-    {ids, next} = allocate(ids, state.table, inventory_keys(inv))
-    ids = prune_groups(ids, Enum.map(inv.groups, & &1.local_id))
 
-    inserts =
-      [
-        {:inventory, Inventory.to_map(inv)},
-        {:summary, summary_of(inv)},
-        {:device_ids, ids},
-        {:next_device_id, next},
-        {:light_states, kept_lights(state, inv, over)}
-      ] ++ extra
+    with :ok <- Identity.audit(ids, lookup(state.table, :next_device_id, 1)),
+         retained = if(over == :same_mesh, do: ids, else: prune_groups(ids, [])),
+         {:ok, ids, next} <- allocate(retained, state.table, inventory_keys(inv)) do
+      ids = prune_groups(ids, Enum.map(inv.groups, & &1.local_id))
 
-    write(state, inserts)
+      inserts =
+        [
+          {:inventory, Inventory.to_map(inv)},
+          {:summary, summary_of(inv)},
+          {:device_ids, ids},
+          {:next_device_id, next},
+          {:light_states, kept_lights(state, inv, over)}
+        ] ++ extra
+
+      write(state, inserts)
+    end
   end
 
   # A cleared inventory is stored as `nil`, so the clear is one insert too.

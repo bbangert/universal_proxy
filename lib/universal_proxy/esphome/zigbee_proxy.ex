@@ -164,6 +164,7 @@ defmodule UniversalProxy.ESPHome.ZigbeeProxy do
   defstruct [
     :uart_pid,
     :port_path,
+    :resolved_slot,
     :display_name,
     :port,
     :resolver,
@@ -331,6 +332,13 @@ defmodule UniversalProxy.ESPHome.ZigbeeProxy do
           %{tty_name: String.t(), display_name: String.t(), subscribed: boolean()} | nil
   def claimed_port(server \\ __MODULE__) do
     GenServer.call(server, :claimed_port, @call_timeout)
+  catch
+    :exit, _ -> nil
+  end
+
+  @doc "Whether the most recent UART error belongs to this physical USB path."
+  def port_error?(slot, server \\ __MODULE__) when is_binary(slot) do
+    GenServer.call(server, {:port_error, slot}, @call_timeout)
   catch
     :exit, _ -> nil
   end
@@ -528,6 +536,10 @@ defmodule UniversalProxy.ESPHome.ZigbeeProxy do
       end
 
     {:reply, reply, state}
+  end
+
+  def handle_call({:port_error, slot}, _from, state) do
+    {:reply, state.error? and state.resolved_slot == slot, state}
   end
 
   def handle_call(:status, _from, state) do
@@ -803,6 +815,9 @@ defmodule UniversalProxy.ESPHome.ZigbeeProxy do
   end
 
   defp open_port(state, port_path, display_name, port) do
+    # The advertised row can stay fixed across a port move.
+    state = %{state | resolved_slot: port[:slot_sub]}
+
     case state.open_fun.(port_path) do
       {:ok, uart_pid} ->
         Logger.info("Zigbee proxy holding #{port_path}")

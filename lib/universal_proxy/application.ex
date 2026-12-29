@@ -138,6 +138,10 @@ defmodule UniversalProxy.Application do
         # far more often than this store should close its file. BT targets
         # only (`start_link/1` returns `:ignore` elsewhere).
         UniversalProxy.TuyaMesh.Store,
+        {UniversalProxy.USB.Store, path: Application.get_env(:universal_proxy, :usb_store_path)},
+        UniversalProxy.USB.Inventory,
+        {UniversalProxy.USB.Watcher,
+         enabled: Application.get_env(:universal_proxy, :usb_discovery, true)},
         # Bluetooth subtree (registry, settings store, Bluez lifecycle).
         # BEFORE the ESPHome supervisor: its bluetooth_opts/0 reads the
         # persisted Bluetooth settings at espex boot. child_spec returns

@@ -539,9 +539,65 @@ Once the device is powered on and connected to the network:
    access key (see [Connecting to a running device](#connecting-to-a-running-device)).
 4. Serial adapters appear as serial proxies on the device. An auto-detected ZWA-2 appears as a Z-Wave proxy. An auto-detected ZBT-2 appears as a Zigbee serial proxy, and Tuya mesh bulbs and groups appear as sub-devices.
    The device also has diagnostic sensors (CPU temperature, memory, uptime,
-   network, Bluetooth and audio activity, USB storage), Reboot and Factory
+   network, Bluetooth and audio activity), Reboot and Factory
    Reset buttons, the firmware update entity and, with an HDMI TV screen, the
    **TV display mode** select.
+
+   Supported USB accessories appear as devices connected through the proxy.
+   A duplex audio adapter has playback and input controls on the same device.
+   Audio writes require an encrypted connection. Home Assistant 2026.12.3
+   can display an unknown ESPHome switch as off while hardware is starting.
+   Wait for the device to be ready before relying on switch states.
+
+### Migrating USB devices in Home Assistant
+
+Before upgrading, record the targets of your storage automations and back
+up Home Assistant. Keep the previous firmware image for your board. After
+the proxy reconnects, open its ESPHome integration and select the drive
+by its full USB path, for example **Lexar USB Flash Drive (1-1.3)**.
+Use **USB ID** and **Drive Size** to confirm the drive.
+
+| Former proxy object ID | Replacement on the drive |
+| --- | --- |
+| `usb_storage_free` | Free Space (GB) |
+| `usb_storage_used` | Used % |
+| `usb_storage_share` | Share Active |
+
+**Data Storage Used** still measures the proxy's internal storage. Free
+Space and Used % are unknown when the drive is unmounted. Share Active
+reports whether the share is running. For a backup automation, check
+**Mounted** and **Share Active** before starting a backup.
+
+Edit affected triggers, conditions and actions. Select the new entities
+from the intended drive and check any device targets separately. Update
+dashboards and templates that use the old entity IDs. Test each automation
+and inspect its trace before removing obsolete references.
+
+A detected unplug retires the attachment. Reconnecting the same accessory
+to the same port gives it a new proxy device ID. A normal restart with
+the accessory still connected preserves that ID. An identical replacement
+on the same path while the proxy is off can inherit the old identity.
+Home Assistant may reuse a same-named entity, so verify the device,
+history and automation targets after a swap. Audio preferences, pairing,
+UART settings, drive permissions and Bluetooth roles retain their existing
+keys. Review those settings before using a replacement accessory.
+
+### Rolling back USB discovery
+
+1. Pause affected automations, stop backups and safely eject mounted drives.
+   Record the current USB paths and Tuya device and group assignments.
+2. Install the previous firmware image for the same board using the normal
+   firmware upload procedure. Keep the proxy's data partition intact.
+   A factory reset or a fresh card image can discard saved identities
+   and settings.
+3. Let ESPHome reconnect. Older firmware advertises the three original
+   proxy sensors again. Home Assistant may remove the USB devices during
+   discovery. Check the actual entity IDs and restore the old targets
+   from your notes. Check Tuya devices and groups, audio settings, serial
+   settings and share permissions before resuming automations.
+4. If you upgrade again, check each attachment and its targets again.
+   Older firmware does not track changes to the USB inventory. A saved
+   attachment can be stale if hardware changed during the rollback.
 
 ---
 
