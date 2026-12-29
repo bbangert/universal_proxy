@@ -189,6 +189,11 @@ std::string event_stats(const StatsSnapshot& s) {
         out += int_field("scaled_flips", s.scaled_flips);
         out += int_field("compact_flips", s.compact_flips);
         out += int_field("direct_frames", s.direct_frames);
+        if (!s.composite.empty()) {
+            out += str_field("composite", s.composite, 32);
+            out += bool_field("composite_trial", s.composite_trial);
+        }
+        if (s.split_frames) out += int_field("split_frames", s.split_frames);
         out += int_field("mesh_changes", s.mesh_changes);
         out += num_field("mesh_ms", s.mesh_ms, 3);
         if (s.flip_draws >= 0) out += int_field("flip_draws", s.flip_draws);

@@ -1,0 +1,7 @@
+group,preset,before_variant,before_fps,before_rung,before_mesh,before_target,before_late_pct,before_held,before_mesh_ms,before_gpu_ms,after_variant,after_fps,after_rung,after_mesh,after_target,after_late_pct,after_held,after_mesh_ms,after_gpu_ms
+reference,flexi - gone wrong [visitation 39].milk,fine_selection,120.03,816x459,48x36,120.0,0.0,1,0.852,8.4,probe_resolution,120.03,816x459,48x36,120.0,0.0,1,0.853,8.33
+warp only,Geiss - Swirlie 2.milk,fine_selection,120.0,1024x576,48x36,120.0,0.0,1,0.053,5.73,probe_resolution,120.0,1152x648,48x36,120.0,0.0,1,0.05,6.77
+blur,anglican't americouldn't - zhuGan.milk,fine_selection,59.97,768x432,48x36,60.0,0.0,1,0.04,16.53,probe_resolution,60.0,896x504,48x36,60.0,0.0,1,0.041,16.53
+equations,"Fumbling_Foo, Martin, Orb, Flexi - Star Forge v7 (HAKAN mash-up) 2-55 [mixwithv6v1bass] remade7d 1.milk",fine_selection,59.37,832x468,48x36,60.0,1.68,1,1.706,14.83,probe_resolution,59.93,1024x576,48x36,60.0,0.0,1,1.496,15.6
+composite,_Vovan + Geiss - Bass With Flover (Feedback Mix ORIG).milk,fine_selection,120.03,1024x576,48x36,120.0,0.0,1,0.66,5.1,probe_resolution,120.0,1280x720,48x36,120.0,0.0,1,0.543,6.43
+additional,LuxXx - Absinthe with MC Escher.milk,fine_selection,120.03,768x432,48x36,120.0,0.0,1,0.053,8.37,probe_resolution,120.0,704x396,48x36,120.0,0.0,1,0.045,8.37

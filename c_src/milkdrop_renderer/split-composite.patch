@@ -1,0 +1,50 @@
+--- a/src/api/include/projectM-4/render_opengl.h
++++ b/src/api/include/projectM-4/render_opengl.h
+@@ -52,7 +52,7 @@
+ /** Render once. Negative y disables direct output. When direct is false,
+  * use the returned borrowed texture or the fallback FBO if zero. */
+ PROJECTM_EXPORT uint32_t projectm_render_trial(projectm_handle instance, uint32_t fallback,
+-    uint32_t destination, int y, int* direct, double* mesh_ms, int* adaptable);
++    uint32_t destination, int y, int width, int height, int* direct, double* mesh_ms, int* adaptable);
+ 
+ #define PROJECTM_HAS_RESIZE_FEEDBACK 1
+ #define PROJECTM_HAS_NEON_MESH 1
+--- a/src/libprojectM/ProjectMCWrapper.cpp
++++ b/src/libprojectM/ProjectMCWrapper.cpp
+@@ -386,11 +386,13 @@
+ }
+ 
+ uint32_t projectm_render_trial(projectm_handle instance, uint32_t fallback,
+-    uint32_t destination, int y, int* direct, double* mesh_ms, int* adaptable)
++    uint32_t destination, int y, int width, int height, int* direct, double* mesh_ms, int* adaptable)
+ {
+     libprojectM::Renderer::FrameTrial trial{};
+     trial.destination = destination;
+     trial.y = y;
++    trial.width = width;
++    trial.height = height;
+     uint32_t texture = 0;
+     handle_to_instance(instance)->RenderFrame(fallback, &texture, &trial);
+     *direct = trial.direct;
+--- a/src/libprojectM/Renderer/RenderContext.hpp
++++ b/src/libprojectM/Renderer/RenderContext.hpp
+@@ -15,6 +15,7 @@
+ {
+     unsigned destination{};
+     int y{-1};
++    int width{}, height{};
+     bool direct{};
+     double meshMs{};
+     bool adaptable{};
+--- a/src/libprojectM/MilkdropPreset/MilkdropPreset.cpp
++++ b/src/libprojectM/MilkdropPreset/MilkdropPreset.cpp
+@@ -325,7 +325,8 @@
+     if (m_direct)
+     {
+         glBindFramebuffer(GL_FRAMEBUFFER, trial->destination);
+-        glViewport(0, trial->y, renderContext.viewportSizeX, renderContext.viewportSizeY);
++        glViewport(0, trial->y, trial->width > 0 ? trial->width : renderContext.viewportSizeX,
++                   trial->height > 0 ? trial->height : renderContext.viewportSizeY);
+     }
+     else
+     {

@@ -38,6 +38,26 @@ defmodule Mix.Tasks.Compile.MilkdropRendererTest do
       assert "-DMILKDROP_OPTIMIZED=OFF" in MilkdropRenderer.cmake_flags(:host, %{})
     end
 
+    test "only Pi 4 firmware enables precomputed texel offsets" do
+      assert "-DMILKDROP_TEXEL_OFFSETS=ON" in MilkdropRenderer.cmake_flags(:rpi4, %{})
+
+      for target <- [:rpi3, :rpi5] do
+        assert "-DMILKDROP_TEXEL_OFFSETS=OFF" in MilkdropRenderer.cmake_flags(target, %{})
+      end
+
+      refute "-DMILKDROP_TEXEL_OFFSETS=ON" in MilkdropRenderer.cmake_flags(:host, %{})
+    end
+
+    test "only Pi 4 firmware enables custom waveform anti-aliasing" do
+      assert "-DMILKDROP_LINE_AA=ON" in MilkdropRenderer.cmake_flags(:rpi4, %{})
+
+      for target <- [:rpi3, :rpi5] do
+        assert "-DMILKDROP_LINE_AA=OFF" in MilkdropRenderer.cmake_flags(target, %{})
+      end
+
+      refute "-DMILKDROP_LINE_AA=ON" in MilkdropRenderer.cmake_flags(:host, %{})
+    end
+
     test "rpi3 builds GLES 2, rpi4 and rpi5 GLES 3" do
       assert "-DMILKDROP_GLES2=ON" in MilkdropRenderer.cmake_flags(:rpi3, %{})
       assert "-DMILKDROP_GLES2=OFF" in MilkdropRenderer.cmake_flags(:rpi4, %{})

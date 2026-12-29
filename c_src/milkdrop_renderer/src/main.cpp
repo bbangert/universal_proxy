@@ -84,6 +84,8 @@ struct InFlight {
     double mesh_ms = 0;
     int mesh_width = 0;
     bool adaptable = false;
+    bool direct = false;
+    size_t composite_depth = 0;
     Resolution crop{};  // Retain the size used when rendering even if the guard steps down.
     gbm_bo* bo = nullptr;
     gbm_surface* owner = nullptr;
@@ -167,10 +169,26 @@ private:
     // Stats since the last `stats` event.
     uint32_t last_flip_draws_ = 0;
     AdaptiveMesh mesh_;
+    CompositeProbe composite_;
+    bool next_composite() const {
+        const auto rung = guard_->current().rung;
+        if (rung <= composite_.depth()) return false;
+        // Only the final viewport needs KMS scaling.
+        return kms_.can_scale(opt_.probe_feedback ? rung_size() :
+                              opt_.ladder[rung - composite_.depth() - 1]);
+    }
+    Resolution composite_size() const {
+        if (!composite_.depth()) return opt_.composite;
+        return opt_.probe_feedback ? rung_size() : opt_.ladder[guard_->current().rung - composite_.depth()];
+    }
+    Resolution feedback_size() const {
+        return opt_.probe_feedback && composite_.depth()
+            ? opt_.ladder[guard_->current().rung - composite_.depth()] : rung_size();
+    }
     bool cache_hit_ = false;
     bool mesh_after_blend_ = false;
     double mesh_total_ = 0;
-    uint64_t direct_frames_ = 0, mesh_changes_ = 0;
+    uint64_t direct_frames_ = 0, split_frames_ = 0, mesh_changes_ = 0;
     FlipSamples samples_;
     uint64_t borrowed_frames_ = 0, scaled_flips_ = 0, compact_flips_ = 0;
     int64_t stats_since_us_ = 0;
@@ -340,16 +358,16 @@ bool App::prepare() {
         fail("gl", err);
         return false;
     }
-    if (!gl_.set_internal_size(opt_.ladder[0])) {
+    if (!gl_.set_internal_size(opt_.ladder[opt_.start_rung])) {
         fail("gl", "internal framebuffer incomplete");
         return false;
     }
-    if (!vis_.create(err, opt_.feedback_options)) {
+    if (!vis_.create(err, opt_.feedback_options | (opt_.probes_enabled ? 1024u : 0u))) {
         fail("projectm", err);
         return false;
     }
     fps_ = static_cast<int>(refresh / pacer_->interval() + 0.5);
-    vis_.configure(opt_.ladder[0], opt_.mesh_width, opt_.mesh_height, fps_, opt_.blend_s);
+    vis_.configure(opt_.ladder[opt_.start_rung], opt_.mesh_width, opt_.mesh_height, fps_, opt_.blend_s);
     vis_.set_texture_dirs(texture_search_paths(opt_.pack_dir, opt_.user_dir));
     vis_.set_shader_cache_dir(opt_.pack_dir + "/shaders");
 
@@ -403,7 +421,10 @@ void App::configure_guard() {
     const double refresh = kms_.refresh_hz();
     opt_.ladder = base_ladder_;
     CostGuard::Config gcfg;
+    opt_.screen_limit = {kms_.width(), kms_.height()};
     gcfg.full_rate_rungs = opt_.configure_ladder(refresh, GLES2);
+    gcfg.start_rung = opt_.start_rung;
+    gcfg.probe_resolution = opt_.probes_enabled;
     gcfg.rungs = opt_.ladder.size();
     if (opt_.fine_selection && opt_.ladder != base_ladder_) {
         const auto fine = std::find(opt_.ladder.begin(), opt_.ladder.end(), Options::fine_size);
@@ -416,6 +437,7 @@ void App::configure_guard() {
     gcfg.refresh_hz = refresh;
     gcfg.refresh_aware = opt_.refresh_aware && opt_.interval == 0 && refresh > 1;
     gcfg.fast_selection = opt_.fast_selection;
+    gcfg.sample_gpu = opt_.sample_gpu && !opt_.headless_frames;
     gcfg.min_fps = opt_.min_fps;
     guard_ = std::make_unique<CostGuard>(gcfg);
 }
@@ -444,6 +466,7 @@ void App::set_profile(const std::string& profile) {
 }
 
 bool App::apply_level() {
+    composite_ = {};
     const int interval = guard_->current().interval;
     const Resolution size = rung_size();
     const bool changed = interval != pacer_->interval() || gl_.internal_size() != size;
@@ -851,8 +874,24 @@ bool App::render_frame(InFlight& out) {
         tone_.fill(target, PcmFeed::FRAMES, pcm_buf_.data());
     vis_.add_pcm(pcm_buf_.data(), PcmFeed::FRAMES);
 
+    if (opt_.probe_feedback && gl_.internal_size() != feedback_size()) {
+        // Keep the fallback framebuffer and projectM in sync even when a
+        // transition or loss of plane scaling interrupts a direct trial.
+        const auto size = feedback_size();
+        if (!gl_.set_internal_size(size)) {
+            fail("gl", "feedback framebuffer incomplete at " + size.str());
+            return false;
+        }
+        vis_.set_size(size);
+        if (composite_.depth()) composite_.settle_resize();
+    }
     out.crop = kms_.can_scale(gl_.internal_size()) ? gl_.internal_size() : Resolution{};
-    const bool compact = opt_.compact_scanout && out.crop.width;
+    const auto composite = composite_size();
+    out.composite_depth = composite_.depth();
+    const bool split = opt_.direct_output && composite.width && composite != gl_.internal_size() &&
+                       composite.width <= kms_.width() && composite.height <= kms_.height() &&
+                       kms_.can_scale(composite);
+    const bool compact = !split && opt_.compact_scanout && out.crop.width;
     if (!gl_.select_scanout(compact)) {
         if (!compact || !gl_.select_scanout(false)) {
             fail("gl", "cannot bind scanout surface");
@@ -870,12 +909,21 @@ bool App::render_frame(InFlight& out) {
     Visualizer::Trial trial;
     if (opt_.direct_output && (out.crop.width || gl_.internal_size() == Resolution{kms_.width(), kms_.height()}))
         trial.y = gl_.crop_y();
+    if (split) {
+        trial.y = kms_.height() - composite.height;
+        trial.composite = composite;
+    }
     const GLuint borrowed = vis_.render(gl_.internal_fbo(), vtime_, opt_.borrow_output,
                                         opt_.adaptive_mesh || opt_.direct_output ? &trial : nullptr);
     out.mesh_ms = trial.mesh_ms;
     out.mesh_width = mesh_.size().width;
     out.adaptable = trial.adaptable;
     mesh_total_ += trial.mesh_ms;
+    if (trial.direct && split) {
+        out.crop = composite;
+        ++split_frames_;
+    }
+    out.direct = trial.direct;
     if (trial.direct) ++direct_frames_;
     const bool swapped = trial.direct ? gl_.swap_direct() : gl_.present_internal(borrowed, out.crop.width != 0);
     if (borrowed) ++borrowed_frames_;
@@ -926,10 +974,20 @@ void App::on_flip(int64_t t_us) {
     }
     // No verdicts on a preset that is being replaced.
     if (current_ == nullptr || sw_.holding_frames()) return;
-    const bool steady = opt_.adaptive_mesh && front_.adaptable && front_.measurable && dt > 0 &&
+    const bool cool = last_temp_ >= 0 && last_temp_ < 76;
+    if (front_.composite_depth != composite_.depth()) return;
+    if (composite_.depth()) {
+        // Give up extra pixels before changing the accepted level or mesh.
+        const bool usable = cool && !guard_->rung_floor() && front_.measurable &&
+                            front_.direct && front_.crop == composite_size();
+        composite_.sample(dt, pacer_->period_us(), pacer_->interval(), usable, next_composite());
+        if (!composite_.depth()) guard_->resettle();
+        return;
+    }
+    const bool steady = !guard_->probing() && opt_.adaptive_mesh && front_.adaptable && front_.measurable && dt > 0 &&
                         front_.mesh_width == mesh_.size().width && vtime_ >= blend_until_;
     const bool refine = steady && opt_.refine_mesh && mesh_.wants_refinement() && !guard_->has_choice();
-    const bool time_gpu = refine || (front_.measurable && guard_->wants_gpu_sample());
+    const bool time_gpu = refine || (front_.measurable && (opt_.probes_enabled || guard_->wants_gpu_sample()));
     const double gpu_ms = time_gpu ? gl_.frame_gpu_ms(front_.gpu_ticket) : -1;
     const auto period = pacer_->period_us();
     const int interval = pacer_->interval();
@@ -946,7 +1004,19 @@ void App::on_flip(int64_t t_us) {
         return;
     }
     const int grid = opt_.adaptive_mesh && front_.adaptable ? front_.mesh_width : 0;
-    switch (guard_->on_flip(dt, front_.measurable, grid, gpu_ms, front_.mesh_ms)) {
+    const bool confirming = guard_->probing();
+    switch (guard_->on_flip(dt, front_.measurable, grid, gpu_ms, front_.mesh_ms,
+                            cool)) {
+        case CostGuard::Verdict::Accept:
+            // Allow the full-resolution controller first refusal at each size.
+            if (opt_.probe_composite && opt_.probes_enabled && !confirming && guard_->has_choice())
+                composite_.start(front_.direct && cool && !guard_->rung_floor() && next_composite());
+            break;
+        case CostGuard::Verdict::StepUp:
+            if (!apply_level()) return;
+            first_frame_ = true;
+            announce_preset("step_up", false);
+            break;
         case CostGuard::Verdict::StepDown:
             log_msg("%s: %.1f fps, stepping down to %s every %d vblanks", current_->file.c_str(),
                     guard_->last_fps(), rung_size().str().c_str(), guard_->current().interval);
@@ -1053,6 +1123,7 @@ void App::take() {
     scanout_left_.clear();
     pacer_->reset(monotonic_us());
     guard_->resettle();
+    composite_ = {};
     mesh_.reset_window();
     shown_since_us_ = monotonic_us();
     phase_ = Phase::Presenting;
@@ -1168,7 +1239,7 @@ void App::emit_stats(int64_t now) {
     s.frame_ms_max = st_render_max_;
     s.flip_ms = st_flips_ > 0 ? st_flip_ms_ / static_cast<double>(st_flips_) : 0;
     s.late = pacer_->late() - st_late_base_;
-    s.rung = rung_size().str();
+    s.rung = feedback_size().str();
     s.interval = pacer_->interval();
     s.temp_c = last_temp_;
     s.arm_mhz = read_cpu_mhz().value_or(-1);
@@ -1197,9 +1268,14 @@ void App::emit_stats(int64_t now) {
         s.cache_hit = cache_hit_;
         s.mesh = opt_.adaptive_mesh ? (mesh_after_blend_ ? "48x36" : mesh_.size().str()) : Resolution{opt_.mesh_width, opt_.mesh_height}.str();
         s.direct_frames = direct_frames_;
+        s.split_frames = split_frames_;
+        if (opt_.probe_composite) {
+            s.composite = composite_.depth() ? composite_size().str() : s.rung;
+            s.composite_trial = composite_.testing();
+        }
         s.mesh_changes = mesh_changes_;
         s.mesh_ms = st_frames_ ? mesh_total_ / st_frames_ : 0;
-        direct_frames_ = mesh_changes_ = 0;
+        direct_frames_ = split_frames_ = mesh_changes_ = 0;
         mesh_total_ = 0;
         s.refresh_hz = kms_.refresh_hz();
         s.flip_samples = samples_.us.size();
@@ -1230,7 +1306,7 @@ void App::housekeeping(int64_t now) {
             last_temp_ = *t;
             switch (thermal_.update(static_cast<double>(now) / 1e6, *t)) {
                 case ThermalGuard::Action::DropRung: {
-                    const bool changed = guard_->set_rung_floor(guard_->rung_floor() + 1);
+                    const bool changed = guard_->set_rung_floor(std::max(opt_.start_rung, guard_->rung_floor()) + 1);
                     thermal_max_area_ = opt_.ladder[guard_->rung_floor()].area();
                     if (changed) {
                         if (!apply_level()) break;

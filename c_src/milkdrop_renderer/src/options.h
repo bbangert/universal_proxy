@@ -88,6 +88,13 @@ struct Options {
     bool fast_selection = false;
     bool intermediate_size = false;
     static constexpr Resolution fine_size{816, 459};
+    bool probe_feedback = false;
+    bool probe_composite = false;
+    bool probe_resolution = false;
+    bool probes_enabled = false;  // resolved for the active ladder
+    size_t start_rung = 0;
+    Resolution composite{};
+    Resolution screen_limit{1920, 1080};
     bool fine_selection = false;
     bool predictive_selection = false;
     bool sample_gpu = false;

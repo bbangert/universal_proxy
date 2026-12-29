@@ -72,6 +72,7 @@ public:
         uint32_t destination = 0;
         int direct = 0, adaptable = 0;
         double mesh_ms = 0;
+        Resolution composite{};
     };
     void set_mesh(Resolution size);
     uint32_t render(uint32_t fbo, double time_s, bool borrow = false, Trial* trial = nullptr);

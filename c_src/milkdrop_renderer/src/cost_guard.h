@@ -43,6 +43,24 @@ struct GuardLevel {
     double min_fps = 19.0;  // the floor a window must reach at this level
 };
 
+// Distance above a confirmed feedback rung. Only direct frames at this
+// distance count, so a queued frame cannot confirm a new viewport.
+class CompositeProbe {
+public:
+    size_t depth() const { return depth_; }
+    bool testing() const { return testing_; }
+    void settle_resize() { settle_ = 5; }
+    void start(bool eligible);
+    void sample(int64_t dt, int64_t period, int interval, bool usable, bool can_grow);
+
+private:
+    int settle_ = 0;
+    size_t depth_ = 0;
+    bool testing_ = false, blocked_ = false;
+    int64_t elapsed_ = 0;
+    int frames_ = 0, late_ = 0;
+};
+
 class CostGuard {
 public:
     struct Config {
@@ -54,12 +72,15 @@ public:
         int window_frames = 60;  // default verdict or early full-rate rejection
         size_t full_rate_rungs = 1;  // try these sizes before half refresh
         std::vector<long> pixels;  // per rung, empty disables prediction
+        size_t start_rung = 0;  // higher resolutions are probe-only
+        bool probe_resolution = false;
+        bool sample_gpu = false;
         size_t fine_rung = 0;  // optional intermediate size, zero disables
         bool fast_selection = false;  // early rejection of sustained overload
         bool refresh_aware = false;  // require sustained cadence while alternatives remain
     };
 
-    enum class Verdict { None, Accept, StepDown, Skip };
+    enum class Verdict { None, Accept, StepUp, StepDown, Skip };
 
     explicit CostGuard(Config config);
 
@@ -75,7 +96,8 @@ public:
     // verdict refers to the current preset: StepDown means level() moved
     // to a lower level (re-render at it), Skip means no level holds.
     Verdict on_flip(int64_t interval_us, bool measurable, int mesh_width = 0,
-                    double gpu_ms = -1, double mesh_ms = 0);
+                    double gpu_ms = -1, double mesh_ms = 0, bool cool = true);
+    bool probing() const { return probing_; }
 
     // A grid is valid only together with its accepted level. Zero means
     // use the normal starting grid. This map lives only in this renderer.
@@ -98,8 +120,10 @@ public:
         std::string file;
         size_t level = 0;
         bool detached = false;
+        size_t blocked = 0;
     };
-    Run run() const { return {file_, level_, detached_}; }
+    // Resume a failed preset switch at the confirmed size, never mid-probe.
+    Run run() const { return {file_, probing_ ? level_ + 1 : level_, detached_, blocked_}; }
     // Measures `run` again from a settle period, at its level (never above
     // the thermal floor).
     void resume(const Run& run);
@@ -149,6 +173,10 @@ private:
     double last_fps_ = -1;
     int64_t elapsed_us_ = 0;
     size_t late_ = 0;
+    bool probing_ = false;
+    size_t blocked_ = 0;  // do not retry a failed size during this activation
+    double probe_gpu_ = 0;
+    int probe_samples_ = 0;
     int dense_samples_ = 0;
     int streak_ = 0;  // positive for passing windows, negative for misses
     bool overloaded(int64_t period_us) const;

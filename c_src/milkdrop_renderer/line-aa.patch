@@ -1,0 +1,141 @@
+--- a/src/libprojectM/MilkdropPreset/CustomWaveform.cpp
++++ b/src/libprojectM/MilkdropPreset/CustomWaveform.cpp
+@@ -191,6 +191,13 @@
+         Renderer::BlendMode::Set(true, Renderer::BlendMode::Function::SourceAlpha, Renderer::BlendMode::Function::OneMinusSourceAlpha);
+     }
+ 
++    if (!m_useDots && DrawAntialiased())
++    {
++        Renderer::Shader::Unbind();
++        Renderer::BlendMode::SetBlendActive(false);
++        return;
++    }
++
+     auto shader = m_presetState.untexturedShader.lock();
+     shader->Bind();
+     shader->SetUniformMat4x4("vertex_transformation", PresetState::orthogonalProjection);
+@@ -245,6 +252,102 @@
+     m_mesh.Unbind();
+     Renderer::Shader::Unbind();
+     Renderer::BlendMode::SetBlendActive(false);
++}
++
++// Expand the smoothed centerline in feedback pixels. Adjacent segments
++// share a pair of vertices so additive blending does not double each join.
++bool CustomWaveform::DrawAntialiased()
++{
++    if (!m_lineAttempted)
++    {
++        m_lineAttempted = true;
++        auto shader = std::make_unique<Renderer::Shader>();
++        try
++        {
++            shader->CompileProgram(R"(#version 300 es
++layout(location=0) in vec2 position;
++layout(location=1) in vec4 color;
++layout(location=2) in vec2 edge;
++uniform mat4 projection;
++out mediump vec4 tint;
++out highp vec2 distanceWidth;
++void main() {
++    gl_Position = projection * vec4(position, 0.0, 1.0);
++    tint = color;
++    distanceWidth = edge;
++}
++)", R"(#version 300 es
++precision highp float;
++in mediump vec4 tint;
++in highp vec2 distanceWidth;
++out vec4 result;
++void main() {
++    float coverage = clamp(distanceWidth.y + 0.5 - abs(distanceWidth.x), 0.0, 1.0);
++    result = vec4(tint.rgb, tint.a * coverage);
++}
++)", true);
++        }
++        catch (const Renderer::ShaderException&)
++        {
++            return false;
++        }
++        m_lineShader = std::move(shader);
++        m_strip = std::make_unique<Renderer::Mesh>(Renderer::VertexBufferUsage::StreamDraw, true, true);
++        m_strip->SetRenderPrimitiveType(Renderer::Mesh::PrimitiveType::TriangleStrip);
++    }
++    if (!m_lineShader) return false;
++
++    const float w = m_presetState.renderContext.viewportSizeX;
++    const float h = m_presetState.renderContext.viewportSizeY;
++    const float halfWidth = m_drawThick ? 1.0f : 0.5f;
++    const float radius = halfWidth + 0.5f;
++    const auto count = m_mesh.Indices().Size();
++    auto& strip = *m_strip;
++    if (strip.VertexCount() != count * 2)
++    {
++        strip.SetVertexCount(count * 2);
++        strip.Indices().Resize(count * 2);
++        strip.Indices().MakeContinuous();
++    }
++    const auto& points = m_mesh.Vertices();
++    glm::vec2 previous(0.0f);
++    for (size_t i = 0; i < count; ++i)
++    {
++        const auto& point = points[i];
++        glm::vec2 next = previous;
++        if (i + 1 < count)
++        {
++            const auto& end = points[i + 1];
++            const glm::vec2 delta((end.X() - point.X()) * w, (end.Y() - point.Y()) * h);
++            const float squared = glm::dot(delta, delta);
++            if (!std::isfinite(squared)) return false;
++            if (squared > 1e-8f) next = glm::vec2(-delta.y, delta.x) / std::sqrt(squared);
++        }
++        if (i == 0) previous = next;
++        // Limit the miter at hairpins and collapse exact reversals.
++        const auto offset = (previous + next) * (radius / std::max(0.5f, 1.0f + glm::dot(previous, next)));
++        previous = next;
++        auto color = m_mesh.Colors()[i];
++        if (m_drawThick && !m_additive) color.SetA(color.A() * (2.0f - color.A()));
++        for (unsigned side = 0; side < 2; ++side)
++        {
++            const float sign = side ? 1.0f : -1.0f;
++            const auto index = 2 * i + side;
++            strip.Vertices()[index] = Renderer::Point(point.X() + sign * offset.x * 2 / w,
++                                                       point.Y() + sign * offset.y * 2 / h);
++            strip.Colors()[index] = color;
++            strip.UVs()[index] = Renderer::TextureUV(sign * radius, halfWidth);
++        }
++    }
++    m_lineShader->Bind();
++    m_lineShader->SetUniformMat4x4("projection", PresetState::orthogonalProjection);
++    strip.Update();
++    strip.Draw();
++    // Two passes across a two-pixel core approximate the four additive
++    // strokes without clamping doubled source colors on normalized targets.
++    if (m_drawThick && m_additive) strip.Draw();
++    strip.Unbind();
++    return true;
+ }
+ 
+ void CustomWaveform::LoadPerFrameEvaluationVariables(const PerFrameContext& presetPerFrameContext)
+--- a/src/libprojectM/MilkdropPreset/CustomWaveform.hpp
++++ b/src/libprojectM/MilkdropPreset/CustomWaveform.hpp
+@@ -7,6 +7,8 @@
+ #include <Renderer/Mesh.hpp>
+ #include <Renderer/Point.hpp>
+ 
++#include <memory>
++#include <Renderer/Shader.hpp>
+ #include <vector>
+ 
+ namespace libprojectM {
+@@ -97,6 +99,10 @@
+     WaveformPerFrameContext m_perFrameContext; //!< Holds the code execution context for per-frame expressions
+     WaveformPerPointContext m_perPointContext; //!< Holds the code execution context for per-point expressions
+ 
++    bool DrawAntialiased();
++    bool m_lineAttempted{false};
++    std::unique_ptr<Renderer::Shader> m_lineShader;
++    std::unique_ptr<Renderer::Mesh> m_strip;
+     Renderer::Mesh m_mesh; //!< Points in this waveform.
+ 
+     friend class WaveformPerFrameContext;

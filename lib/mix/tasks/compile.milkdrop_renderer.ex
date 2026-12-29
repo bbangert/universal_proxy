@@ -93,7 +93,14 @@ defmodule Mix.Tasks.Compile.MilkdropRenderer do
         ["-DMILKDROP_CORE_ONLY=ON"]
       else
         gles2 = if target in @gles2_targets, do: "ON", else: "OFF"
-        ["-DMILKDROP_CORE_ONLY=OFF", "-DMILKDROP_GLES2=#{gles2}"]
+        pi4_features = if target == :rpi4, do: "ON", else: "OFF"
+
+        [
+          "-DMILKDROP_CORE_ONLY=OFF",
+          "-DMILKDROP_GLES2=#{gles2}",
+          "-DMILKDROP_TEXEL_OFFSETS=#{pi4_features}",
+          "-DMILKDROP_LINE_AA=#{pi4_features}"
+        ]
       end
 
     source_flags =

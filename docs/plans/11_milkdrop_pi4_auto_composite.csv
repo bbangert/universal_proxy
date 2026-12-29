@@ -1,0 +1,59 @@
+preset,variant,feedback,composite,mesh,target,fps,late_pct,held,frames,peak_c,observed_trials
+flexi - gone wrong [visitation 39].milk,control,816x459,816x459,48x36,120.0,119.3,0.697,1,717,74.5,
+flexi - gone wrong [visitation 39].milk,auto,816x459,896x504,48x36,120.0,120.033,0.0,1,722,74.5,832x468 896x504 960x540
+Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,control,1024x576,1024x576,48x36,120.0,120.0,0.0,1,721,74.5,
+Aderrasi - Airhandler (Kali Mix) - Painterly (Geiss composite mix).milk,auto,1024x576,1600x900,48x36,120.0,120.033,0.0,1,722,73.5,1152x648 1280x720 1440x810 1600x900
+Stahlregen & geiss + rovastar + flexi - Altar to a Shadow Eminence (Coffee and distortions).milk,control,768x432,768x432,48x36,120.0,119.833,0.139,1,720,73.5,
+Stahlregen & geiss + rovastar + flexi - Altar to a Shadow Eminence (Coffee and distortions).milk,auto,768x432,832x468,48x36,120.0,119.467,0.418,1,718,73.5,816x459 832x468
+Cope-WIP - Strange Attractor 2 hack spoz.milk,control,832x468,832x468,48x36,60.0,60.0,0.0,1,361,73.0,
+Cope-WIP - Strange Attractor 2 hack spoz.milk,auto,832x468,1152x648,48x36,60.0,60.033,0.277,1,361,73.5,896x504 960x540 1024x576 1152x648
+Geiss - Rose 4 Shifted Tiles.milk,control,1024x576,1024x576,48x36,120.0,119.967,0.0,1,721,72.1,
+Geiss - Rose 4 Shifted Tiles.milk,auto,1024x576,1024x576,48x36,120.0,120.0,0.0,1,721,73.0,
+"Fumbling_Foo, Martin, Orb, Flexi - Star Forge v7 (HAKAN mash-up) 2-55 [mixwithv6v1bass] remade7d [[pixel theme]] 0-4 v1 {storm of pixels}.milk",control,768x432,768x432,48x36,60.0,59.933,0.0,1,360,73.0,
+"Fumbling_Foo, Martin, Orb, Flexi - Star Forge v7 (HAKAN mash-up) 2-55 [mixwithv6v1bass] remade7d [[pixel theme]] 0-4 v1 {storm of pixels}.milk",auto,768x432,768x432,48x36,60.0,60.0,0.0,1,361,73.0,
+Eo.S. - pulsecube f demon - mash0000 - yakuza gut cake.milk,control,768x432,768x432,48x36,120.0,120.033,0.0,1,722,73.0,
+Eo.S. - pulsecube f demon - mash0000 - yakuza gut cake.milk,auto,768x432,1152x648,48x36,120.0,119.2,0.697,1,717,73.5,816x459 832x468 896x504 960x540 1024x576 1152x648
+"suksma - g-martin m-m w-!mu$ wp-m c-m - getting beat isn't embarrassing, it's no one cares.milk",control,896x504,896x504,48x36,60.0,60.1,0.0,1,361,73.5,
+"suksma - g-martin m-m w-!mu$ wp-m c-m - getting beat isn't embarrassing, it's no one cares.milk",auto,896x504,1024x576,48x36,60.0,59.733,0.836,1,359,73.0,960x540 1024x576
+flexi - fractal descent.milk,control,896x504,896x504,48x36,60.0,59.767,0.833,1,360,72.5,
+flexi - fractal descent.milk,auto,896x504,960x540,48x36,60.0,59.633,0.836,1,359,72.5,960x540
+suksma - fickle will - dive - fed shd.milk,control,704x396,704x396,32x24,120.0,120.0,0.0,1,721,73.5,
+suksma - fickle will - dive - fed shd.milk,auto,704x396,704x396,32x24,120.0,120.0,0.0,1,721,73.5,768x432
+suksma - barium titanate.milk,control,704x396,704x396,48x36,60.0,60.0,0.0,1,361,72.1,
+suksma - barium titanate.milk,auto,704x396,704x396,48x36,60.0,60.1,0.0,1,361,73.5,
+martin - violet flash.milk,control,832x468,832x468,48x36,60.0,59.933,0.278,1,360,73.0,
+martin - violet flash.milk,auto,832x468,1024x576,48x36,60.0,59.8,0.278,1,360,72.5,896x504 960x540 1024x576 1152x648
+"Hexcollie, Bdrv, Geiss, Flexi n Aderrasi - Slime Slide - mash0000 - holster your salad shot.milk",control,1024x576,1024x576,32x24,120.0,119.967,0.0,1,721,72.1,
+"Hexcollie, Bdrv, Geiss, Flexi n Aderrasi - Slime Slide - mash0000 - holster your salad shot.milk",auto,1024x576,1440x810,32x24,120.0,119.967,0.0,1,721,72.5,1152x648 1280x720 1440x810 1600x900
+_Mig_Oscilloscope022 b.milk,control,832x468,832x468,48x36,120.0,119.867,0.139,1,721,72.5,
+_Mig_Oscilloscope022 b.milk,auto,832x468,896x504,48x36,120.0,119.867,0.139,1,721,72.5,896x504
+Geiss - Swirlie 2.milk,control,1152x648,1152x648,48x36,120.0,119.967,0.0,1,721,72.1,
+Geiss - Swirlie 2.milk,auto,1152x648,1600x900,48x36,120.0,120.033,0.0,1,722,71.6,1280x720 1440x810 1600x900
+start from a cat head.milk,control,768x432,768x432,48x36,60.0,60.0,0.0,1,361,72.1,
+start from a cat head.milk,auto,768x432,896x504,48x36,60.0,59.933,0.278,1,360,72.1,816x459 832x468 896x504 960x540
+suksma - ed geining hateops - squeakers.milk,control,768x432,768x432,48x36,60.0,60.033,0.277,1,361,72.1,
+suksma - ed geining hateops - squeakers.milk,auto,768x432,960x540,48x36,60.0,59.833,0.556,1,360,72.5,816x459 832x468 896x504 960x540
+Milkdrop Mashup Masters ADAMFX 2 raron + flexi + ORB 2 - inf fin bnd.milk,control,896x504,896x504,48x36,60.0,59.9,0.278,1,360,72.5,
+Milkdrop Mashup Masters ADAMFX 2 raron + flexi + ORB 2 - inf fin bnd.milk,auto,896x504,896x504,48x36,60.0,59.7,1.393,1,359,72.1,
+anglican't americouldn't - zhuGan.milk,control,832x468,832x468,48x36,60.0,60.0,0.0,1,361,74.0,
+anglican't americouldn't - zhuGan.milk,auto,832x468,1280x720,48x36,60.0,59.733,0.836,1,359,73.5,896x504 960x540 1024x576 1152x648 1280x720
+"Fumbling_Foo, Martin, Orb, Flexi - Star Forge v7 (HAKAN mash-up) 2-55 [mixwithv6v1bass] remade7d 1.milk",control,960x540,960x540,48x36,60.0,59.333,1.966,1,356,73.5,
+"Fumbling_Foo, Martin, Orb, Flexi - Star Forge v7 (HAKAN mash-up) 2-55 [mixwithv6v1bass] remade7d 1.milk",auto,832x468,1280x720,48x36,60.0,59.933,0.278,1,360,73.5,896x504 960x540 1024x576 1152x648 1280x720
+_Mig_304 - geiss remix 2.milk,control,1024x576,1024x576,48x36,120.0,120.0,0.0,1,721,72.5,
+_Mig_304 - geiss remix 2.milk,auto,1024x576,1280x720,48x36,120.0,120.033,0.0,1,722,72.1,1152x648 1280x720 1440x810
+suksma - grainery clock mortis.milk,control,768x432,768x432,48x36,60.0,60.1,0.0,1,362,72.1,
+suksma - grainery clock mortis.milk,auto,768x432,960x540,48x36,60.0,59.9,0.278,1,360,72.1,816x459 832x468 896x504 960x540
+$$$ Royal - Mashup (127).milk,control,768x432,768x432,48x36,120.0,119.8,0.139,1,720,72.1,
+$$$ Royal - Mashup (127).milk,auto,768x432,960x540,48x36,120.0,119.467,0.418,1,718,72.5,816x459 832x468 896x504 960x540 1024x576
+EVET - 3D Paint Splashes.milk,control,1152x648,1152x648,48x36,120.0,120.033,0.0,1,722,71.6,
+EVET - 3D Paint Splashes.milk,auto,1024x576,1600x900,48x36,120.0,120.033,0.0,1,722,72.1,1152x648 1280x720 1440x810 1600x900
+_Vovan + Geiss - Bass With Flover (Feedback Mix ORIG).milk,control,1280x720,1280x720,48x36,120.0,119.833,0.139,1,720,71.6,
+_Vovan + Geiss - Bass With Flover (Feedback Mix ORIG).milk,auto,1440x810,1600x900,48x36,120.0,119.967,0.0,1,721,72.1,1600x900
+007.milk,control,480x270,480x270,48x36,60.0,59.967,0.0,1,360,71.6,
+007.milk,auto,480x270,816x459,48x36,60.0,59.867,0.556,1,360,72.5,640x360 704x396 768x432 816x459
+LuxXx - Absinthe with MC Escher.milk,control,768x432,768x432,48x36,120.0,119.967,0.0,1,721,72.1,
+LuxXx - Absinthe with MC Escher.milk,auto,768x432,768x432,48x36,120.0,120.0,0.0,1,721,71.6,816x459
+_Mig_304 - geiss remix.milk,control,896x504,896x504,48x36,120.0,118.7,1.122,1,713,72.5,
+_Mig_304 - geiss remix.milk,auto,896x504,896x504,48x36,120.0,119.867,0.139,1,721,72.5,960x540
+shifter + Geiss - molten glass wrap.milk,control,1024x576,1024x576,48x36,120.0,120.0,0.0,1,721,72.5,
+shifter + Geiss - molten glass wrap.milk,auto,1024x576,1440x810,48x36,120.0,119.533,0.417,1,719,72.5,1152x648 1280x720 1440x810

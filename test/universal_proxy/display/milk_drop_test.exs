@@ -84,8 +84,8 @@ defmodule UniversalProxy.Display.MilkDropTest do
     end
   end
 
-  test "only Pi 4 defaults to fine resolution selection with NEON" do
-    assert MilkDrop.default_pipeline(:rpi4) == :fine_selection
+  test "only Pi 4 defaults to feedback and composite probing with NEON" do
+    assert MilkDrop.default_pipeline(:rpi4) == :probe_composite
 
     for target <- [:rpi3, :rpi5] do
       assert MilkDrop.default_pipeline(target) == :mesh_arithmetic
@@ -171,7 +171,19 @@ defmodule UniversalProxy.Display.MilkDropTest do
                  ["--predictive-selection" | intermediate]
 
         assert MilkDrop.args(Map.put(opts, :benchmark, MilkDrop.default_pipeline(:rpi4))) ==
+                 [
+                   "--probe-composite"
+                   | MilkDrop.args(Map.put(opts, :benchmark, :probe_resolution))
+                 ]
+
+        assert MilkDrop.args(Map.put(opts, :benchmark, :fine_selection)) ==
                  ["--fine-selection" | MilkDrop.args(Map.put(opts, :benchmark, :neon_mesh))]
+
+        assert MilkDrop.args(Map.put(opts, :benchmark, :probe_resolution)) ==
+                 [
+                   "--probe-resolution"
+                   | MilkDrop.args(Map.put(opts, :benchmark, :fine_selection))
+                 ]
 
         assert MilkDrop.args(Map.put(opts, :benchmark, :classic_direct)) ==
                  List.replace_at(["--predictive-selection" | intermediate], 4, "511")

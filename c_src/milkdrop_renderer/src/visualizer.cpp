@@ -68,6 +68,12 @@ uint32_t Visualizer::flip_draws() const {
 }
 
 bool Visualizer::create(std::string& err, unsigned feedback_options) {
+#ifndef PROJECTM_HAS_RESIZE_FEEDBACK
+    if (feedback_options & 1024) {
+        err = "resolution probes require the projectM resize-feedback patch";
+        return false;
+    }
+#endif
 #ifndef PROJECTM_HAS_NEON_MESH
     if (feedback_options & 512) {
         err = "feedback bit 512 requires the projectM neon-mesh patch";
@@ -195,6 +201,7 @@ uint32_t Visualizer::render(uint32_t fbo, double time_s, bool borrow, Trial* tri
     projectm_set_frame_time(pm_, time_s);
 #ifdef PROJECTM_HAS_DIRECT_OUTPUT
     if (trial) return projectm_render_trial(pm_, fbo, trial->destination, trial->y,
+                                           trial->composite.width, trial->composite.height,
                                            &trial->direct, &trial->mesh_ms, &trial->adaptable);
 #else
     (void)trial;

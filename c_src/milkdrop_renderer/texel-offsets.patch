@@ -1,0 +1,99 @@
+--- a/src/libprojectM/MilkdropPreset/MilkdropShader.cpp
++++ b/src/libprojectM/MilkdropPreset/MilkdropShader.cpp
+@@ -185,6 +185,12 @@
+                                       blurMin[2],
+                                       blurMin[0],
+                                       blurMax[0]});
++    if (m_texelOffsets)
++    {
++        const float x = 1.0f / static_cast<float>(presetState.renderContext.viewportSizeX);
++        const float y = 1.0f / static_cast<float>(presetState.renderContext.viewportSizeY);
++        m_shader.SetUniformFloat4("pmTexelOffsets", {4 * x, 4 * y, 12 * x, 12 * y});
++    }
+     m_shader.SetUniformFloat4("_c7", {presetState.renderContext.viewportSizeX,
+                                       presetState.renderContext.viewportSizeY,
+                                       1.0f / static_cast<float>(presetState.renderContext.viewportSizeX),
+@@ -398,6 +404,42 @@
+     return static_cast<BlurTexture::BlurLevel>(m_samplers.blurLevel);
+ }
+ 
++// Hoist only known, positive multiples of the feedback texel size.
++// Match the pinned translator's spelling. Leave dynamic distances alone.
++static bool FoldTexelOffsets(std::string& source)
++{
++    const auto body = source.find("void PS(");
++    if (body == std::string::npos || source.find("pmTexelOffsets") != std::string::npos ||
++        source.find("uniform vec4 _c7;") == std::string::npos)
++        return false;
++
++    bool changed = false;
++    const auto fold = [&](const std::string& scale, const std::string& components) {
++        const std::string expression = "mult0((_c7).zw,vec2 (" + scale + "))";
++        const std::string offset = "pmTexelOffsets." + components;
++        auto pos = body;
++        while ((pos = source.find(expression, pos)) != std::string::npos)
++        {
++            source.replace(pos, expression.size(), offset);
++            pos += offset.size();
++            changed = true;
++        }
++    };
++    // Accept a local constant only when its declaration and this one
++    // read account for every occurrence, excluding reassignment/shadowing.
++    const auto declaration = source.find("float pixelDistance = float( 4 );", body);
++    const auto use = source.find("mult0((_c7).zw,vec2 (pixelDistance))", declaration);
++    if (use != std::string::npos && source.find("pixelDistance") == declaration + 6 &&
++        source.find("pixelDistance", declaration + 7) == source.find("pixelDistance", use) &&
++        source.find("pixelDistance", source.find("pixelDistance", use) + 1) == std::string::npos)
++        fold("pixelDistance", "xy");
++    fold("4", "xy");
++    fold("12", "zw");
++    if (changed)
++        source.insert(body, "uniform vec4 pmTexelOffsets;\n");
++    return changed;
++}
++
+ // Transform the final GLSL in memory, including cached translations.
+ // Only change direct, filtered reads of main. Preserve arbitrary UV
+ // arithmetic, other textures, blur and the motion-vector coordinates.
+@@ -496,11 +538,30 @@
+         std::none_of(m_mainTextureDescriptors.begin(), m_mainTextureDescriptors.end(), pointSampled) &&
+         std::none_of(m_textureSamplerDescriptors.begin(), m_textureSamplerDescriptors.end(), pointSampled);
+     m_samplesNative = false;
++    m_texelOffsets = false;
+     if (presetState.renderContext.foldFlips)
+     {
+         auto native = glsl;
+         if (FoldMainSamples(native, m_samplers.names))
+         {
++            if (native.find("mult0((_c7).zw,vec2 (") != std::string::npos)
++            {
++                auto offsets = native;
++                if (FoldTexelOffsets(offsets))
++                {
++                    try
++                    {
++                        m_shader.CompileProgram(vertex, offsets, true);
++                        m_samplesNative = true;
++                        m_texelOffsets = true;
++                        return;
++                    }
++                    catch (const Renderer::ShaderException&)
++                    {
++                        // Retry the usual folded variant without the extra uniform.
++                    }
++                }
++            }
+             try
+             {
+                 m_shader.CompileProgram(vertex, native, true);
+--- a/src/libprojectM/MilkdropPreset/MilkdropShader.hpp
++++ b/src/libprojectM/MilkdropPreset/MilkdropShader.hpp
+@@ -143,6 +143,7 @@
+     bool m_supportsDirectOutput{false};
+     bool m_writesAllPixels{false};
+     bool m_samplesNative{false};
++    bool m_texelOffsets{false};
+     bool m_loadedFromCache{false};             //!< True if the GLSL code came from the shader cache.
+ 
+     PresetShaderTranslator::SamplerReferences m_samplers;                      //!< All sampler names referenced in the shader code and the blur level.
