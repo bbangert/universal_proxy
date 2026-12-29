@@ -1670,8 +1670,8 @@ across all 29 presets with the six experiments combined was zero.
 
 The optional GLES3 `MILKDROP_LINE_AA` build expands custom waveform
 lines into connected strips and computes fractional edge coverage in
-the fragment shader before the next frame reads feedback. Pi 4 firmware
-enables it in both profiles. Pi 3 and Pi 5 retain projectM lines.
+the fragment shader before the next frame reads feedback. All boards
+use the original projectM lines in both firmware profiles.
 Both Pi 4 test builds included precomputed texel offsets.
 
 [HDMI measurements](11_milkdrop_pi4_line_aa_hdmi.csv) used the Pi 4,
@@ -1695,6 +1695,8 @@ decay equation intact, but the change in coverage propagates through
 feedback. In three live HDMI A/B cycles on Gone Wrong, the viewer
 preferred the anti-aliased curves and trails. The on-screen labels
 reduced both paths to about 100 fps during that comparison.
+A repeat HDMI comparison on Gone Wrong confirmed that the extra brightness
+was distracting, so Pi 4 firmware now leaves anti-aliasing off.
 
 All 170 frames across the 17 presets without custom lines matched.
 Each of the 12 line presets changed at least once. The instrumented

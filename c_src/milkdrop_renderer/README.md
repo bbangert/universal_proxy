@@ -1112,8 +1112,9 @@ uniform in both stages and checks that a mutable distance stays in GLSL.
 
 ### Anti-aliased custom waveforms
 
-Pi 4 firmware enables line anti-aliasing in Performance and Quality.
-Pi 3 and Pi 5 leave it off. Standalone optimized GLES3 builds opt in with
+Firmware disables line anti-aliasing on all boards in both profiles. The
+extra coverage made Gone Wrong’s trails too bright during HDMI testing.
+Standalone optimized GLES3 builds can opt in with
 `-DMILKDROP_LINE_AA=ON`. Keep `-DMILKDROP_TEXEL_OFFSETS=ON` on both
 sides of a Pi 4 comparison. Anti-aliasing affects
 custom waveform lines drawn into feedback. Dots, built-in waves, shapes
