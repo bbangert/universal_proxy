@@ -72,7 +72,7 @@ endif()
 # CMakeCache.txt. For scratch builds against a local checkout set
 # MILKDROP_PROJECTM_SOURCE_DIR (the mix compiler forwards it as
 # FETCHCONTENT_SOURCE_DIR_PROJECTM).
-set(PROJECTM_REF "71aab770417692bd5f29917015ad3223ee319aea" # pi/render-optimizations
+set(PROJECTM_REF "52d8cecbcdeb9bcb1206ac69930c4d2c653688f1" # pi/render-optimizations
     CACHE STRING "projectM fork commit SHA to pin" FORCE)
 
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
