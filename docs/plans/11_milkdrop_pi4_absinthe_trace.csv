@@ -1,0 +1,9 @@
+run,configuration,settling_late,dense_late,normal_late,dense_valid_samples,settled_size
+1,control,0,6,1,29,768x432
+2,full,0,7,1,29,704x396
+3,feedback,0,7,0,29,768x432
+4,ladder,0,8,0,29,704x396
+5,ladder,0,6,1,29,768x432
+6,feedback,0,7,0,29,768x432
+7,full,0,8,0,29,704x396
+8,control,0,8,0,29,704x396

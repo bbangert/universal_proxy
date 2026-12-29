@@ -17,7 +17,7 @@ const char* const USAGE =
     "          [--av-offset-ms N] [--master-timeout-ms N] [--mesh WxH] [--stats-s N]\n"
     "  check:  [--headless-frames N]  (off-screen on --card, e.g. /dev/dri/renderD128)\n"
     "          [--simulate-kms]       (take/flips/release simulated on --card, a render node)\n"
-    "          [--benchmark] [--borrow-output] [--feedback-options N] [--plane-scale] [--compact-scanout] [--direct-output] [--adaptive-mesh] [--refine-mesh] [--high-refresh] [--refresh-aware] [--fast-selection] [--predictive-selection] [--sample-gpu] [--intermediate-size] [--fine-selection] [--profile performance|quality]\n"
+    "          [--benchmark] [--borrow-output] [--feedback-options N] [--plane-scale] [--compact-scanout] [--direct-output] [--composite-size WxH] [--adaptive-mesh] [--refine-mesh] [--high-refresh] [--refresh-aware] [--fast-selection] [--predictive-selection] [--sample-gpu] [--intermediate-size] [--fine-selection] [--probe-resolution] [--probe-composite] [--probe-feedback] [--profile performance|quality]\n"
     "          [--test-tone]          (a synthetic beat while the ring has no audio)\n";
 
 namespace {
@@ -126,6 +126,18 @@ bool parse_options(const std::vector<std::string>& args, Options& out, std::stri
         long long n = 0;
         if (a == "--high-frequency") {
             out.high_frequency = true;
+            continue;
+        }
+        if (a == "--probe-feedback") {
+            out.probe_feedback = true;
+            continue;
+        }
+        if (a == "--probe-composite") {
+            out.probe_composite = true;
+            continue;
+        }
+        if (a == "--probe-resolution") {
+            out.probe_resolution = true;
             continue;
         }
         if (a == "--fine-selection") {
@@ -284,6 +296,13 @@ bool parse_options(const std::vector<std::string>& args, Options& out, std::stri
                 return false;
             }
             out.master_timeout_ms = static_cast<int>(n);
+        } else if (a == "--composite-size") {
+            auto size = parse_resolution(v);
+            if (!size) {
+                error = "bad --composite-size";
+                return false;
+            }
+            out.composite = *size;
         } else if (a == "--mesh") {
             auto r = parse_resolution(v);
             if (!r || r->width > 512 || r->height > 512) {
@@ -314,6 +333,21 @@ bool parse_options(const std::vector<std::string>& args, Options& out, std::stri
         error = "missing required option";
         return false;
     }
+    if (out.probe_feedback && !out.probe_composite) {
+        error = "--probe-feedback requires --probe-composite";
+        return false;
+    }
+    if (out.probe_composite && (!out.direct_output || !out.probe_resolution || out.interval ||
+        !out.refresh_aware || !out.predictive_selection || !out.intermediate_size || out.profile.empty())) {
+        error = "--probe-composite requires direct output and adaptive profile resolution probing";
+        return false;
+    }
+    if (out.composite.width && (!out.direct_output || out.ladder.size() != 1 || !out.interval ||
+        out.composite.width <= out.ladder.front().width || out.composite.height <= out.ladder.front().height ||
+        out.composite.width * out.ladder.front().height != out.composite.height * out.ladder.front().width)) {
+        error = "--composite-size requires direct output, explicit interval and one smaller same-aspect ladder size";
+        return false;
+    }
     if (out.adaptive_mesh && have_mesh) {
         error = "--adaptive-mesh and --mesh are exclusive";
         return false;
@@ -334,6 +368,8 @@ int Options::start_interval(double refresh, bool gles2) const {
 }
 
 std::size_t Options::configure_ladder(double refresh, bool gles2) {
+    start_rung = 0;
+    probes_enabled = false;
     if (!high_refresh || gles2 || interval != 0) return 1;
     const bool pi4 = ladder == std::vector<Resolution>{{960, 540}, {640, 360}, {480, 270}};
     if (profile.empty()) {
@@ -355,6 +391,17 @@ std::size_t Options::configure_ladder(double refresh, bool gles2) {
         }
         if (pi4 && profile == "quality") ladder.insert(ladder.begin(), Resolution{1280, 720});
     }
+    probes_enabled = pi4 && intermediate_size && probe_resolution && predictive_selection;
+    if (probes_enabled) {
+        // Preserve the cold-start size. Larger rungs are reached only by
+        // probing or by restoring a previously verified RAM entry.
+        if (profile == "quality") ladder.erase(ladder.begin());
+        for (Resolution size : {Resolution{1152, 648}, {1280, 720}, {1440, 810}, {1600, 900}, {1920, 1080}}) {
+            if (size.width > screen_limit.width || size.height > screen_limit.height) continue;
+            ladder.insert(ladder.begin(), size);
+            if (size.width > (profile == "quality" ? 1280 : 1024)) ++start_rung;
+        }
+    }
     // At TV refresh rates try all sizes before halving the frame rate.
     if (refresh < 99 || profile == "quality") return ladder.size();
     // Keep 704x396 as the last full-refresh trial on standard boards.
@@ -366,6 +413,8 @@ std::size_t Options::configure_ladder(double refresh, bool gles2) {
 std::vector<Resolution> Options::scaling_sizes(const std::vector<Resolution>& base, double refresh,
                                                bool gles2) const {
     auto sizes = ladder;
+    if (composite.width && composite.width <= screen_limit.width && composite.height <= screen_limit.height)
+        sizes.push_back(composite);
     if (profile.empty()) return sizes;
     auto other = *this;
     other.profile = profile == "performance" ? "quality" : "performance";

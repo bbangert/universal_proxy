@@ -1,0 +1,24 @@
+MILKDROP_PRESET_VERSION=201
+PSVERSION=2
+PSVERSION_WARP=2
+PSVERSION_COMP=2
+[preset00]
+fDecay=1
+zoom=1.05
+warp=0
+fWaveAlpha=0
+mv_a=0
+warp_1=`shader_body
+warp_2=`{
+warp_3=`float pixelDistance = 4;
+warp_4=`float2 d = texsize.zw*pixelDistance;
+warp_5=`ret = tex2D(sampler_main, uv+d).xyz * 0.5 + float3(uv.x, uv.y, 0.25) * 0.4;
+warp_6=`}
+comp_1=`shader_body
+comp_2=`{
+comp_3=`float pixelDistance = 4;
+comp_4=`pixelDistance += uv.x;
+comp_5=`float2 delta = texsize.zw*pixelDistance;
+comp_6=`float2 d = texsize.zw*12;
+comp_7=`ret = tex2D(sampler_main, uv-d+delta).xyz;
+comp_8=`}

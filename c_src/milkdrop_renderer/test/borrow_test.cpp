@@ -5,6 +5,7 @@
 #include <GLES2/gl2.h>
 #include <cstdio>
 #include <cstdlib>
+#include <utility>
 #include <vector>
 #include <string_view>
 
@@ -18,8 +19,27 @@
 extern "C" decltype(&glShaderSource) glad_glShaderSource;
 static decltype(&glShaderSource) original_source;
 static unsigned rejected;
+#ifdef LINE_AA_PRESET
+static bool reject_line;
+#endif
+#ifdef OFFSETS_PRESET
+static bool reject_offsets;
+#endif
 static void reject_folded(GLuint shader, GLsizei count, const GLchar* const* source, const GLint* lengths) {
-    if (count == 1 && std::string_view(source[0]).find("pmNativeMain") != std::string_view::npos) {
+    const char* marker = "pmNativeMain";
+#ifdef LINE_AA_PRESET
+    if (reject_line) marker = "in highp vec2 distanceWidth;";
+#endif
+#ifdef OFFSETS_PRESET
+    if (reject_offsets) {
+        marker = "uniform vec4 pmTexelOffsets;";
+        // The composite also uses a mutable distance. Only its literal
+        // twelve-texel offset may be hoisted.
+        if (count == 1 && std::string_view(source[0]).find("pmTexelOffsets.zw") != std::string_view::npos)
+            REQUIRE(std::string_view(source[0]).find("pmTexelOffsets.xy") == std::string_view::npos);
+    }
+#endif
+    if (count == 1 && std::string_view(source[0]).find(marker) != std::string_view::npos) {
         ++rejected;
         const GLchar* invalid = "#error rejected folded shader";
         original_source(shader, 1, &invalid, nullptr);
@@ -103,18 +123,108 @@ int main() {
         REQUIRE(!transition.direct);
         return pixels;
     };
+#ifdef LINE_AA_PRESET
+    // A thin red diagonal should distribute coverage between adjacent rows
+    // without broadening the stroke or leaving gaps in the interior.
+    const auto line = run(true, 15, LINE_AA_PRESET);
+    unsigned partial = 0;
+    for (int x = w / 4; x < 3 * w / 4; ++x) {
+        unsigned energy = 0;
+        for (int y = 0; y < h; ++y) {
+            const auto red = line[(y * w + x) * 4];
+            energy += red;
+            if (red > 8 && red < 247) ++partial;
+        }
+        REQUIRE(energy >= 225 && energy <= 310);
+    }
+    REQUIRE(partial > w / 2);
+    reject_line = true;
+    const auto fallback = run(true, 15, LINE_AA_PRESET, false, true);
+    reject_line = false;
+    REQUIRE(rejected == 1);
+    REQUIRE(fallback != line);
+    unsigned fallbackEnergy = 0;
+    for (int i = 0; i < w*h; ++i) {
+        fallbackEnergy += fallback[4*i];
+    }
+    REQUIRE(fallbackEnergy >= w * 128);
+#endif
     auto baseline = run(false);
     REQUIRE(baseline[0] != baseline[(w - 1) * 4]); // horizontal gradient
     REQUIRE(baseline[2] != baseline[w*h*4 + 2]); // time advances
     REQUIRE(run(true) == baseline);
 #ifdef PROJECTM_HAS_FEEDBACK_OPTIONS
     auto feedback = run(false, 0, FEEDBACK_PRESET);
+#ifdef PROJECTM_HAS_RESIZE_FEEDBACK
+    // Exercise both split directions. The crop must be filled exactly
+    // and the blue recurrence must advance once per feedback frame.
+    for (const auto [divisor, y] : {std::pair{1, 0}, std::pair{1, 17}, std::pair{2, 17}}) {
+        const int cw = w / divisor, ch = h / divisor;
+        md::Visualizer vis;
+        std::string err;
+        REQUIRE(vis.create(err, 31));
+        vis.configure({w * divisor / 2, h * divisor / 2}, 48, 36, 60, 0.5);
+        REQUIRE(vis.preload(FEEDBACK_PRESET).reason.empty());
+        REQUIRE(vis.activate(false, err));
+        for (int frame = 0; frame < 4; ++frame) {
+            attach(tex);
+            glClearColor(0, 0, 0, 0);
+            glClear(GL_COLOR_BUFFER_BIT);
+            md::Visualizer::Trial trial{y, fbo};
+            trial.composite = {cw, ch};
+            vis.render(fbo, 1.0 + frame / 60.0, false, &trial);
+            REQUIRE(trial.direct);
+            attach(tex);
+            unsigned char color[4]{};
+            glReadPixels(cw - 2, y + ch - 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, color);
+            REQUIRE(std::abs(int(color[2]) - int(feedback[frame*w*h*4+2])) <= 1);
+            glReadPixels(cw - 2, y ? y - 1 : ch, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, color);
+            REQUIRE(color[2] == 0 && glGetError() == GL_NO_ERROR);
+            if (divisor == 2) {
+                glReadPixels(cw, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, color);
+                REQUIRE(color[2] == 0 && glGetError() == GL_NO_ERROR);
+            }
+        }
+    }
+    // This fixture adds a constant blue value plus half the previous blue.
+    // Resizing should continue the recurrence in either direction.
+    {
+        md::Visualizer vis;
+        std::string err;
+        REQUIRE(vis.create(err, 1024 | 31));
+        vis.configure({w,h}, 48, 36, 60, 0.5);
+        REQUIRE(vis.preload(FEEDBACK_PRESET).reason.empty());
+        REQUIRE(vis.activate(false, err));
+        int frame = 0;
+        for (int divisor : {2,1,2,1}) {
+            vis.set_size({w / divisor, h / divisor});
+            md::Visualizer::Trial trial{0, fbo};
+            vis.render(fbo, 1.0 + frame / 60.0, false, &trial);
+            REQUIRE(trial.direct);
+            attach(tex);
+            unsigned char color[4]{};
+            glReadPixels(w / divisor / 2, h / divisor / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, color);
+            REQUIRE(glGetError() == GL_NO_ERROR);
+            REQUIRE(std::abs(int(color[2]) - int(feedback[frame*w*h*4+2])) <= 1);
+            ++frame;
+        }
+    }
+#endif
     auto vectors = run(false, 0, VECTOR_PRESET);
 #ifdef PROJECTM_HAS_DIRECT_OUTPUT
     REQUIRE(run(false, 7, FEEDBACK_PRESET, true) == feedback);
     REQUIRE(run(false, 7, VECTOR_PRESET, true) == vectors);
 #endif
 #ifdef PROJECTM_HAS_FOLDED_FLIPS
+#ifdef OFFSETS_PRESET
+    // Compare the optimized warp and composite against the normal folded
+    // path by rejecting only the additional uniform in both stages.
+    const auto offsets = run(true, 15, OFFSETS_PRESET);
+    reject_offsets = true;
+    REQUIRE(run(true, 15, OFFSETS_PRESET, false, true) == offsets);
+    REQUIRE(rejected == 2);
+    reject_offsets = false;
+#endif
     REQUIRE(run(true, 15) == baseline);
     REQUIRE(run(true, 15, POINT_PRESET) == run(false, 0, POINT_PRESET));
     REQUIRE(run(true, 15, DEFAULT_WARP_PRESET) == run(false, 0, DEFAULT_WARP_PRESET));

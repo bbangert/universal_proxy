@@ -14,6 +14,16 @@
 
 namespace md {
 
+// No value means unsupported. An empty crop selects native scanout,
+// which needs neither a scaling probe nor a cropped plane commit.
+inline std::optional<Resolution> composite_crop(Resolution size, Resolution mode, bool can_scale) {
+    if (size.width <= 0 || size.height <= 0 || size.width > mode.width || size.height > mode.height)
+        return std::nullopt;
+    if (size == mode) return Resolution{};
+    if (!can_scale) return std::nullopt;
+    return size;
+}
+
 struct ConnectorCandidate {
     std::string name;  // "HDMI-A-1": connector_name()
     bool hdmi = false;

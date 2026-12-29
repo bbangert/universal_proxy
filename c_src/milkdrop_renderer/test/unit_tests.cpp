@@ -175,6 +175,21 @@ static void test_mesh_refinement() {
 static void test_options() {
     Options o;
     std::string err;
+    {
+        auto split = base_args();
+        split.insert(split.end(), {"--direct-output", "--interval", "1", "--composite-size", "768x432"});
+        Options trial;
+        CHECK(!parse_options(split, trial, err));
+        split[5] = "640x360";
+        CHECK(parse_options(split, trial, err));
+        CHECK(trial.scaling_sizes(trial.ladder, 120, false).back() == (Resolution{768,432}));
+        split.back() = "1920x1080";
+        CHECK(parse_options(split, trial, err));
+        const Resolution native{1920, 1080};
+        CHECK(composite_crop(trial.composite, native, false) == Resolution{});
+        split.back() = "768x400";
+        CHECK(!parse_options(split, trial, err));
+    }
     CHECK(parse_options(base_args(), o, err));
     CHECK(o.mode.size == (Resolution{1280, 720}) && o.mode.refresh == 60.0);
     CHECK(o.mode.str() == "1280x720@60");
@@ -1103,6 +1118,131 @@ static void test_refresh_aware() {
     CHECK(result == V::Accept);
 }
 
+static void test_composite_probes() {
+    const Resolution native{1280, 720}, smaller{960, 540};
+    CHECK(composite_crop(native, native, false) == Resolution{});
+    CHECK(!composite_crop(smaller, native, false));
+    CHECK(composite_crop(smaller, native, true) == smaller);
+    CHECK(!composite_crop({1920, 1080}, native, true));
+    CHECK(!composite_crop({}, native, false));
+
+    auto args = base_args();
+    args.insert(args.end(), {"--probe-composite", "--profile", "performance", "--probe-resolution",
+                            "--intermediate-size", "--predictive-selection", "--fast-selection"});
+    Options opt;
+    std::string err;
+    CHECK(!parse_options(args, opt, err));
+    args.push_back("--direct-output");
+    CHECK(parse_options(args, opt, err) && opt.probe_composite);
+
+    args.push_back("--probe-feedback");
+    CHECK(parse_options(args, opt, err) && opt.probe_feedback);
+    args.erase(std::find(args.begin(), args.end(), "--probe-composite"));
+    Options invalid;
+    CHECK(!parse_options(args, invalid, err));
+
+    CompositeProbe probe;
+    probe.start(false);
+    CHECK(!probe.depth());
+    probe.start(true);
+    CHECK(probe.testing() && probe.depth() == 1);
+    probe.settle_resize();
+    for (int i = 0; i < 5; ++i) probe.sample(25000, 8333, 1, true, true);
+    CHECK(probe.testing() && probe.depth() == 1);
+    for (int i = 0; i < 240; ++i) probe.sample(8334, 8333, 1, true, true);
+    CHECK(probe.testing() && probe.depth() == 2);
+    for (int i = 0; i < 3; ++i) probe.sample(16667, 8333, 1, true, true);
+    CHECK(!probe.testing() && probe.depth() == 1);
+    for (int i = 0; i < 240; ++i) probe.sample(8334, 8333, 1, true, true);
+    CHECK(probe.depth() == 1);
+    // A sustained slowdown after acceptance must still restore feedback size.
+    for (int i = 0; i < 240; ++i) probe.sample(8750, 8333, 1, true, true);
+    probe.start(true);
+    CHECK(!probe.depth());
+
+    probe = {};
+    probe.start(true);
+    for (int i = 0; i < 120; ++i) probe.sample(16667, 8333, 2, true, false);
+    CHECK(probe.depth() == 1 && !probe.testing());
+    probe.sample(16667, 8333, 2, false, false);
+    CHECK(!probe.depth());
+}
+
+static void test_resolution_probes() {
+    using V = CostGuard::Verdict;
+    auto args = base_args();
+    args.insert(args.end(), {"--profile","performance","--intermediate-size","--predictive-selection","--probe-resolution"});
+    Options opt;
+    std::string err;
+    CHECK(parse_options(args, opt, err) && opt.probe_resolution);
+    const std::vector<Resolution> pi4{{960,540},{640,360},{480,270}};
+    opt.ladder = pi4;
+    CHECK(opt.configure_ladder(120, false) == 11);
+    CHECK(opt.start_rung == 5 && opt.ladder[5].width == 1024 && opt.ladder.front().width == 1920);
+    opt.ladder = pi4;
+    opt.screen_limit = {1280,720};
+    opt.configure_ladder(120, false);
+    CHECK(opt.start_rung == 2 && opt.ladder.front().width == 1280);
+    opt.ladder = pi4;
+    opt.profile = "quality";
+    opt.screen_limit = {1920,1080};
+    opt.configure_ladder(120, false);
+    CHECK(opt.start_rung == 3 && opt.ladder[3].width == 1280 && opt.ladder[4].width == 1152);
+    opt.ladder = pi4;
+    opt.configure_ladder(120, true);
+    CHECK(!opt.start_rung && opt.ladder == pi4);
+
+    CostGuard::Config cfg;
+    cfg.rungs = cfg.full_rate_rungs = 4;
+    cfg.start_interval = 1;
+    cfg.start_rung = 2;
+    cfg.pixels = {1600,1200,1000,800};
+    cfg.refresh_hz = 120;
+    cfg.refresh_aware = cfg.fast_selection = cfg.probe_resolution = true;
+    cfg.settle_frames = 0;
+    CostGuard guard(cfg);
+    auto steady = [&](double gpu, bool cool = true) {
+        V result = V::None;
+        for (int i = 0; i < 480; ++i)
+            result = guard.on_flip(8334, true, 48, i % 17 ? -1 : gpu, 0, cool);
+        return result;
+    };
+    CHECK(guard.begin("first") == 2);
+    CHECK(steady(-1) == V::Accept);
+    CHECK(steady(8) == V::Accept);
+    CHECK(steady(5, false) == V::Accept);
+    guard.on_flip(8334, false);
+    CHECK(steady(5) == V::StepUp && guard.level() == 1 && guard.probing());
+    CHECK(guard.on_flip(16667, true) == V::StepDown && guard.level() == 2);
+    CHECK(guard.has_choice() && guard.cached_mesh_width() == 48);
+    CHECK(steady(5) == V::Accept && guard.level() == 2);
+    CHECK(guard.begin("next") == 2);
+    CHECK(steady(5) == V::StepUp);
+    CHECK(steady(5) == V::Accept && guard.level() == 1);
+    CHECK(guard.begin("next") == 1);
+    CHECK(steady(5) == V::StepUp);
+    const auto interrupted = guard.run();
+    guard.begin("failed load");
+    guard.resume(interrupted);
+    CHECK(!guard.probing() && guard.level() == 1);
+    CHECK(guard.begin("next") == 1); // the unconfirmed probe was never cached
+    CHECK(guard.begin("thermal") == 2);
+    CHECK(steady(5) == V::StepUp);
+    CHECK(guard.set_rung_floor(2) && !guard.probing());
+    CHECK(steady(5) == V::Accept && guard.level() == 2);
+    guard.set_rung_floor(0);
+    guard.begin("half", 3);
+    for (int i = 0; i < 30; ++i) guard.on_flip(16667, true, 48);
+    CHECK(guard.current().interval == 2 && guard.current().rung == 2);
+    for (int i = 0; i < 360; ++i) CHECK(guard.on_flip(16667, true, 48, 4) != V::StepUp);
+    CHECK(guard.level() == 6);
+    cfg.start_interval = 2;
+    CostGuard quality(cfg);
+    quality.begin("quality");
+    for (int i = 0; i < 240; ++i) quality.on_flip(16667, true, 48, 6);
+    CHECK(quality.probing() && quality.level() == 1);
+}
+
 static void test_predictive_selection() {
     using V = CostGuard::Verdict;
     CostGuard::Config cfg;
@@ -1120,6 +1260,34 @@ static void test_predictive_selection() {
         }
         return g.level();
     };
+    // Absinthe on Pi 4 missed eight slots under dense prediction queries,
+    // then presented cleanly once GPU telemetry returned to sparse sampling.
+    auto timed = cfg;
+    timed.sample_gpu = true;
+    auto trial = [](CostGuard& g, int tail_misses, int valid = 30) {
+        g.begin("timer overhead", 1);
+        for (int i = 0; i < 60; ++i) {
+            bool late = i < 8 || (i >= 30 && i < 30 + tail_misses);
+            auto result = g.on_flip(late ? 16667 : 8334, true, 48, i < valid ? 10 : -1);
+            if (i == 59) return result;
+            CHECK(result == V::None);
+        }
+        return V::Skip;
+    };
+    CostGuard recovered(timed);
+    CHECK(trial(recovered, 0) == V::None && recovered.level() == 1);
+    CHECK(!recovered.has_choice());
+    for (int i = 0; i < 480; ++i) recovered.on_flip(8334, true);
+    CHECK(!recovered.has_choice()); // the first two-second window still failed
+    for (int i = 0; i < 240; ++i) recovered.on_flip(8334, true);
+    CHECK(recovered.has_choice() && recovered.level() == 1);
+    CostGuard near(timed), sustained(timed);
+    CHECK(trial(near, 1) == V::None); // one hitch during recovery
+    CHECK(trial(sustained, 2) == V::StepDown); // still below 98% after dropping one hitch
+    CostGuard missing(timed), continuous(cfg);
+    CHECK(trial(missing, 0, 23) == V::StepDown);
+    CHECK(trial(continuous, 0) == V::StepDown);
+
     // An optional fine rung is only worth probing for costly dense meshes.
     auto fine_cfg = cfg;
     fine_cfg.fine_rung = 1;
@@ -3133,6 +3301,8 @@ int main() {
     test_full_rate_rungs();
     test_refresh_aware();
     test_fast_selection();
+    test_composite_probes();
+    test_resolution_probes();
     test_predictive_selection();
     test_profile_after_reload();
     test_ram_choices();

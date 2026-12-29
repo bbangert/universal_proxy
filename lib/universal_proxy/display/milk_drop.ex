@@ -296,7 +296,7 @@ defmodule UniversalProxy.Display.MilkDrop do
   @supports_profiles @target in [:rpi4, :rpi5]
 
   @doc false
-  def default_pipeline(:rpi4), do: :fine_selection
+  def default_pipeline(:rpi4), do: :probe_composite
   def default_pipeline(target) when target in [:rpi3, :rpi5], do: :mesh_arithmetic
   def default_pipeline(_), do: nil
 
@@ -481,6 +481,8 @@ defmodule UniversalProxy.Display.MilkDrop do
   @predictive_mesh ~w(--predictive-selection --intermediate-size --refine-mesh --feedback-options)
   @classic_direct @predictive_mesh ++ ["511" | @fast]
   @neon_mesh ["--sample-gpu" | @predictive_mesh] ++ ["1023" | @fast]
+  @fine_selection ["--fine-selection" | @neon_mesh]
+  @probe_resolution ["--probe-resolution" | @fine_selection]
   @pipeline_args %{
     baseline: ["--benchmark"],
     borrow_output: ["--borrow-output"],
@@ -498,7 +500,9 @@ defmodule UniversalProxy.Display.MilkDrop do
     intermediate_size: @intermediate_size,
     classic_direct: @classic_direct,
     neon_mesh: @neon_mesh,
-    fine_selection: ["--fine-selection" | @neon_mesh],
+    fine_selection: @fine_selection,
+    probe_resolution: @probe_resolution,
+    probe_composite: ["--probe-composite" | @probe_resolution],
     sample_gpu: ["--sample-gpu" | @classic_direct],
     predictive_intermediate: ["--predictive-selection" | @intermediate_size],
     mesh_math: @mesh_math,
@@ -561,6 +565,8 @@ defmodule UniversalProxy.Display.MilkDrop do
           :sample_gpu,
           :neon_mesh,
           :fine_selection,
+          :probe_resolution,
+          :probe_composite,
           :predictive_intermediate
         ] and
           @supports_profiles,

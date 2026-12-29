@@ -156,7 +156,9 @@ std::string event_selection(int64_t gen, size_t eligible, bool playlist_fallback
 std::string event_exiting(std::string_view reason);
 
 struct StatsSnapshot {
-    uint64_t direct_frames = 0, mesh_changes = 0;
+    std::string composite;
+    bool composite_trial = false;
+    uint64_t direct_frames = 0, split_frames = 0, mesh_changes = 0;
     double mesh_ms = 0;
     bool cache_hit = false;
     uint64_t scaled_flips = 0;

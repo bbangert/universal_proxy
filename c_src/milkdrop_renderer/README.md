@@ -472,7 +472,7 @@ applies the patches in [build order](OptimizedProjectM.cmake).
 All three use direct output, adaptive mesh, fast selection, refresh-aware
 pacing and RAM-only performance history.
 
-Pi 4 defaults to `:fine_selection` in both rendering modes. It uses
+Pi 4 defaults to `:probe_composite` in both rendering modes. It uses
 mask 1023 for classic direct output, frame-invariant calculations,
 extended arithmetic and double-precision NEON mesh evaluation. It enables
 `--refine-mesh`, `--intermediate-size`, `--predictive-selection` and
@@ -481,10 +481,10 @@ higher, `--fine-selection` adds 816×459 between 832×468 and 768×432.
 During automatic descent, the renderer tries that size only at full
 refresh after at least 15 measured frames with a 48×36 mesh costing
 8% or more of the refresh period. The usual cadence checks still apply.
-Quality and lower refresh rates keep their existing sizes. At display
+Both profiles probe higher feedback and composite sizes. At display
 takeover KMS tests the sizes from both profiles so a live profile change
-can still use direct output. Compare with `:neon_mesh` to isolate the
-extra resolution.
+can still use direct output. Compare with `:probe_resolution` to isolate
+composite probing, or `:fine_selection` to disable both probes.
 
 Pi 3 and Pi 5 default to `:mesh_arithmetic` with feedback mask 63.
 In Audio → MilkDrop, **Experimental rendering optimizations** lets owners
@@ -1003,3 +1003,130 @@ board. The verifier evaluates each lane again with the scalar program
 and compares the final double values of all destinations bit for bit.
 It reports the first pair on stderr and aborts on mismatch. Keep this
 option off for timing runs.
+
+### Separate composite size for HDMI benchmarks
+
+Use `--direct-output --interval 1 --ladder 816x459 --composite-size 832x468`
+with the usual HDMI arguments to keep feedback at 816×459 and draw the
+final composite at 832×468. Use a single feedback size and a larger
+same-aspect composite size up to the HDMI resolution. Use interval 2 for
+60 fps on a 120 Hz mode. This experiment has no automatic rollback.
+
+The larger viewport uses the full scanout buffer. Native resolution needs
+no crop. Smaller viewports require KMS plane scaling for the requested
+crop. Shader texture sizes and feedback remain
+at the ladder size. Transitions, unsupported presets and unavailable
+crops retain the normal path. Stats report feedback as `rung` and include
+`split_frames` only when the larger viewport was used. Check this count
+against `rendered_frames` after settling.
+
+### Automatic composite probing on Pi 4
+
+For a live HDMI benchmark add `--probe-composite` to the Pi 4
+`--probe-resolution` configuration with direct output, refresh-aware
+timing, predictive selection, intermediate sizes and a profile.
+Leave out the fixed interval and composite size. The Pi 4 firmware
+passes both probe flags by default.
+
+After the feedback controller accepts a level and declines a further
+increase, try the next larger supported viewport on direct frames.
+Native resolution is eligible even without KMS scaling. Use the
+selected cadence, including half refresh. Keep the feedback size and
+mesh fixed. Each two-second window must deliver 98% of the target
+and at most 2% late flips. A clean trial can advance another step.
+Three or more late flips above 10% end a window early. A failure
+backs off one step and stops further increases at this level.
+Accepted composites remain under observation. Falling back to the
+feedback size returns control to the normal resolution guard. Loss of
+direct output or thermal headroom cancels the extra size immediately.
+
+Stats report the requested viewport in `composite` and whether it is
+under test in `composite_trial`. Use `split_frames` to check actual
+coverage. Queued frames can straddle a change. No composite choice
+is written to disk or reused on the next preset activation.
+
+### Feedback-first HDMI benchmark
+
+Add `--probe-feedback` to the automatic composite probing arguments to
+test larger feedback textures while keeping the direct composite at the
+accepted base resolution. This replaces the extra composite trials for
+this run. KMS must support the base crop. The feedback texture can grow
+up to the screen limit without requiring a larger KMS crop. Five flips
+after a resize are excluded from timing. The normal cadence and rollback
+rules then apply. Stats report the feedback size in `rung`, the display
+crop in `composite` and the active trial in `composite_trial`.
+The Pi 4 firmware default is unchanged by this experiment.
+
+### Adaptive upward resolution probes
+
+For the standard Pi 4 ladder, `:milkdrop_benchmark` value
+`:probe_resolution` adds `--probe-resolution` to `:fine_selection`.
+It requires predictive selection, intermediate sizes and a profile.
+Performance starts at 1024×576 and Quality at up to 1280×720.
+The expanded ladder includes 1152×648, 1280×720, 1440×810, 1600×900
+and 1920×1080 where the HDMI output can accommodate them. The HDMI
+mode stays fixed.
+
+At the profile's preferred interval, the guard requires two passing
+two-second windows. The latest must have zero late flips and at least
+five valid GPU samples. It projects mean GPU time by the pixel ratio
+and requires the result to fit under 98% of the frame budget. A thermal
+limit, unknown temperature, temperature of 76 °C or higher, or a blend
+prevents a new trial. The mesh stays fixed during a trial. After the
+normal settling period, a late flip or loss of thermal headroom returns
+to the accepted size and blocks that retry until the next activation.
+
+The renderer emits a preset event with cause `step_up` on a probe and
+`step_down` on a rollback. Only accepted choices enter the RAM cache.
+The [resize patch](resize-feedback.patch) copies the feedback image at
+a size change to retain trails. It also copies the other attachment for
+shaders that may discard pixels. The renderer sets projectM bit 1024
+internally for this mode. Stats report the requested feedback mask.
+
+With sampled GPU timing, a full-rate trial can miss slots during the
+first 30 frames of dense prediction queries. Before the 60-frame
+shortcut rejects a resolution, the guard checks for recovery to 98%
+of target in the subsequent frames, discounting one hitch. This only
+defers early rejection. All measured flips count toward the regular
+cadence verdict. See the [Absinthe trial](../../docs/plans/11_milkdrop_performance.md#absinthe-and-gpu-timing-during-resolution-selection).
+
+### Precomputed texel offsets on GLES3
+
+Pi 4 firmware enables [CPU-computed offsets](texel-offsets.patch) by
+default for both Performance and Quality. Pi 3 and Pi 5 leave them off.
+Standalone optimized GLES3 builds can opt in with
+`-DMILKDROP_TEXEL_OFFSETS=ON`. This requires folded flips (feedback bit 8). The shader loader recognizes
+the pinned translator's four- and twelve-texel expressions, including a
+single-use local `pixelDistance` initialized to four. The CPU supplies
+the offsets from the same viewport as `_c7` on every uniform update,
+including resizes. UVs, feedback format, sample count, wave rendering
+and decay arithmetic stay unchanged. The variant is constructed in
+memory after loading translated GLSL. A compile or link failure retries
+ordinary folded sampling, with the usual fallback to the original shader.
+
+Enable `MILKDROP_BORROW_TEST` in this build to run the offset fixture.
+It compares multiple frames against a forced rejection of the added
+uniform in both stages and checks that a mutable distance stays in GLSL.
+
+### Anti-aliased custom waveforms
+
+Pi 4 firmware enables line anti-aliasing in Performance and Quality.
+Pi 3 and Pi 5 leave it off. Standalone optimized GLES3 builds opt in with
+`-DMILKDROP_LINE_AA=ON`. Keep `-DMILKDROP_TEXEL_OFFSETS=ON` on both
+sides of a Pi 4 comparison. Anti-aliasing affects
+custom waveform lines drawn into feedback. Dots, built-in waves, shapes
+and preset shader code keep their existing rendering paths.
+
+The [line patch](line-aa.patch) expands the smoothed wave into a connected
+triangle strip in feedback-pixel units. The fragment shader weights alpha
+by coverage across a one-pixel edge. The core is one or two pixels wide.
+Thick additive waves draw the same strip twice to approximate the energy
+of four offset strokes. Thick source-over waves combine alpha instead.
+These approximations can change brightness, especially at crossings.
+The join length is capped at sharp turns. A rejected shader falls back to
+the original line renderer. No full-screen filter or additional feedback
+texture is needed.
+
+With `MILKDROP_BORROW_TEST=ON`, the GLES3 test checks partial coverage
+and brightness across a diagonal, then forces a shader compile failure
+and checks that the original line still renders.

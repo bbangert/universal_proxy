@@ -3,8 +3,46 @@
 
 #include <algorithm>
 #include <cmath>
+#include <numeric>
 
 namespace md {
+
+void CompositeProbe::start(bool eligible) {
+    if (eligible && !blocked_ && !depth_) {
+        depth_ = 1;
+        testing_ = true;
+    }
+}
+
+void CompositeProbe::sample(int64_t dt, int64_t period, int interval, bool usable, bool can_grow) {
+    if (!depth_) return;
+    if (!usable) {
+        *this = {};
+        blocked_ = true;
+        return;
+    }
+    if (dt <= 0) return;
+    if (settle_ > 0) {
+        --settle_;
+        return;
+    }
+    elapsed_ += dt;
+    ++frames_;
+    if (FramePacer::late_flip(dt, period, interval)) ++late_;
+    // Abort overload early. Keep monitoring accepted sizes as the music changes.
+    const bool overloaded = late_ >= 3 && late_ * 10 > frames_;
+    if (elapsed_ < 2000000 && !overloaded) return;
+    if (overloaded || late_ * 50 > frames_ || frames_ * period * interval < 0.98 * elapsed_) {
+        --depth_;
+        blocked_ = true;
+        testing_ = false;
+    } else if (testing_) {
+        if (can_grow && !late_) ++depth_;
+        else testing_ = false;
+    }
+    frames_ = late_ = 0;
+    elapsed_ = 0;
+}
 
 CostGuard::CostGuard(Config config) : config_(config) {
     if (config_.rungs == 0) config_.rungs = 1;
@@ -17,6 +55,8 @@ CostGuard::CostGuard(Config config) : config_(config) {
         for (size_t r = 0; r < count; ++r) levels_.push_back({r, 1, 0});
     }
     for (size_t r = 0; r < config_.rungs; r++) levels_.push_back({r, i0 == 1 ? 2 : i0, 0});
+    config_.start_rung = std::min(config_.start_rung, config_.rungs - 1);
+    level_ = config_.start_rung;
     apply_floors();
 }
 
@@ -51,6 +91,9 @@ size_t CostGuard::clamp_to_floor(size_t level) const {
 }
 
 size_t CostGuard::begin(const std::string& file, size_t hint_rung) {
+    probing_ = false;
+    blocked_ = 0;
+    hint_rung = std::max(hint_rung, config_.start_rung);
     file_ = file;
     detached_ = false;
     resettle();
@@ -80,6 +123,8 @@ int CostGuard::cached_mesh_width() const {
 
 void CostGuard::resettle() {
     pixel_times_.clear();
+    probe_gpu_ = 0;
+    probe_samples_ = 0;
     dense_samples_ = 0;
     settle_left_ = config_.settle_frames;
     window_.clear();
@@ -141,7 +186,7 @@ size_t CostGuard::predict_next() {
 }
 
 CostGuard::Verdict CostGuard::on_flip(int64_t interval_us, bool measurable, int mesh_width,
-                                      double gpu_ms, double mesh_ms) {
+                                      double gpu_ms, double mesh_ms, bool cool) {
     if (file_.empty()) return Verdict::None;
     if (!measurable) {
         // A blend in progress: the clean measurement restarts after it.
@@ -166,6 +211,19 @@ CostGuard::Verdict CostGuard::on_flip(int64_t interval_us, bool measurable, int 
             ++dense_samples_;
         const auto period = std::llround(1e6 / config_.refresh_hz);
         if (FramePacer::late_flip(interval_us, period, interval)) ++late_;
+        if (config_.probe_resolution && interval == config_.start_interval) {
+            if (probing_ && (late_ || !cool)) {
+                // The accepted level and mesh stay cached throughout a trial.
+                probing_ = false;
+                blocked_ = ++level_;
+                resettle();
+                return Verdict::StepDown;
+            }
+            if (gpu_ms > 0 && std::isfinite(gpu_ms)) {
+                probe_gpu_ += gpu_ms;
+                ++probe_samples_;
+            }
+        }
         if (!config_.pixels.empty() && !streak_ && window_.size() <= 90 &&
             gpu_ms > 0 && std::isfinite(gpu_ms) && mesh_ms >= 0 && std::isfinite(mesh_ms))
             pixel_times_.push_back(std::max(0.0, gpu_ms - mesh_ms));
@@ -180,6 +238,17 @@ CostGuard::Verdict CostGuard::on_flip(int64_t interval_us, bool measurable, int 
             const auto worst = *std::max_element(window_.begin(), window_.end());
             const double fps = 1e6 * (window_.size() - 1) / (elapsed_us_ - worst);
             if (fps < 0.90 * target) {
+                // The predictor times every frame for the first 30 flips.
+                // Only reject early if overload persists at normal sampling.
+                // Keep all flips in the regular two-second cadence checks.
+                if (config_.sample_gpu && config_.fast_selection && !streak_ &&
+                    !has_choice() && pixel_times_.size() >= 24 && window_.size() >= 60) {
+                    const auto tail = window_.begin() + 30;
+                    const auto sum = std::accumulate(tail, window_.end(), int64_t{0});
+                    const auto hitch = *std::max_element(tail, window_.end());
+                    const double recent = 1e6 * (window_.size() - 31) / (sum - hitch);
+                    if (recent >= 0.98 * target) return Verdict::None;
+                }
                 last_fps_ = fps;
                 return decide(false);
             }
@@ -191,6 +260,14 @@ CostGuard::Verdict CostGuard::on_flip(int64_t interval_us, bool measurable, int 
         // playable size, including when the user's floor rules out half rate.
         const bool last = reachable_from(level_ + 1) == levels_.size();
         const bool pass = last_fps_ >= current().min_fps && (last || cadence);
+        const bool candidate = config_.probe_resolution && !probing_ && !detached_ && cool &&
+            interval == config_.start_interval && !rung_floor_ && level_ > blocked_ &&
+            levels_[level_ - 1].interval == interval &&
+            config_.pixels.size() == config_.rungs && pass && streak_ == 1 && late_ == 0 &&
+            probe_samples_ >= 5 && probe_gpu_ / probe_samples_ * config_.pixels[current().rung - 1] <
+                0.98 * (1000.0 / target) * config_.pixels[current().rung];
+        probe_gpu_ = 0;
+        probe_samples_ = 0;
         window_.clear();
         elapsed_us_ = 0;
         late_ = 0;
@@ -199,7 +276,14 @@ CostGuard::Verdict CostGuard::on_flip(int64_t interval_us, bool measurable, int 
             streak_ = sign;
             return Verdict::None;
         }
-        return decide(pass, mesh_width);
+        auto verdict = decide(pass, mesh_width);
+        if (candidate) {
+            --level_;
+            probing_ = true;
+            resettle();
+            return Verdict::StepUp;
+        }
+        return verdict;
     }
     if (window_.size() < static_cast<size_t>(config_.window_frames)) return Verdict::None;
 
@@ -221,6 +305,7 @@ CostGuard::Verdict CostGuard::on_flip(int64_t interval_us, bool measurable, int 
 CostGuard::Verdict CostGuard::decide(bool pass, int mesh_width, bool predict) {
     if (!detached_) fps_[file_] = last_fps_;
     if (pass) {
+        probing_ = false;
         if (!detached_) settled_[file_] = {level_, mesh_width};
         return Verdict::Accept;
     }
@@ -230,11 +315,17 @@ CostGuard::Verdict CostGuard::decide(bool pass, int mesh_width, bool predict) {
         const auto following = reachable_from(next + 1);
         if (following < levels_.size()) next = following;
     }
+    // Skip probe-only resolutions when crossing into half refresh.
+    if (next < levels_.size() && levels_[next].interval != current().interval) {
+        while (next < levels_.size() && levels_[next].rung < config_.start_rung) ++next;
+    }
     if (next >= levels_.size()) {
         if (!detached_) settled_.erase(file_);
         file_.clear();
         return Verdict::Skip;
     }
+    if (has_choice()) blocked_ = std::max(blocked_, level_ + 1);
+    probing_ = false;
     level_ = next;
     if (!detached_) {
         if (config_.refresh_aware) settled_.erase(file_);
@@ -261,6 +352,7 @@ bool CostGuard::set_rung_floor(size_t rung) {
     rung_floor_ = std::min(rung, config_.rungs - 1);
     size_t clamped = clamp_to_floor(level_);
     if (clamped == level_) return false;
+    probing_ = false;
     level_ = clamped;
     if (!config_.refresh_aware && !file_.empty() && !detached_) settled_[file_] = {level_, 0};
     resettle();
@@ -268,6 +360,8 @@ bool CostGuard::set_rung_floor(size_t rung) {
 }
 
 void CostGuard::resume(const Run& run) {
+    probing_ = false;
+    blocked_ = run.blocked;
     file_ = run.file;
     detached_ = run.detached;
     level_ = clamp_to_floor(std::min(run.level, levels_.size() - 1));

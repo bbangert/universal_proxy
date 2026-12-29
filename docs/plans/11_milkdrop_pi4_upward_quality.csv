@@ -1,0 +1,4 @@
+group,preset,before_variant,before_fps,before_rung,before_mesh,before_target,before_late_pct,before_held,before_mesh_ms,before_gpu_ms,after_variant,after_fps,after_rung,after_mesh,after_target,after_late_pct,after_held,after_mesh_ms,after_gpu_ms
+reference,flexi - gone wrong [visitation 39].milk,fine_selection,59.9,1024x576,48x36,60.0,0.0,1,1.166,14.17,probe_resolution,60.1,1152x648,48x36,60.0,0.0,1,1.148,16.83
+warp only,Geiss - Swirlie 2.milk,fine_selection,59.9,1280x720,48x36,60.0,0.0,1,0.056,7.97,probe_resolution,59.9,1600x900,48x36,60.0,0.0,1,0.061,11.97
+composite,_Vovan + Geiss - Bass With Flover (Feedback Mix ORIG).milk,fine_selection,60.0,1280x720,48x36,60.0,0.0,1,0.734,6.73,probe_resolution,59.8,1600x900,48x36,60.0,0.28,1,0.679,8.97
