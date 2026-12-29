@@ -51,6 +51,29 @@ defmodule UniversalProxy.USB.StoreTest do
     assert {:ok, ^full} = Store.read(open(dir))
   end
 
+  test "only the active timer can reopen a failed store", %{tmp_dir: dir} do
+    path = Path.join(dir, "usb.dets")
+    File.write!(path, "broken")
+    pid = open(dir)
+    first = :sys.get_state(pid).reopen
+    assert is_integer(Process.cancel_timer(first))
+    send(pid, {:timeout, first, :reopen})
+    second = :sys.get_state(pid).reopen
+    assert is_reference(second) and second != first
+
+    File.rm!(path)
+    send(pid, {:timeout, first, :reopen})
+    assert {:error, :unavailable} = Store.read(pid)
+    assert :sys.get_state(pid).reopen == second
+
+    assert is_integer(Process.cancel_timer(second))
+    send(pid, {:timeout, second, :reopen})
+    assert {:ok, %{high: 0}} = Store.read(pid)
+    assert :sys.get_state(pid).reopen == nil
+    stop_supervised!(Store)
+    assert :undefined == :dets.info(__MODULE__)
+  end
+
   test "corruption is not a fresh store", %{tmp_dir: dir} do
     path = Path.join(dir, "usb.dets")
     File.write!(path, "broken")

@@ -21,10 +21,13 @@ defmodule UniversalProxy.USB.Store do
 
   @impl true
   def init(opts) do
+    Process.flag(:trap_exit, true)
+
     state = %{
       table: Keyword.get(opts, :table, __MODULE__),
       path: Keyword.get(opts, :path) || Path.join(@root, "usb.dets"),
       sync: Keyword.get(opts, :sync, &:dets.sync/1),
+      reopen: nil,
       snapshot: nil
     }
 
@@ -52,8 +55,7 @@ defmodule UniversalProxy.USB.Store do
 
   defp unavailable(state, error) do
     Logger.error("USB inventory unavailable: #{inspect(error)}")
-    Process.send_after(self(), :reopen, 5000)
-    state
+    %{state | reopen: :erlang.start_timer(5000, self(), :reopen)}
   end
 
   defp load(table, true) do
@@ -70,7 +72,16 @@ defmodule UniversalProxy.USB.Store do
   end
 
   @impl true
-  def handle_info(:reopen, state), do: {:noreply, open(state)}
+  def handle_info({:timeout, ref, :reopen}, %{reopen: ref, snapshot: nil} = state)
+      when is_reference(ref),
+      do: {:noreply, open(%{state | reopen: nil})}
+
+  def handle_info({:timeout, _, :reopen}, state), do: {:noreply, state}
+
+  # Preserve normal link semantics for non-parent exits. GenServer handles
+  # supervisor shutdown separately and runs terminate/2 to close DETS.
+  def handle_info({:EXIT, _, :normal}, state), do: {:noreply, state}
+  def handle_info({:EXIT, _, reason}, state), do: {:stop, reason, state}
 
   @impl true
   def handle_call(_, _, %{snapshot: nil} = state), do: {:reply, {:error, :unavailable}, state}
@@ -139,5 +150,6 @@ defmodule UniversalProxy.USB.Store do
   end
 
   @impl true
+  def terminate(_, %{snapshot: nil}), do: :ok
   def terminate(_, state), do: :dets.close(state.table)
 end
