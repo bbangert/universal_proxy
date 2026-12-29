@@ -25,17 +25,6 @@ defmodule UniversalProxy.ESPHome.EntityProvider do
   with `missing_state: true` rather than a bogus `0`, so HA shows them as
   unavailable.
 
-  ## USB storage entities
-
-  `usb_storage_free`/`usb_storage_used`/`usb_storage_share` are
-  advertised unconditionally on every target, unlike the Bluetooth
-  entities: advertisements freeze per-connection at accept time, so a
-  drive-conditional set would only pick up a plugged-in drive on the
-  next reconnect (an espex bounce), not live. Instead the two sensors
-  report `missing_state: true` while `UniversalProxy.Storage.state/0`
-  reports no `capacity` (no drive mounted); the binary sensor always has
-  a real value (`false` when off/no drive).
-
   ## TV display mode select
 
   With the TV UI on (`UniversalProxy.Display.ui?/0`) a "TV display mode"
@@ -89,15 +78,16 @@ defmodule UniversalProxy.ESPHome.EntityProvider do
 
   alias Espex.Proto
 
-  alias UniversalProxy.{Audio, Bluetooth, Display, FirmwareUpdate, Storage, System}
+  alias UniversalProxy.{Audio, Bluetooth, Display, FirmwareUpdate, System}
   alias UniversalProxy.Bluetooth.{RadioMonitor, Stats}
   alias UniversalProxy.Display.Mode
   alias UniversalProxy.ESPHome.Clients
-  alias UniversalProxy.ESPHome.EntityProvider.MeshSync
+  alias UniversalProxy.ESPHome.EntityProvider.{MeshSync, Publication}
   alias UniversalProxy.FirmwareUpdate.ConfigStore
   alias UniversalProxy.LedStream.Store, as: LedStreamStore
   alias UniversalProxy.TuyaMesh
   alias UniversalProxy.TuyaMesh.{Commander, Entities, Store}
+  alias UniversalProxy.USB.Command, as: USBCommand
 
   @mesh_opts [
     debounce_ms: :mesh_debounce_ms,
@@ -195,21 +185,6 @@ defmodule UniversalProxy.ESPHome.EntityProvider do
       name: "Active Audio Outputs",
       decimals: 0
     },
-    %{
-      object_id: "usb_storage_free",
-      type: :sensor,
-      name: "USB Storage Free",
-      device_class: "data_size",
-      unit: "GB",
-      decimals: 1
-    },
-    %{
-      object_id: "usb_storage_used",
-      type: :sensor,
-      name: "USB Storage Used",
-      unit: "%",
-      decimals: 0
-    },
     # text sensors
     %{object_id: "firmware_version", type: :text_sensor, name: "Firmware Version"},
     %{object_id: "board_target", type: :text_sensor, name: "Board / Target"},
@@ -228,12 +203,6 @@ defmodule UniversalProxy.ESPHome.EntityProvider do
       object_id: "audio_streaming",
       type: :binary_sensor,
       name: "Audio Streaming",
-      device_class: "running"
-    },
-    %{
-      object_id: "usb_storage_share",
-      type: :binary_sensor,
-      name: "USB Storage Share",
       device_class: "running"
     },
     # config buttons
@@ -300,8 +269,17 @@ defmodule UniversalProxy.ESPHome.EntityProvider do
   @impl Espex.EntityProvider
   def list_entities do
     case GenServer.call(__MODULE__, :list_entities) do
-      :defer -> exit({:shutdown, :tuya_mesh_unknown})
-      entities -> entities
+      :defer ->
+        exit({:shutdown, :tuya_mesh_unknown})
+
+      entities ->
+        # Espex registers the accepting connection before reading config.
+        # A refresh between that read and our reply invalidates the accept.
+        receive do
+          {:espex_disconnect, _} -> exit({:shutdown, :inventory_changed})
+        after
+          0 -> entities
+        end
     end
   end
 
@@ -363,6 +341,11 @@ defmodule UniversalProxy.ESPHome.EntityProvider do
   @doc false
   # `handle_command/2` against the provider `server` (tests).
   @spec handle_command(struct(), map(), GenServer.server()) :: :ok
+  def handle_command(%{__struct__: kind, device_id: id} = command, context, server)
+      when kind in [Proto.SwitchCommandRequest, Proto.NumberCommandRequest] and id != 0 do
+    GenServer.cast(server, {:usb_command, command, match?(%{encrypted?: true}, context)})
+  end
+
   def handle_command(command, %{encrypted?: false} = _context, server) do
     case privileged_object_id(command) do
       nil ->
@@ -454,14 +437,23 @@ defmodule UniversalProxy.ESPHome.EntityProvider do
   end
 
   @impl GenServer
+  def handle_call(:list_entities, _from, %{mesh: %{pending: pending}} = state)
+      when not is_nil(pending), do: {:reply, :defer, state}
+
   def handle_call(:list_entities, _from, state) do
-    case MeshSync.advertisements(state.mesh) do
+    defer_usb =
+      not state.mesh.usb_known and
+        Elixir.System.monotonic_time(:millisecond) < state.mesh.defer_until
+
+    case if(defer_usb, do: :defer, else: MeshSync.advertisements(state.mesh)) do
       :defer ->
         Logger.info("EntityProvider: Tuya mesh not read yet; refusing a connection")
         {:reply, :defer, state}
 
       mesh ->
-        {:reply, advertisements(@specs, state.supported?, state.display?) ++ mesh, state}
+        {:reply,
+         advertisements(@specs, state.supported?, state.display?) ++ mesh ++ state.mesh.usb.ads,
+         state}
     end
   end
 
@@ -470,7 +462,7 @@ defmodule UniversalProxy.ESPHome.EntityProvider do
   def handle_call(:initial_states, _from, state) do
     {:reply,
      state_responses(@specs, state.last, state.supported?, state.display?) ++
-       MeshSync.state_responses(state.mesh), state}
+       MeshSync.state_responses(state.mesh) ++ state.mesh.usb.states, state}
   end
 
   def handle_call(:mesh_devices, _from, state), do: {:reply, MeshSync.devices(state.mesh), state}
@@ -539,6 +531,12 @@ defmodule UniversalProxy.ESPHome.EntityProvider do
 
   def handle_info({:led_stream_retry, _stale}, state), do: {:noreply, state}
 
+  def handle_info({:usb_observe, key}, state) do
+    republish_usb(state, key)
+    if pid = Process.whereis(UniversalProxy.USB.Watcher), do: send(pid, :refresh)
+    {:noreply, state}
+  end
+
   def handle_info(msg, state) do
     case MeshSync.handle_info(msg, state.mesh) do
       {:ok, mesh} -> {:noreply, put_mesh(state, mesh)}
@@ -547,6 +545,11 @@ defmodule UniversalProxy.ESPHome.EntityProvider do
   end
 
   # Read every source, push only changed values, and return the new state.
+  defp republish_usb(state, key) do
+    for %{key: ^key} = response <- state.mesh.usb.states,
+        do: state.mesh.push.(state.server, response)
+  end
+
   defp do_poll(state) do
     values = read_all(state)
 
@@ -592,6 +595,25 @@ defmodule UniversalProxy.ESPHome.EntityProvider do
   end
 
   @impl GenServer
+  def handle_cast({:usb_command, request, encrypted}, state) do
+    controls = Map.get(state.mesh.usb, :controls, %{})
+
+    case USBCommand.authorize(request, encrypted, controls) do
+      {:ok, command} ->
+        provider = self()
+
+        Task.Supervisor.start_child(UniversalProxy.TaskSupervisor, fn ->
+          USBCommand.execute(command)
+          send(provider, {:usb_observe, request.key})
+        end)
+
+      :denied ->
+        republish_usb(state, request.key)
+    end
+
+    {:noreply, state}
+  end
+
   def handle_cast({:command, %Proto.ButtonCommandRequest{key: key}}, state) do
     case Map.get(state.keys, key) do
       "factory_reset" -> System.factory_reset()
@@ -751,6 +773,12 @@ defmodule UniversalProxy.ESPHome.EntityProvider do
     MeshSync.new(
       passed ++
         [
+          usb_source:
+            Keyword.get(
+              opts,
+              :usb_source,
+              if(Keyword.get(opts, :name, __MODULE__) == __MODULE__, do: &Publication.snapshot/0)
+            ),
           enabled?: supported?,
           subscribe?: Keyword.get(opts, :subscribe, true),
           extra_topics: extra_topics,
@@ -1016,8 +1044,6 @@ defmodule UniversalProxy.ESPHome.EntityProvider do
     wifi = safe(sources.wifi, nil)
     firmware = safe(sources.firmware, %{})
     audio = safe(sources.audio, [])
-    storage = safe(sources.storage, %{drives: [], mount: nil, share: :off, capacity: nil})
-    capacity = Map.get(storage, :capacity)
 
     base = %{
       "cpu_temperature" => Map.get(metrics, :cpu_temp_c),
@@ -1030,9 +1056,6 @@ defmodule UniversalProxy.ESPHome.EntityProvider do
       "api_clients" => safe(sources.clients_count, nil),
       "audio_outputs_active" => count_connected(audio),
       "audio_streaming" => any_streaming?(audio),
-      "usb_storage_free" => storage_free_gb(capacity),
-      "usb_storage_used" => capacity && Map.get(capacity, :used_pct),
-      "usb_storage_share" => Map.get(storage, :share) == :running,
       "firmware_version" => Map.get(firmware, :version),
       "board_target" => Map.get(firmware, :target),
       "network_type" => network_type_label(safe(sources.network_type, :disconnected)),
@@ -1186,12 +1209,6 @@ defmodule UniversalProxy.ESPHome.EntityProvider do
   defp to_float(v) when is_float(v), do: v
   defp to_float(_), do: 0.0
 
-  # Decimal GB (÷ 1_000_000_000), matching the "GB"/1-decimal unit in the
-  # `usb_storage_free` spec — `nil` capacity (no drive mounted) stays `nil`
-  # so the sensor reports `missing_state`, not a bogus `0.0`.
-  defp storage_free_gb(nil), do: nil
-  defp storage_free_gb(capacity), do: Map.get(capacity, :free_bytes) / 1_000_000_000
-
   defp count_connected(rows), do: Enum.count(rows, &(Map.get(&1, :connection) == :connected))
   defp any_streaming?(rows), do: Enum.any?(rows, &(Map.get(&1, :stream) != nil))
   defp any_powered?(adapters), do: Enum.any?(adapters, &(Map.get(&1, :powered) == true))
@@ -1258,7 +1275,6 @@ defmodule UniversalProxy.ESPHome.EntityProvider do
       ip: &device_ip/0,
       clients_count: &client_count/0,
       audio: &Audio.Server.list_outputs/0,
-      storage: &Storage.state/0,
       bt_stats: &Stats.current/0,
       adapters: &bt_adapters/0,
       # updater_state/0, not state/0: the entity needs to tell "Updater is

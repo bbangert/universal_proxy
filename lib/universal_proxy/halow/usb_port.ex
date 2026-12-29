@@ -44,6 +44,8 @@ defmodule UniversalProxy.HaLow.UsbPort do
 
   require Logger
 
+  alias UniversalProxy.USB.Inventory
+
   @slot_re ~r/\A(\d{1,3})-(\d{1,3}(?:\.\d{1,3}){0,6})\z/
   @attr_re ~r"\Abus/usb/devices/(?:\d{1,3}-[\d.]{1,27}:1\.0/(?:usb\d{1,3}|\d{1,3}-[\d.]{1,27})-port\d{1,3}/disable|\d{1,3}-[\d.]{1,27}/authorized)\z"
   @off_ms 3_000
@@ -92,6 +94,16 @@ defmodule UniversalProxy.HaLow.UsbPort do
   """
   @spec power_cycle(String.t(), keyword()) :: {:ok, method()} | {:error, term()}
   def power_cycle(slot, opts \\ []) do
+    budget =
+      Keyword.get(opts, :off_ms, @off_ms) + Keyword.get(opts, :reappear_ms, @reappear_ms) +
+        Keyword.get(opts, :retry_ms, @retry_ms) + 2 * Keyword.get(opts, :poll_ms, @poll_ms)
+
+    Inventory.during_reset(slot, Keyword.get(opts, :reset_ms, budget), fn ->
+      do_power_cycle(slot, opts)
+    end)
+  end
+
+  defp do_power_cycle(slot, opts) do
     root = Keyword.get(opts, :sys_root, "/sys")
 
     with {:ok, rel} <- disable_path(slot) do

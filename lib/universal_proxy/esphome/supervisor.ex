@@ -58,7 +58,7 @@ defmodule UniversalProxy.ESPHome.Supervisor do
 
   alias UniversalProxy.Audio.HomeAssistantPairing
   alias UniversalProxy.Bluetooth.Settings, as: BluetoothSettings
-  alias UniversalProxy.ESPHome.EntityProvider.MeshSync
+  alias UniversalProxy.ESPHome.EntityProvider.{MeshSync, Publication}
   alias UniversalProxy.Hardware
   alias UniversalProxy.TuyaMesh.Commander
   alias UniversalProxy.UART.Enumerate
@@ -91,7 +91,12 @@ defmodule UniversalProxy.ESPHome.Supervisor do
   @impl true
   def init(init_arg) do
     opts = if Keyword.keyword?(init_arg), do: init_arg, else: []
-    mesh_devices_fun = Keyword.get(opts, :mesh_devices_fun, &MeshSync.boot_devices/0)
+
+    mesh_devices_fun =
+      Keyword.get(opts, :mesh_devices_fun, fn ->
+        MeshSync.boot_devices() ++ Publication.boot_devices()
+      end)
+
     live_devices_fun = Keyword.get(opts, :live_devices_fun, &EntityProvider.mesh_devices/0)
 
     # Seed the persisted PSK into device_config so a previously

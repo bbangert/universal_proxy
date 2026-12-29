@@ -48,6 +48,7 @@ defmodule UniversalProxy.Audio.Server do
   require Logger
 
   alias UniversalProxy.Audio.{DisplayRoles, MdnsDiscovery, Params, Player, Store}
+  alias UniversalProxy.USB.Command, as: USBCommand
 
   @pubsub UniversalProxy.PubSub
   @hotplug_interval 5_000
@@ -330,6 +331,24 @@ defmodule UniversalProxy.Audio.Server do
   end
 
   @impl true
+  def handle_call({:usb_control, target, key, value}, from, state) do
+    audio_key = USBCommand.audio_key(target)
+
+    cond do
+      not USBCommand.current?(target, key) ->
+        {:reply, {:error, :stale}, state}
+
+      target.field == :enabled ->
+        handle_call({:set_enabled, audio_key, value}, from, state)
+
+      MapSet.member?(state.volume_external, audio_key) ->
+        {:reply, {:error, :external_volume}, state}
+
+      true ->
+        handle_call({:update_config, audio_key, %{target.field => value}}, from, state)
+    end
+  end
+
   def handle_call(:list_outputs, _from, state) do
     rows =
       state.outputs

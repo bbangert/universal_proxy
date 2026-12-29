@@ -110,6 +110,7 @@ defmodule UniversalProxy.Audio.Input.Server do
 
   alias UniversalProxy.Audio.Input.{DeviceInfo, Enumerate, Source, Store}
   alias UniversalProxy.Audio.Player
+  alias UniversalProxy.USB.Command, as: USBCommand
 
   @pubsub UniversalProxy.PubSub
   @hotplug_interval 5_000
@@ -345,6 +346,18 @@ defmodule UniversalProxy.Audio.Input.Server do
   end
 
   @impl GenServer
+  def handle_call({:usb_control, target, key, value}, from, state) do
+    audio_key = USBCommand.audio_key(target)
+    field = if target.field == :line_sense, do: :enabled, else: target.field
+
+    with true <- USBCommand.current?(target, key),
+         {:ok, patch} <- Store.validate_line_sense(%{field => value}) do
+      handle_call({:set_line_sense, audio_key, patch}, from, state)
+    else
+      _ -> {:reply, {:error, :stale}, state}
+    end
+  end
+
   def handle_call(:list_inputs, _from, state) do
     rows =
       state.inputs

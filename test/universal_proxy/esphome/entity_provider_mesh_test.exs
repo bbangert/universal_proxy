@@ -1021,4 +1021,26 @@ defmodule UniversalProxy.ESPHome.EntityProviderMeshTest do
       assert Enum.count(Registry.keys(pubsub, self()), &(&1 == "firmware_update")) == 1
     end
   end
+
+  test "USB and mesh updates preserve each other and reading changes do not reconnect" do
+    {sources, put} = start_inputs()
+    usb = %Device{id: 0x80000000, name: "DAC"}
+    empty = %{devices: [], ads: [], states: []}
+    source = start_supervised!({Agent, fn -> empty end}, id: :usb)
+    pid = start_provider(sources, usb_source: fn -> Agent.get(source, & &1) end)
+    {:ok, mesh} = EP.mesh_devices(pid)
+    Agent.update(source, fn s -> %{s | devices: [usb]} end)
+    send(pid, :usb_changed)
+    assert EP.mesh_devices(pid) == {:ok, mesh ++ [usb]}
+    assert espex_calls() == [:update_device_config, :disconnect_clients]
+    Agent.update(source, fn s -> %{s | states: [:reading]} end)
+    send(pid, :usb_changed)
+    assert :reading in GenServer.call(pid, :initial_states)
+    assert espex_calls() == []
+    put.(:inventory, {:ok, summary(%{groups: []})})
+    send(pid, {:tuya_mesh_store, :inventory_changed})
+    settle(pid)
+    assert {:ok, [_, _, ^usb]} = EP.mesh_devices(pid)
+    assert espex_calls() == [:update_device_config, :disconnect_clients]
+  end
 end

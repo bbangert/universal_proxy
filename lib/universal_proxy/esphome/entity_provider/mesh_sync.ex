@@ -68,6 +68,7 @@ defmodule UniversalProxy.ESPHome.EntityProvider.MeshSync do
 
   alias Espex.DeviceConfig.Device
   alias UniversalProxy.ESPHome.EntityProvider
+  alias UniversalProxy.ESPHome.EntityProvider.Publication
   alias UniversalProxy.TuyaMesh
   alias UniversalProxy.TuyaMesh.{Entities, Store, WallClock}
 
@@ -81,6 +82,10 @@ defmodule UniversalProxy.ESPHome.EntityProvider.MeshSync do
   @type t :: %__MODULE__{}
 
   defstruct enabled?: false,
+            usb: %{devices: [], ads: [], states: []},
+            usb_source: nil,
+            usb_known: true,
+            version: 0,
             subscribe?: true,
             server: Espex.Server,
             pubsub: UniversalProxy.PubSub,
@@ -126,6 +131,7 @@ defmodule UniversalProxy.ESPHome.EntityProvider.MeshSync do
     retry_ms = Keyword.get(opts, :retry_ms, @default_retry_ms)
 
     %__MODULE__{
+      usb_source: Keyword.get(opts, :usb_source),
       enabled?: Keyword.get(opts, :enabled?, false),
       subscribe?: Keyword.get(opts, :subscribe?, true),
       server: Keyword.get(opts, :server, Espex.Server),
@@ -155,7 +161,10 @@ defmodule UniversalProxy.ESPHome.EntityProvider.MeshSync do
   with `devices/1`.
   """
   @spec start(t()) :: t()
-  def start(%__MODULE__{enabled?: false} = t), do: t
+  def start(%__MODULE__{enabled?: false} = t) do
+    if t.usb_source, do: schedule_check(t)
+    Publication.refresh(%{t | source: :disabled, defer_until: now() + t.defer_ms}, false)
+  end
 
   def start(t) do
     {t, _added} = if t.subscribe?, do: subscribe(t), else: {t, []}
@@ -168,6 +177,7 @@ defmodule UniversalProxy.ESPHome.EntityProvider.MeshSync do
         t -> t
       end
 
+    t = Publication.refresh(t, false)
     t = read_status(t)
     if t.status, do: %{t | live: live_of(t, t.status)}, else: t
   end
@@ -177,9 +187,9 @@ defmodule UniversalProxy.ESPHome.EntityProvider.MeshSync do
   known yet (see the moduledoc).
   """
   @spec devices(t()) :: {:ok, [Device.t()]} | {:error, :unknown}
-  def devices(%__MODULE__{enabled?: false}), do: {:ok, []}
+  def devices(%{usb_known: false}), do: {:error, :unknown}
   def devices(%{source: :none}), do: {:error, :unknown}
-  def devices(t), do: {:ok, t.desired.devices}
+  def devices(t), do: {:ok, Publication.all_devices(t)}
 
   @doc """
   The desired build's advertisements, or `:defer` while nothing is known
@@ -249,6 +259,16 @@ defmodule UniversalProxy.ESPHome.EntityProvider.MeshSync do
   `:unhandled` otherwise.
   """
   @spec handle_info(term(), t()) :: {:ok, t()} | :unhandled
+  def handle_info(:usb_changed, t), do: {:ok, Publication.refresh(t, true)}
+
+  def handle_info(:mesh_check, %{enabled?: false} = t) do
+    schedule_check(t)
+    {:ok, t |> Publication.refresh(true) |> verify_applied()}
+  end
+
+  def handle_info({:mesh_apply, token}, %{apply_timer: token} = t) when is_reference(token),
+    do: {:ok, Publication.apply_pending(%{t | apply_timer: nil})}
+
   def handle_info(_msg, %__MODULE__{enabled?: false}), do: :unhandled
 
   # The registry's exit signals, trapped (see "Subscriptions"): its :DOWN
@@ -264,9 +284,6 @@ defmodule UniversalProxy.ESPHome.EntityProvider.MeshSync do
   def handle_info({:mesh_read, token}, %{read_timer: token} = t),
     do: {:ok, read(%{t | read_timer: nil}, true)}
 
-  def handle_info({:mesh_apply, token}, %{apply_timer: token} = t),
-    do: {:ok, apply_pending(%{t | apply_timer: nil})}
-
   def handle_info({:mesh_resubscribe, token}, %{sub_timer: token} = t),
     do: {:ok, ensure_subscribed(%{t | sub_timer: nil})}
 
@@ -275,7 +292,7 @@ defmodule UniversalProxy.ESPHome.EntityProvider.MeshSync do
   def handle_info(:mesh_check, t) do
     schedule_check(t)
     t = if t.subscribe?, do: ensure_subscribed(t), else: t
-    {:ok, t |> verify_applied() |> refresh_live()}
+    {:ok, t |> Publication.refresh(true) |> verify_applied() |> refresh_live()}
   end
 
   def handle_info({:DOWN, mon, :process, _pid, _reason}, %{pubsub_mon: {_pid2, mon}} = t),
@@ -315,7 +332,7 @@ defmodule UniversalProxy.ESPHome.EntityProvider.MeshSync do
 
         cond do
           same?(build, t.desired) -> t
-          apply? -> apply_pending(%{t | desired: build, pending: :update})
+          apply? -> Publication.changed(%{t | desired: build})
           true -> %{t | desired: build}
         end
 
@@ -469,77 +486,8 @@ defmodule UniversalProxy.ESPHome.EntityProvider.MeshSync do
     ArgumentError -> :ok
   end
 
-  # ── Apply ────────────────────────────────────────────────────────────
-
-  # Only a build that was read (or the last good one) is ever pushed: an
-  # unknown one is a placeholder, and pushing it would make HA delete the
-  # mesh Espex still holds.
-  defp apply_pending(%{source: :none} = t), do: t
-  defp apply_pending(%{pending: nil} = t), do: t
-
-  defp apply_pending(%{pending: :update} = t) do
-    Logger.info("EntityProvider: Tuya mesh entities changed; updating Home Assistant")
-
-    case espex(fn -> t.update_device_config.(t.server, devices: t.desired.devices) end) do
-      :ok ->
-        apply_pending(%{t | pending: :reconnect})
-
-      error ->
-        Logger.debug(
-          "EntityProvider: mesh sub-device update failed (#{inspect(error)}); retrying"
-        )
-
-        retry_apply(t)
-    end
-  end
-
-  defp apply_pending(%{pending: :reconnect} = t) do
-    case espex(fn -> t.disconnect_clients.(t.server) end) do
-      :ok ->
-        %{t | pending: nil, apply_timer: nil, apply_backoff_ms: t.retry_ms}
-
-      error ->
-        Logger.debug(
-          "EntityProvider: Home Assistant reconnect failed (#{inspect(error)}); retrying"
-        )
-
-        retry_apply(t)
-    end
-  end
-
-  defp retry_apply(%{apply_timer: token} = t) when is_reference(token), do: t
-
-  defp retry_apply(t) do
-    token = make_ref()
-    Process.send_after(self(), {:mesh_apply, token}, t.apply_backoff_ms)
-    %{t | apply_timer: token, apply_backoff_ms: backoff(t.apply_backoff_ms)}
-  end
-
-  # Unknown: nothing to compare Espex with; only the read is retried.
   defp verify_applied(%{source: :none} = t), do: arm_read(t, t.read_backoff_ms)
-
-  # An Espex that started on other sub-devices than `desired`.
-  defp verify_applied(%{pending: nil} = t) do
-    case espex(fn -> t.espex_devices.(t.server) end) do
-      devices when is_list(devices) and devices != t.desired.devices ->
-        Logger.info("EntityProvider: Espex holds other Tuya mesh sub-devices; updating")
-        apply_pending(%{t | pending: :update})
-
-      _same_or_down ->
-        t
-    end
-  end
-
-  defp verify_applied(t), do: t
-
-  # Espex down or restarting: a call exits, its registry raises.
-  defp espex(fun) do
-    fun.()
-  rescue
-    ArgumentError -> {:error, :not_running}
-  catch
-    :exit, _reason -> {:error, :not_running}
-  end
+  defp verify_applied(t), do: Publication.verify_applied(t)
 
   defp espex_devices(server), do: Espex.Server.device_config(server).devices
 

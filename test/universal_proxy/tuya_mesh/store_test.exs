@@ -62,6 +62,14 @@ defmodule UniversalProxy.TuyaMesh.StoreTest do
     end
   end
 
+  test "invalid stored allocator cannot overwrite or reuse an ID", %{store: store, table: table} do
+    ids = %{{:group, 1} => 0x80000000}
+    :ok = :dets.insert(table, [{:device_ids, ids}, {:next_device_id, 2}])
+    assert {:error, :invalid_device_ids} = Store.allocate_device_ids([{:group, 2}], store)
+    assert Store.device_ids(store) == ids
+    assert :dets.lookup(table, :next_device_id) == [{:next_device_id, 2}]
+  end
+
   describe "opening" do
     test "restricts the file to 0600", %{path: path} do
       assert %File.Stat{mode: mode} = File.stat!(path)

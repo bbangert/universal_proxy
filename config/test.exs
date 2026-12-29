@@ -1,5 +1,9 @@
 import Config
 
+# Do not import the host USB topology into singleton ESPHome tests.
+config :universal_proxy, :usb_discovery, false
+config :universal_proxy, :usb_store_path, "_build/test/usb.dets"
+
 # We don't run a server during test. If one is required,
 # you can enable the server option below.
 config :universal_proxy, UniversalProxyWeb.Endpoint,
