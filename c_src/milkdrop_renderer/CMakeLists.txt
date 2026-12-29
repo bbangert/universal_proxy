@@ -72,7 +72,7 @@ endif()
 # CMakeCache.txt. For scratch builds against a local checkout set
 # MILKDROP_PROJECTM_SOURCE_DIR (the mix compiler forwards it as
 # FETCHCONTENT_SOURCE_DIR_PROJECTM).
-set(PROJECTM_REF "bbaf7b7b99fef413937f0e3caad08ba451a0a67e" # es2/blur-direct-render
+set(PROJECTM_REF "71aab770417692bd5f29917015ad3223ee319aea" # pi/render-optimizations
     CACHE STRING "projectM fork commit SHA to pin" FORCE)
 
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
@@ -88,24 +88,26 @@ set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
 set(BUILD_DOCS OFF CACHE BOOL "" FORCE)
 set(BUILD_TRANSLATOR_HARNESS OFF CACHE BOOL "" FORCE)
 
-option(MILKDROP_OPTIMIZED "Build the Raspberry Pi projectM optimizations" OFF)
+option(MILKDROP_OPTIMIZED "Enable the optional Pi rendering features" OFF)
+option(MILKDROP_TEXEL_OFFSETS "Precompute feedback sampling offsets on the CPU" OFF)
+option(MILKDROP_LINE_AA "Use analytic coverage on GLES3 custom waveform lines" OFF)
+foreach(feature TEXEL_OFFSETS LINE_AA)
+    if(MILKDROP_OPTIMIZED AND NOT MILKDROP_GLES2 AND MILKDROP_${feature})
+        set(PROJECTM_${feature} ON CACHE BOOL "" FORCE)
+    else()
+        set(PROJECTM_${feature} OFF CACHE BOOL "" FORCE)
+    endif()
+endforeach()
+
 include(FetchContent)
-if(MILKDROP_OPTIMIZED)
-    # Populate only. Build a patched copy without modifying the fetched
-    # checkout or a developer's source override.
-    set(_populate_only SOURCE_SUBDIR _populate_only)
-endif()
 FetchContent_Declare(
     projectm
     GIT_REPOSITORY https://github.com/bbangert/projectm.git
     GIT_TAG        ${PROJECTM_REF}
     GIT_SUBMODULES vendor/projectm-eval
-    ${_populate_only}
 )
 FetchContent_MakeAvailable(projectm)
 if(MILKDROP_OPTIMIZED)
-    include(OptimizedProjectM.cmake)
-    add_subdirectory("${_optimized_src}" "${projectm_BINARY_DIR}")
     option(MILKDROP_VERIFY_NEON "Compare NEON equation results with scalar execution (test builds)" OFF)
     if(MILKDROP_VERIFY_NEON)
         target_compile_definitions(MilkdropPreset PRIVATE PROJECTM_VERIFY_NEON=1)

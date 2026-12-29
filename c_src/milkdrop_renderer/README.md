@@ -306,6 +306,8 @@ projectM-pretranslate-presets --target es100 <pack> <pack>/presets
 
 (built with `-DBUILD_TRANSLATOR_HARNESS=ON`; it writes `<pack>/shaders/`).
 The `stats` event's `cached_stages` shows the hit rate.
+The pinned translator uses version 2 cache keys. Older packs still load,
+but need rebuilding to restore pre-translated shader hits on Pi 3.
 
 ## How it renders
 
@@ -467,8 +469,10 @@ direct-render blur passes.
 ### Firmware defaults
 
 The `rpi3`, `rpi4` and `rpi5` builds set `MILKDROP_OPTIMIZED=ON`.
-CMake copies the pinned checkout into the target build directory and
-applies the patches in [build order](OptimizedProjectM.cmake).
+The [Pi rendering branch](https://github.com/bbangert/projectm/tree/pi/render-optimizations)
+contains the engine optimizations. CMake builds the pinned revision directly.
+Universal Proxy selects the runtime defaults and passes the GLES3-only
+`PROJECTM_LINE_AA` and `PROJECTM_TEXEL_OFFSETS` switches to the fork.
 All three use direct output, adaptive mesh, fast selection, refresh-aware
 pacing and RAM-only performance history.
 
@@ -507,10 +511,8 @@ Use the `:baseline` benchmark setting to compare the original path and
 delete the setting to restore the board default.
 
 For a normal firmware build, leave `MILKDROP_PROJECTM_SOURCE_DIR` unset.
-To use a local fork, supply an **unpatched** checkout with the bundled
-evaluator initialized. CMake applies the patch series to a build-directory
-copy even when a local checkout is supplied. Manually applying a patch from this
-series to the checkout would make CMake apply it twice.
+For local development, use a checkout of the pinned Pi branch with its
+bundled evaluator initialized. Changes to that checkout are compiled directly.
 
 ```sh
 git -C /workspaces/projectm submodule update --init vendor/projectm-eval
@@ -558,25 +560,25 @@ stream.
 ## HDMI baseline and output-copy experiment
 
 Use the same firmware binary for both trials. The build already includes
-[borrowed output](borrow-output.patch) and the later optimizations.
+[borrowed output](https://github.com/bbangert/projectm/commit/41aa13bfb7a4a0435e1858b7f1e8a03170f5e2c4) and the later optimizations.
 Select the paths at runtime using the benchmark settings below.
 Both use the normal display handover and existing cost guard.
 
 The experiment skips the final projectM copy by sampling its
 output immediately in the existing GL upscaler. The preset keeps ownership.
 Transitions, active user sprites and sentinel checks still use the internal
-FBO. Requesting the experiment on an unpatched build fails at startup.
+FBO. Requesting the experiment without the fork API fails at startup.
 
 For an off-device correctness check with Mesa, run this from the repository
 root. Set `MILKDROP_PROJECTM_SOURCE_DIR` to the absolute path of the same
-unpatched checkout described above. The standalone build needs
-`MILKDROP_OPTIMIZED=ON` to apply the firmware patch series.
+checkout described above. Set `MILKDROP_OPTIMIZED=ON` to allow the
+firmware’s optional GLES3 features.
 
 ```sh
 for gles2 in ON OFF; do
   build=$(mktemp -d)
   cmake -S c_src/milkdrop_renderer -B "$build" -DMILKDROP_GLES2="$gles2" \
-    -DFETCHCONTENT_SOURCE_DIR_PROJECTM="${MILKDROP_PROJECTM_SOURCE_DIR:?Set the unpatched projectM checkout path}" \
+    -DFETCHCONTENT_SOURCE_DIR_PROJECTM="${MILKDROP_PROJECTM_SOURCE_DIR:?Set the Pi fork projectM checkout path}" \
     -DMILKDROP_OPTIMIZED=ON -DMILKDROP_BORROW_TEST=ON -DCMAKE_BUILD_TYPE=Release
   cmake --build "$build" --target milkdrop_borrow_test -j4
   EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 "$build/milkdrop_borrow_test"
@@ -614,7 +616,7 @@ upscaling and checks transition fallback. It cannot measure HDMI performance.
 
 ### Feedback and display scaling trials
 
-[Feedback optimizations](feedback.patch) are selected by a bit mask.
+[Feedback optimizations](https://github.com/bbangert/projectm/commit/e7c99771cbb31649efb795fb7f6d4a3713619c4b) are selected by a bit mask.
 The renderer accepts `--feedback-options N` with the following additive bits.
 Zero keeps the original feedback passes. Any explicit value enables stats.
 
@@ -642,7 +644,7 @@ preset enabling motion vectors after startup, individually and combined.
 
 ### Direct composite and adaptive mesh trials
 
-[Direct output](direct-output.patch) adds two runtime options.
+[Direct output](https://github.com/bbangert/projectm/commit/fd12c8c062df6e98fe47384c19c3ed62cf7dd416) adds two runtime options.
 
 * `--direct-output` enables the plane scaling and borrowed output trials.
   When the internal size matches the screen or has passed the plane test,
@@ -652,7 +654,7 @@ preset enabling motion vectors after startup, individually and combined.
   can replay just that composite into a texture to seed the incoming
   preset. Warm-up checks, blends, sprites and unsupported scaling retain
   the existing paths.
-* [Classic direct output](classic-direct.patch) adds feedback bit 256.
+* [Classic direct output](https://github.com/bbangert/projectm/commit/e03af4f742bc38b4f9c41583ee70ac56265b00d1) adds feedback bit 256.
   Use `:classic_direct` (mask 511) and compare with
   `:predictive_intermediate` (mask 255) to isolate this change.
   With folded flips enabled, classic gamma or video echo starts
@@ -722,7 +724,7 @@ before starting MilkDrop. Compare with `:high_refresh` using the same
 preset and HDMI timing. Both include the adaptive mesh, direct output
 and feedback options. The standalone `--refresh-aware` flag enables
 the high-refresh ladder and cadence checks independently of projectM
-patches. Explicit `--interval` keeps the original pacing policy.
+settings. Explicit `--interval` keeps the original pacing policy.
 
 The guard measures DRM presentation timestamps after settling. Each
 window spans at least two seconds. At 120 Hz, interval 1 targets 120 FPS
@@ -742,7 +744,7 @@ HDMI timing. Short presets can rotate before the search completes.
 
 ### Faster resolution selection
 
-Use `:fast_selection` in place of `:refresh_aware` for the patched
+Use `:fast_selection` in place of `:refresh_aware` for the optimized
 renderer trial. The standalone `--fast-selection` flag includes
 `--refresh-aware` and its ladder. Explicit `--interval` still takes
 precedence. Firmware enables fast selection.
@@ -829,7 +831,7 @@ cache and existing preset settings.
 
 ### Fold texture flips into sampling
 
-The [folded flips patch](folded-flips.patch) also modifies the embedded default warp shaders.
+The [folded flips commit](https://github.com/bbangert/projectm/commit/252979340d5b6d8ee0a4ce1bfa4e6b43a26e4b0c) also modifies the embedded default warp shaders.
 
 Feedback bit 8 enables this trial. Compare mask 15 with mask 7, or
 `:folded_flips` with `:fast_selection` in the application benchmark
@@ -853,7 +855,7 @@ shader error during warm-up.
 
 ### Skip tile loads before full overwrites
 
-[Feedback bit 16](tile-discard.patch) clears the internal destination before full warp and
+[Feedback bit 16](https://github.com/bbangert/projectm/commit/ee36483cd83943ca9096538a107148b3a69c0ad1) clears the internal destination before full warp and
 composite draws so tile GPUs can skip loading its previous contents.
 The feedback source is a separate texture. On GLES3 the direct path
 invalidates the default framebuffer before drawing the scanout crop.
@@ -870,7 +872,7 @@ with `:folded_flips` in the application benchmark setting. Firmware includes til
 
 ### Per-vertex arithmetic trial
 
-[Mesh arithmetic](mesh-arithmetic.patch) uses the internal tree representation
+[Mesh arithmetic](https://github.com/bbangert/projectm/commit/68b468866b383661d05c2b9f4ba113793ae6c922) uses the internal tree representation
 of the pinned, bundled projectM-eval.
 
 Feedback bit 32 lowers straight-line per-vertex assignments to a list of
@@ -889,7 +891,7 @@ variant and report its resolution, mesh, FPS and late frames separately.
 
 ### Reusing per-frame mesh calculations
 
-The [mesh invariants patch](mesh-invariants.patch) adds bit 64
+The [mesh invariants commit](https://github.com/bbangert/projectm/commit/5790cf925283f4ae907724fe63d0efb80a1abd9c) adds bit 64
 to the arithmetic evaluator. Compare feedback masks 63 and 127 with
 identical profiles, or set `:milkdrop_benchmark` to `:mesh_invariants`
 for the trial. Predictive resolution selection remains separate.
@@ -928,7 +930,7 @@ during a blend.
 
 ### Extended mesh arithmetic
 
-The [mesh math patch](mesh-math.patch) adds feedback bit
+The [mesh math commit](https://github.com/bbangert/projectm/commit/eae96fb5b765c2e37ee5e9e696d634bf473cf463) adds feedback bit
 128 to the bit 32 arithmetic evaluator. It supports `sqr`, `sqrt`,
 `atan`, `min`, `max` and `if` with pure operands. Square root uses the
 absolute value of its input, as in the bundled interpreter. Both arms
@@ -986,7 +988,7 @@ and resolution to compare the paths. Every presentation is still measured.
 ### Double-precision NEON mesh equations
 
 Set `:milkdrop_benchmark` to `:neon_mesh` to add feedback bit 512 to
-`:sample_gpu` (mask 1023 instead of 511). The [projectM patch](neon-mesh.patch)
+`:sample_gpu` (mask 1023 instead of 511). The [projectM commit](https://github.com/bbangert/projectm/commit/94f4c9514246be00ae65c07905adb975df11239d)
 requires the arithmetic evaluator (bit 32), AArch64 NEON, GLES3 and
 double-precision projectM variables. Other builds retain scalar evaluation.
 
@@ -1078,7 +1080,7 @@ to the accepted size and blocks that retry until the next activation.
 
 The renderer emits a preset event with cause `step_up` on a probe and
 `step_down` on a rollback. Only accepted choices enter the RAM cache.
-The [resize patch](resize-feedback.patch) copies the feedback image at
+The [resize commit](https://github.com/bbangert/projectm/commit/548e4246ca1eb5197fa9e9f34965786988142111) copies the feedback image at
 a size change to retain trails. It also copies the other attachment for
 shaders that may discard pixels. The renderer sets projectM bit 1024
 internally for this mode. Stats report the requested feedback mask.
@@ -1092,7 +1094,7 @@ cadence verdict. See the [Absinthe trial](../../docs/plans/11_milkdrop_performan
 
 ### Precomputed texel offsets on GLES3
 
-Pi 4 firmware enables [CPU-computed offsets](texel-offsets.patch) by
+Pi 4 firmware enables [CPU-computed offsets](https://github.com/bbangert/projectm/commit/0af9ac520ee019ff175aba66e31e342925446f2d) by
 default for both Performance and Quality. Pi 3 and Pi 5 leave them off.
 Standalone optimized GLES3 builds can opt in with
 `-DMILKDROP_TEXEL_OFFSETS=ON`. This requires folded flips (feedback bit 8). The shader loader recognizes
@@ -1117,7 +1119,7 @@ sides of a Pi 4 comparison. Anti-aliasing affects
 custom waveform lines drawn into feedback. Dots, built-in waves, shapes
 and preset shader code keep their existing rendering paths.
 
-The [line patch](line-aa.patch) expands the smoothed wave into a connected
+The [line commit](https://github.com/bbangert/projectm/commit/e7b180c6f36d3230ce5bb7fec8993b861d150f21) expands the smoothed wave into a connected
 triangle strip in feedback-pixel units. The fragment shader weights alpha
 by coverage across a one-pixel edge. The core is one or two pixels wide.
 Thick additive waves draw the same strip twice to approximate the energy
