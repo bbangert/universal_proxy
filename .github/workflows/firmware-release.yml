@@ -3,6 +3,8 @@ name: Build Firmware Releases
 on:
   release:
     types: [created]
+  # Recover a published release whose original workflow failed before upload.
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -13,7 +15,34 @@ env:
   OTP_VERSION: "29.0.5"
 
 jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.select.outputs.tag }}
+      ref: ${{ steps.select.outputs.ref }}
+    steps:
+      - name: Select the published source
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            # Only recover the latest stable release before any assets exist.
+            release=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest")
+            TAG=$(jq -er 'select(.assets | length == 0) | .tag_name' <<< "$release")
+            [[ "$TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            ref=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)
+          else
+            ref=$GITHUB_SHA
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: release
     name: Build ${{ matrix.target }}
     runs-on: ubuntu-latest
     strategy:
@@ -47,6 +76,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.release.outputs.ref }}
 
       - name: Install system dependencies
         run: |
@@ -86,6 +117,16 @@ jobs:
       - name: Fetch dependencies
         run: mix deps.get
 
+      # Tailwind's Elixir installer limits certificate chain depth to two.
+      # Use the runner's TLS trust store and verify the pinned Linux binary.
+      - name: Install Tailwind CSS
+        run: |
+          mkdir -p _build
+          bin=_build/tailwind-linux-x64-3.4.17
+          curl -fsSL --retry 3 https://github.com/tailwindlabs/tailwindcss/releases/download/v3.4.17/tailwindcss-linux-x64 -o "$bin"
+          echo "7d24f7fa191d2193b78cd5f5a42a6093e14409521908529f42d80b11fde1f1d4  $bin" | sha256sum --check
+          chmod +x "$bin"
+
       - name: Build assets
         run: |
           mix assets.setup
@@ -102,7 +143,7 @@ jobs:
       - name: Upload firmware to release
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ github.event.release.tag_name }}
+          tag_name: ${{ needs.release.outputs.tag }}
           files: universal_proxy_${{ matrix.target }}.fw
 
   # Sign the release manifest via the reusable workflow published by the
@@ -116,13 +157,13 @@ jobs:
   # bare target key the device's target_fn returns (e.g. "rpi3").
   sign_manifest:
     name: Sign release manifest
-    needs: build
+    needs: [release, build]
     permissions:
       id-token: write
       contents: write
     uses: bbangert/nerves_github_updater/.github/workflows/sign-firmware.yml@0.1.0
     with:
-      tag: ${{ github.event.release.tag_name }}
+      tag: ${{ needs.release.outputs.tag }}
       asset-glob: universal_proxy_*.fw
       target-strip-prefix: universal_proxy_
       signing-backend: ${{ vars.FW_SIGNING_BACKEND || 'aws-kms' }}
