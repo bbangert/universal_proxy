@@ -1009,11 +1009,12 @@ option off for timing runs.
 Use `--direct-output --interval 1 --ladder 816x459 --composite-size 832x468`
 with the usual HDMI arguments to keep feedback at 816×459 and draw the
 final composite at 832×468. Use a single feedback size and a larger
-same-aspect composite size below the HDMI resolution. Use interval 2 for
+same-aspect composite size up to the HDMI resolution. Use interval 2 for
 60 fps on a 120 Hz mode. This experiment has no automatic rollback.
 
-The larger viewport uses the full scanout buffer and requires KMS plane
-scaling for the requested crop. Shader texture sizes and feedback remain
+The larger viewport uses the full scanout buffer. Native resolution needs
+no crop. Smaller viewports require KMS plane scaling for the requested
+crop. Shader texture sizes and feedback remain
 at the ladder size. Transitions, unsupported presets and unavailable
 crops retain the normal path. Stats report feedback as `rung` and include
 `split_frames` only when the larger viewport was used. Check this count
@@ -1028,7 +1029,8 @@ Leave out the fixed interval and composite size. The Pi 4 firmware
 passes both probe flags by default.
 
 After the feedback controller accepts a level and declines a further
-increase, try the next larger KMS-tested crop on direct frames. Use the
+increase, try the next larger supported viewport on direct frames.
+Native resolution is eligible even without KMS scaling. Use the
 selected cadence, including half refresh. Keep the feedback size and
 mesh fixed. Each two-second window must deliver 98% of the target
 and at most 2% late flips. A clean trial can advance another step.

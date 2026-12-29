@@ -29,6 +29,7 @@
 #include "kms.h"
 #include "manifest.h"
 #include "options.h"
+#include "output_select.h"
 #include "pcm_feed.h"
 #include "poll_round.h"
 #include "preset_manager.h"
@@ -86,7 +87,8 @@ struct InFlight {
     bool adaptable = false;
     bool direct = false;
     size_t composite_depth = 0;
-    Resolution crop{};  // Retain the size used when rendering even if the guard steps down.
+    Resolution crop{};
+    Resolution split_viewport{};  // Native composites have no KMS crop.
     gbm_bo* bo = nullptr;
     gbm_surface* owner = nullptr;
     void release() {
@@ -170,12 +172,14 @@ private:
     uint32_t last_flip_draws_ = 0;
     AdaptiveMesh mesh_;
     CompositeProbe composite_;
+    std::optional<Resolution> scanout_crop(Resolution size) const {
+        return composite_crop(size, {kms_.width(), kms_.height()}, kms_.can_scale(size));
+    }
     bool next_composite() const {
         const auto rung = guard_->current().rung;
         if (rung <= composite_.depth()) return false;
-        // Only the final viewport needs KMS scaling.
-        return kms_.can_scale(opt_.probe_feedback ? rung_size() :
-                              opt_.ladder[rung - composite_.depth() - 1]);
+        const auto viewport = opt_.probe_feedback ? rung_size() : opt_.ladder[rung - composite_.depth() - 1];
+        return scanout_crop(viewport).has_value();
     }
     Resolution composite_size() const {
         if (!composite_.depth()) return opt_.composite;
@@ -888,9 +892,8 @@ bool App::render_frame(InFlight& out) {
     out.crop = kms_.can_scale(gl_.internal_size()) ? gl_.internal_size() : Resolution{};
     const auto composite = composite_size();
     out.composite_depth = composite_.depth();
-    const bool split = opt_.direct_output && composite.width && composite != gl_.internal_size() &&
-                       composite.width <= kms_.width() && composite.height <= kms_.height() &&
-                       kms_.can_scale(composite);
+    const auto split = opt_.direct_output && composite.width && composite != gl_.internal_size()
+                           ? scanout_crop(composite) : std::nullopt;
     const bool compact = !split && opt_.compact_scanout && out.crop.width;
     if (!gl_.select_scanout(compact)) {
         if (!compact || !gl_.select_scanout(false)) {
@@ -920,7 +923,8 @@ bool App::render_frame(InFlight& out) {
     out.adaptable = trial.adaptable;
     mesh_total_ += trial.mesh_ms;
     if (trial.direct && split) {
-        out.crop = composite;
+        out.crop = *split;
+        out.split_viewport = composite;
         ++split_frames_;
     }
     out.direct = trial.direct;
@@ -979,7 +983,7 @@ void App::on_flip(int64_t t_us) {
     if (composite_.depth()) {
         // Give up extra pixels before changing the accepted level or mesh.
         const bool usable = cool && !guard_->rung_floor() && front_.measurable &&
-                            front_.direct && front_.crop == composite_size();
+                            front_.direct && front_.split_viewport == composite_size();
         composite_.sample(dt, pacer_->period_us(), pacer_->interval(), usable, next_composite());
         if (!composite_.depth()) guard_->resettle();
         return;

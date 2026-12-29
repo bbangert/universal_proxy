@@ -5,6 +5,7 @@
 #include <GLES2/gl2.h>
 #include <cstdio>
 #include <cstdlib>
+#include <utility>
 #include <vector>
 #include <string_view>
 
@@ -157,7 +158,7 @@ int main() {
 #ifdef PROJECTM_HAS_RESIZE_FEEDBACK
     // Exercise both split directions. The crop must be filled exactly
     // and the blue recurrence must advance once per feedback frame.
-    for (int divisor : {1, 2}) {
+    for (const auto [divisor, y] : {std::pair{1, 0}, std::pair{1, 17}, std::pair{2, 17}}) {
         const int cw = w / divisor, ch = h / divisor;
         md::Visualizer vis;
         std::string err;
@@ -169,18 +170,18 @@ int main() {
             attach(tex);
             glClearColor(0, 0, 0, 0);
             glClear(GL_COLOR_BUFFER_BIT);
-            md::Visualizer::Trial trial{17, fbo};
+            md::Visualizer::Trial trial{y, fbo};
             trial.composite = {cw, ch};
             vis.render(fbo, 1.0 + frame / 60.0, false, &trial);
             REQUIRE(trial.direct);
             attach(tex);
             unsigned char color[4]{};
-            glReadPixels(cw - 2, ch + 15, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, color);
+            glReadPixels(cw - 2, y + ch - 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, color);
             REQUIRE(std::abs(int(color[2]) - int(feedback[frame*w*h*4+2])) <= 1);
-            glReadPixels(cw - 2, 16, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, color);
+            glReadPixels(cw - 2, y ? y - 1 : ch, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, color);
             REQUIRE(color[2] == 0 && glGetError() == GL_NO_ERROR);
             if (divisor == 2) {
-                glReadPixels(cw, 17, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, color);
+                glReadPixels(cw, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, color);
                 REQUIRE(color[2] == 0 && glGetError() == GL_NO_ERROR);
             }
         }

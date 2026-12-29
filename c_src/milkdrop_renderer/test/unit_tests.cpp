@@ -183,6 +183,10 @@ static void test_options() {
         split[5] = "640x360";
         CHECK(parse_options(split, trial, err));
         CHECK(trial.scaling_sizes(trial.ladder, 120, false).back() == (Resolution{768,432}));
+        split.back() = "1920x1080";
+        CHECK(parse_options(split, trial, err));
+        const Resolution native{1920, 1080};
+        CHECK(composite_crop(trial.composite, native, false) == Resolution{});
         split.back() = "768x400";
         CHECK(!parse_options(split, trial, err));
     }
@@ -1115,6 +1119,13 @@ static void test_refresh_aware() {
 }
 
 static void test_composite_probes() {
+    const Resolution native{1280, 720}, smaller{960, 540};
+    CHECK(composite_crop(native, native, false) == Resolution{});
+    CHECK(!composite_crop(smaller, native, false));
+    CHECK(composite_crop(smaller, native, true) == smaller);
+    CHECK(!composite_crop({1920, 1080}, native, true));
+    CHECK(!composite_crop({}, native, false));
+
     auto args = base_args();
     args.insert(args.end(), {"--probe-composite", "--profile", "performance", "--probe-resolution",
                             "--intermediate-size", "--predictive-selection", "--fast-selection"});
