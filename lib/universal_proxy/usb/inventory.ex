@@ -157,9 +157,11 @@ defmodule UniversalProxy.USB.Inventory do
 
   defp commit(state, next) do
     with {:ok, data} <- read(state.store) do
+      # A failed sync may still have written the previous pending attachment.
+      # This inventory is the sole writer. Compare against the reopened store.
       if data == next.durable,
         do: :ok,
-        else: Store.commit(state.current.durable, next.durable, state.store)
+        else: Store.commit(data, next.durable, state.store)
     end
   catch
     :exit, _ -> {:error, :unavailable}

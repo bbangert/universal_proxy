@@ -1022,6 +1022,23 @@ defmodule UniversalProxy.ESPHome.EntityProviderMeshTest do
     end
   end
 
+  test "USB discovery during an unreadable mesh startup publishes when the mesh recovers empty" do
+    {sources, put} = start_inputs(%{role: {:error, :unavailable}})
+    usb = %Device{id: 0x80000000, name: "DAC"}
+    empty = %{devices: [], ads: [], states: []}
+    source = start_supervised!({Agent, fn -> empty end}, id: :usb)
+    pid = start_provider(sources, usb_source: fn -> Agent.get(source, & &1) end)
+    Agent.update(source, fn s -> %{s | devices: [usb]} end)
+    send(pid, :usb_changed)
+    assert GenServer.call(pid, :list_entities) == :defer
+    assert espex_calls() == []
+    put.(:role, {:ok, nil})
+    settle(pid)
+    assert is_list(GenServer.call(pid, :list_entities))
+    assert_received {:espex, :update_device_config, _, [devices: [^usb]]}
+    assert_received {:espex, :disconnect_clients, _}
+  end
+
   test "USB and mesh updates preserve each other and reading changes do not reconnect" do
     {sources, put} = start_inputs()
     usb = %Device{id: 0x80000000, name: "DAC"}

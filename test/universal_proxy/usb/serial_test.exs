@@ -23,11 +23,11 @@ defmodule UniversalProxy.USB.SerialTest do
     assert Enum.map(Serial.zwave("ttyACM1", claim, 0), & &1.value) == [false, false, nil]
 
     assert Enum.map(
-             Serial.zigbee("ttyACM0", %{claim | subscribed: false}, %{error?: false}),
+             Serial.zigbee("ttyACM0", %{claim | subscribed: false}, false),
              & &1.value
            ) == [true, false, false]
 
-    assert Enum.map(Serial.zigbee("ttyACM0", nil, %{error?: true}), & &1.value) == [
+    assert Enum.map(Serial.zigbee("ttyACM0", nil, true), & &1.value) == [
              false,
              false,
              true

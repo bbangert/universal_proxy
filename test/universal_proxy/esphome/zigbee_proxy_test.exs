@@ -205,7 +205,7 @@ defmodule UniversalProxy.ESPHome.ZigbeeProxyTest do
     end
 
     test "a failed open reports error? and keeps the row" do
-      port = %{kind: :zigbee, tty_name: "ttyBad", ha_name: "bad"}
+      port = %{kind: :zigbee, tty_name: "ttyBad", ha_name: "bad", slot_sub: "1-1.2"}
 
       server =
         start_supervised!(
@@ -216,6 +216,8 @@ defmodule UniversalProxy.ESPHome.ZigbeeProxyTest do
         )
 
       assert ZigbeeProxy.status(server) == %{attached?: false, error?: true, port: port}
+      assert ZigbeeProxy.port_error?("1-1.2", server)
+      refute ZigbeeProxy.port_error?("1-1.3", server)
     end
   end
 

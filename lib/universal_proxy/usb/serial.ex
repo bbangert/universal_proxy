@@ -9,9 +9,8 @@ defmodule UniversalProxy.USB.Serial do
       %{kind: :bt_audio} ->
         []
 
-      %{kind: :zigbee, tty_name: tty} ->
-        status = ZigbeeProxy.status()
-        zigbee(tty, ZigbeeProxy.claimed_port(), status)
+      %{kind: :zigbee, tty_name: tty, slot_sub: slot} ->
+        zigbee(tty, ZigbeeProxy.claimed_port(), ZigbeeProxy.port_error?(slot))
 
       %{kind: :zwave, tty_name: tty} ->
         zwave(tty, ZWaveProxy.claimed_port(), ZWaveProxy.home_id())
@@ -60,9 +59,9 @@ defmodule UniversalProxy.USB.Serial do
     ]
   end
 
-  def zigbee(tty, claim, status) do
+  def zigbee(tty, claim, error?) do
     radio(:zigbee, tty, claim) ++
-      [field(:zigbee, :error, "Port Error", :binary_sensor, status.error?)]
+      [field(:zigbee, :error, "Port Error", :binary_sensor, error?)]
   end
 
   def zwave(tty, claim, home_id) do

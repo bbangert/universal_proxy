@@ -327,13 +327,24 @@ defmodule UniversalProxy.ESPHome.EntityProvider.MeshSync do
            on_collision: t.on_collision
          ) do
       {:ok, build} ->
+        first_read? = t.source == :none
         t = %{t | read_backoff_ms: t.retry_ms, source: :read}
         put_last_good(t.server, build)
 
         cond do
-          same?(build, t.desired) -> t
-          apply? -> Publication.changed(%{t | desired: build})
-          true -> %{t | desired: build}
+          # A USB change can be pending while the initial mesh read fails.
+          # Even an empty first result must release that publication.
+          first_read? and apply? and t.pending == :update ->
+            Publication.apply_pending(%{t | desired: build})
+
+          same?(build, t.desired) ->
+            t
+
+          apply? ->
+            Publication.changed(%{t | desired: build})
+
+          true ->
+            %{t | desired: build}
         end
 
       :unknown ->

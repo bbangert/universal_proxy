@@ -6,6 +6,39 @@ defmodule UniversalProxy.USB.LifecycleTest do
   @empty {:complete, %{}, %{}}
 
   @tag :tmp_dir
+  test "unplug while a failed attachment sync recovers does not block future scans", %{
+    tmp_dir: dir
+  } do
+    sync = fn table ->
+      if Process.put(:failed_once, true), do: :dets.sync(table), else: {:error, :enospc}
+    end
+
+    store =
+      start_supervised!(
+        {Store, name: nil, table: __MODULE__, path: Path.join(dir, "usb"), sync: sync}
+      )
+
+    pid = start_supervised!({Inventory, name: nil, store: store})
+    send(pid, {:scan, 0, 10, @scan})
+    assert {:ok, %{live: live}} = Inventory.snapshot(pid)
+    assert live == %{}
+    assert {:error, :unavailable} = Store.read(store)
+    send(pid, {:branch_removed, "1-1", "1-1", {1, 2}, 15})
+    assert :sys.get_state(pid).pending.durable.active == %{}
+
+    timer = :sys.get_state(store).reopen
+    Process.cancel_timer(timer)
+    send(store, {:timeout, timer, :reopen})
+    assert {:ok, %{active: %{"1-1" => %{id: 0x80000000}}}} = Store.read(store)
+    send(pid, :retry)
+    {:ok, state} = Inventory.snapshot(pid)
+    assert {:ok, %{active: active, high: 0x80000000}} = Store.read(store)
+    assert active == %{}
+    send(pid, {:scan, state.generation, 20, @scan})
+    assert {:ok, %{durable: %{active: %{"1-1" => %{id: 0x80000001}}}}} = Inventory.snapshot(pid)
+  end
+
+  @tag :tmp_dir
   test "unplug during first discovery wins in either delivery order", %{tmp_dir: dir} do
     store = start_supervised!({Store, name: nil, table: __MODULE__, path: Path.join(dir, "usb")})
     pid = start_supervised!({Inventory, name: nil, store: store, clock: fn -> 100 end})
