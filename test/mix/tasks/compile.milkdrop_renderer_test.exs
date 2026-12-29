@@ -48,10 +48,8 @@ defmodule Mix.Tasks.Compile.MilkdropRendererTest do
       refute "-DMILKDROP_TEXEL_OFFSETS=ON" in MilkdropRenderer.cmake_flags(:host, %{})
     end
 
-    test "only Pi 4 firmware enables custom waveform anti-aliasing" do
-      assert "-DMILKDROP_LINE_AA=ON" in MilkdropRenderer.cmake_flags(:rpi4, %{})
-
-      for target <- [:rpi3, :rpi5] do
+    test "firmware explicitly disables custom waveform anti-aliasing on all boards" do
+      for target <- [:rpi3, :rpi4, :rpi5] do
         assert "-DMILKDROP_LINE_AA=OFF" in MilkdropRenderer.cmake_flags(target, %{})
       end
 

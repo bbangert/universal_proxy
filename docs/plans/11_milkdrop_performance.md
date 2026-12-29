@@ -161,7 +161,7 @@ Keep these controls experimental pending TV image inspection (crop,
 filtering and edges), extended thermal runs and more presets. The plane
 prototype retains the full-size scanout buffer and a smaller GL copy.
 See [the renderer instructions](../../c_src/milkdrop_renderer/README.md#feedback-and-display-scaling-trials)
-for the patch order and switches. The original renderer and preset were
+for the fork and renderer switches. The original renderer and preset were
 restored after testing.
 
 ## Pi 4 direct composite, mesh and refresh trials
@@ -518,7 +518,7 @@ No optimizer code was retained.
 
 ## Pi 4 per-vertex arithmetic
 
-The [mesh arithmetic patch](../../c_src/milkdrop_renderer/mesh-arithmetic.patch)
+The [mesh arithmetic patch](https://github.com/bbangert/projectm/commit/68b468866b383661d05c2b9f4ba113793ae6c922)
 converts eligible arithmetic trees to ordered operations at load time.
 Compare mask 31 with 63 in the same binary on 1080p120 HDMI with live
 PCM, seed 1 and direct output. No preset data is persisted.
@@ -692,7 +692,7 @@ Only Performance on Pi 4 has physical HDMI results here.
 
 ### Reusing frame-invariant warp equations on Pi 4
 
-The [mesh invariants patch](../../c_src/milkdrop_renderer/mesh-invariants.patch)
+The [mesh invariants patch](https://github.com/bbangert/projectm/commit/5790cf925283f4ae907724fe63d0efb80a1abd9c)
 evaluates supported operations shared by all vertices once per mesh.
 The benchmark uses bit 64 together with arithmetic bit 32. No programs,
 results or preset settings are persisted by the renderer.
@@ -801,7 +801,7 @@ other boards. The option remains experimental.
 
 ### Extending the mesh arithmetic evaluator on Pi 4
 
-The [extended evaluator](../../c_src/milkdrop_renderer/mesh-math.patch)
+The [extended evaluator](https://github.com/bbangert/projectm/commit/eae96fb5b765c2e37ee5e9e696d634bf473cf463)
 keeps programs using square, square root, arctangent, minimum, maximum
 and pure conditional expressions on the fast path. Programs with
 side effects in a conditional still fall back as a unit.
@@ -956,7 +956,7 @@ testing covered Pi 4 Performance only.
 
 ### Pi 4 classic direct rendering
 
-The [classic direct patch](../../c_src/milkdrop_renderer/classic-direct.patch)
+The [classic direct patch](https://github.com/bbangert/projectm/commit/e03af4f742bc38b4f9c41583ee70ac56265b00d1)
 allows the classic video echo, gamma and filter passes to draw to the
 scanout crop. This saves the final texture copy. It requires folded flips,
 a full-screen first pass and a warp that cannot discard pixels. The
@@ -1670,8 +1670,8 @@ across all 29 presets with the six experiments combined was zero.
 
 The optional GLES3 `MILKDROP_LINE_AA` build expands custom waveform
 lines into connected strips and computes fractional edge coverage in
-the fragment shader before the next frame reads feedback. Pi 4 firmware
-enables it in both profiles. Pi 3 and Pi 5 retain projectM lines.
+the fragment shader before the next frame reads feedback. All boards
+use the original projectM lines in both firmware profiles.
 Both Pi 4 test builds included precomputed texel offsets.
 
 [HDMI measurements](11_milkdrop_pi4_line_aa_hdmi.csv) used the Pi 4,
@@ -1695,6 +1695,8 @@ decay equation intact, but the change in coverage propagates through
 feedback. In three live HDMI A/B cycles on Gone Wrong, the viewer
 preferred the anti-aliased curves and trails. The on-screen labels
 reduced both paths to about 100 fps during that comparison.
+A repeat HDMI comparison on Gone Wrong confirmed that the extra brightness
+was distracting, so Pi 4 firmware now leaves anti-aliasing off.
 
 All 170 frames across the 17 presets without custom lines matched.
 Each of the 12 line presets changed at least once. The instrumented

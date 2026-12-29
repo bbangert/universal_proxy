@@ -99,7 +99,7 @@ defmodule Mix.Tasks.Compile.MilkdropRenderer do
           "-DMILKDROP_CORE_ONLY=OFF",
           "-DMILKDROP_GLES2=#{gles2}",
           "-DMILKDROP_TEXEL_OFFSETS=#{pi4_features}",
-          "-DMILKDROP_LINE_AA=#{pi4_features}"
+          "-DMILKDROP_LINE_AA=OFF"
         ]
       end
 
